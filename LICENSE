@@ -1,57 +1,84 @@
-Nova Cache — Custom License with GPLv3 Base
+Nova Cache — Proprietary Source-Available License (All Rights Reserved)
 
-Copyright (C) 2025 confeden
+Copyright (c) 2025-2026 confeden. All Rights Reserved.
 
-This program is free software: you can redistribute it and/or modify
-it under the terms of the GNU General Public License as published by
-the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version, SUBJECT TO the additional
-restrictions below.
+1. OWNERSHIP AND RESERVATION OF RIGHTS
+   This software, including its source code, header files, kernel driver,
+   user-mode services, scripts, build files, documentation, and compiled
+   binaries ("the Software"), is the exclusive intellectual property of
+   confeden ("the Author"). Except for the narrow, revocable permission
+   explicitly granted in Section 2, all rights are strictly reserved by
+   the Author.
 
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-GNU General Public License for more details.
+2. LIMITED PERMITTED USE
+   Subject to strict compliance with all terms of this License, the Author
+   grants you a non-exclusive, non-transferable, non-sublicensable,
+   revocable permission solely to:
+   a) View the source code of the Software in the official repository; and
+   b) Download, compile, and run unmodified copies of the Software strictly
+      for your own personal, private, non-commercial use on computer(s)
+      owned or controlled by you.
 
-You should have received a copy of the GNU General Public License
-along with this program. If not, see <https://www.gnu.org/licenses/>.
+   No other rights or licenses are granted under this License, whether
+   expressly, by implication, by estoppel, or otherwise.
 
----
+3. STRICT PROHIBITIONS
+   Without the prior explicit written consent of the Author, you may NOT,
+   directly or indirectly, in whole or in part:
 
-ADDITIONAL RESTRICTIONS
+   a) NO USE IN OTHER PROJECTS
+      You may not copy, extract, reuse, incorporate, embed, link against,
+      port, translate, or otherwise use the Software, its source code,
+      algorithms, design, or binaries in any other project or product —
+      whether personal, open-source, academic, internal, or commercial.
 
-1. NO COMMERCIAL USE
-   You may not sell, license for a fee, charge for access, require
-   a paid subscription, or otherwise monetize this software or any
-   derivative work based on it, in whole or in part. Any distribution
-   of the software or its derivatives must be free of charge and
-   without any monetary consideration. This restriction does not
-   apply to reasonable compensation for physical distribution
-   (e.g., cost of media shipping).
+   b) NO COMMERCIAL USE
+      You may not use, sell, license, sublicense, rent, lease, charge for
+      access to, host as a service (SaaS), bundle with any paid product or
+      service, monetize, or otherwise exploit the Software for any direct
+      or indirect commercial, business, organizational, or revenue-
+      generating purpose.
 
-2. NO AI / MACHINE LEARNING USE
-   You may not use this software, its source code, its compiled
-   binaries, or any portion thereof for any purpose related to
-   artificial intelligence, machine learning, neural networks,
-   large language models, or similar technologies. This includes,
-   but is not limited to:
-   a) Training, fine-tuning, or otherwise feeding the code or its
-      output into any AI/ML model;
-   b) Using the code as training data, evaluation data, or
-      reference material for any AI/ML system;
-   c) Reading, parsing, or processing the source code with any
-      automated system that incorporates AI/ML techniques;
-   d) Generating, synthesizing, or producing any derived code,
-      documentation, or other works using AI/ML tools that have
-      been exposed to this code.
+   c) NO MODIFICATION OR DERIVATIVE WORKS
+      You may not modify, alter, patch, adapt, translate, decompile,
+      disassemble, reverse-engineer, or create derivative works based on
+      the Software or its source code, nor build or distribute modified
+      versions of the Software.
 
-3. NO AI CODE GENERATION
-   You may not use any AI code assistant, code completion tool,
-   large language model, or similar system to generate, suggest,
-   or modify code based on or derived from this software.
+   d) NO REDISTRIBUTION
+      You may not redistribute, mirror, republish, repackage, or host the
+      Software, its source code, or compiled binaries outside the official
+      repository (https://github.com/confeden/Nova-Cache). Standard GitHub
+      platform actions available on public repositories (such as viewing or
+      forking on GitHub under GitHub's Terms of Service) do not grant any
+      license or right to copy, modify, redistribute, or use the Software
+      beyond what is expressly stated in Section 2.
 
-These additional restrictions take precedence over any conflicting
-provisions in the GNU General Public License. If any provision of
-these additional restrictions is held to be invalid or unenforceable
-under applicable law, the GNU General Public License version 3
-shall apply without said provision.
+   e) NO AI / MACHINE LEARNING USE
+      You may not use the Software, its source code, documentation, or
+      binaries for any purpose related to artificial intelligence, machine
+      learning, neural networks, or large language models, including
+      training, fine-tuning, evaluation, indexing as training/reference
+      data, or generating derived code using AI/ML tools exposed to this
+      Software.
+
+4. WRITTEN PERMISSION
+   Any use outside Section 2 or any exception to Section 3 requires
+   explicit prior written permission issued directly by the Author
+   (confeden).
+
+5. TERMINATION
+   Any violation of this License automatically and immediately terminates
+   the permission granted in Section 2. Upon termination, you must
+   immediately cease all use of the Software and destroy all copies in
+   your possession or control.
+
+6. DISCLAIMER OF WARRANTY AND LIMITATION OF LIABILITY
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT.
+   IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+   LIABILITY — INCLUDING DATA LOSS, SYSTEM INSTABILITY, OR HARDWARE DAMAGE —
+   WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT
+   OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+   THE SOFTWARE.
