@@ -19,7 +19,7 @@
 //! For 1M entries: ~256 KB (4 rows × 256K slots × 4 bits = 256 KB).
 //! This is negligible compared to L1 cache size (typically 256MB+).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 /// Number of hash functions / rows in the Count-Min Sketch.
 const NUM_ROWS: usize = 4;
@@ -28,32 +28,32 @@ const NUM_ROWS: usize = 4;
 const COUNTER_BITS: usize = 4;
 const COUNTER_MASK: u8 = 0x0F;
 
-/// Doorkeeper Bloom filter size (number of 1-bit slots).
-/// Power of 2 for fast modulo via bitwise AND.
-const DOORKEEPER_SIZE: usize = 8192;
-const DOORKEEPER_MASK: usize = DOORKEEPER_SIZE - 1;
+/// Minimum Doorkeeper Bloom filter size in bits.
+/// Sized dynamically per instance as a power of 2 for fast bitwise masking.
+const MIN_DOORKEEPER_BITS: usize = 65_536;
 
 /// Default reset window: every 100,000 accesses.
 const DEFAULT_RESET_WINDOW: u64 = 100_000;
 
-/// TinyLFU frequency sketch + doorkeeper.
+/// TinyLFU frequency sketch + doorkeeper (100% safe lock-free atomics).
 pub struct TinyLFU {
     /// Count-Min Sketch: NUM_ROWS rows, each `sketch_width` entries of 4 bits.
-    /// Stored as a flat Vec<u8> where each byte holds 2 counters.
-    sketch: Vec<u8>,
+    /// Stored as a flat Vec<AtomicU8> where each byte holds 2 counters.
+    sketch: Vec<AtomicU8>,
     sketch_width: usize,
 
-    /// Doorkeeper Bloom filter: tracks items seen exactly once.
-    doorkeeper: Vec<u64>,
+    /// Doorkeeper Bloom filter: tracks items seen at least once since last reset.
+    doorkeeper: Vec<AtomicU64>,
+    doorkeeper_mask: usize,
 
     /// Total number of `access()` calls since last reset.
     access_count: AtomicU64,
 
-    /// How often to reset the sketch (aging window).
+    /// How often to age (halve) the sketch and clear the doorkeeper.
     reset_window: u64,
 
-    /// Admission threshold: blocks with frequency <= this are rejected.
-    /// Dynamically adjusted based on hit rate feedback.
+    /// Admission threshold: blocks with frequency >= this are admitted.
+    /// Dynamically adjusted in [1, 15] so Reject-First never degrades to admit-on-first-sight.
     threshold: AtomicU64,
 
     /// Statistics.
@@ -65,19 +65,24 @@ impl TinyLFU {
     /// Create a new TinyLFU filter sized for `estimated_entries`.
     ///
     /// Memory overhead: approximately `estimated_entries * 2` bytes for the
-    /// sketch + `estimated_entries / 64` bytes for the doorkeeper.
+    /// sketch + `estimated_entries / 2` bytes for the doorkeeper.
     pub fn new(estimated_entries: usize) -> Self {
         // Sketch width: next power of 2 >= estimated_entries / 2
         // (we want ~2 counters per entry for good accuracy)
         let sketch_width = (estimated_entries / 2).next_power_of_two().max(64);
         let sketch_size = (sketch_width * NUM_ROWS + 1) / 2; // 4-bit counters packed
 
-        let doorkeeper_words = DOORKEEPER_SIZE / 64;
+        let doorkeeper_bits = estimated_entries
+            .saturating_mul(4)
+            .next_power_of_two()
+            .max(MIN_DOORKEEPER_BITS);
+        let doorkeeper_words = doorkeeper_bits / 64;
 
         Self {
-            sketch: vec![0u8; sketch_size],
+            sketch: (0..sketch_size).map(|_| AtomicU8::new(0)).collect(),
             sketch_width,
-            doorkeeper: vec![0u64; doorkeeper_words],
+            doorkeeper: (0..doorkeeper_words).map(|_| AtomicU64::new(0)).collect(),
+            doorkeeper_mask: doorkeeper_bits - 1,
             access_count: AtomicU64::new(0),
             reset_window: DEFAULT_RESET_WINDOW,
             threshold: AtomicU64::new(1),
@@ -93,30 +98,25 @@ impl TinyLFU {
     pub fn access(&self, key: u64) -> u64 {
         let count = self.access_count.fetch_add(1, Ordering::Relaxed);
 
-        // Periodic aging: reset sketch and doorkeeper
+        // Periodic W-TinyLFU aging: halve sketch counters and clear doorkeeper
         if count > 0 && count % self.reset_window == 0 {
             self.reset_sketch();
         }
 
-        // Check doorkeeper first
-        let dk_idx = (key as usize) & DOORKEEPER_MASK;
+        // Check doorkeeper first using splitmix64 to avoid clustering sequential keys
+        let dk_idx = (splitmix64(key) as usize) & self.doorkeeper_mask;
         let dk_word = dk_idx / 64;
         let dk_bit = dk_idx % 64;
         let dk_mask = 1u64 << dk_bit;
 
-        if self.doorkeeper[dk_word] & dk_mask == 0 {
-            // Not seen before → set in doorkeeper, return frequency 0
-            // SAFETY: doorkeeper is only accessed via this method and reset_sketch
-            unsafe {
-                let ptr = self.doorkeeper.as_ptr() as *mut u64;
-                *ptr.add(dk_word) |= dk_mask;
-            }
+        let prev = self.doorkeeper[dk_word].fetch_or(dk_mask, Ordering::Relaxed);
+        if prev & dk_mask == 0 {
+            // Not seen before → admitted to doorkeeper only, return frequency 0
             return 0;
         }
 
         // Seen at least once → increment in sketch and return count
-        let freq = self.increment_sketch(key);
-        freq
+        self.increment_sketch(key)
     }
 
     /// Check if a key would be admitted (without modifying state).
@@ -149,28 +149,25 @@ impl TinyLFU {
     /// Dynamically adjust the threshold based on hit rate feedback.
     ///
     /// If hit rate is high (>80%), increase threshold to be more selective.
-    /// If hit rate is low (<50%), decrease threshold to admit more.
+    /// If hit rate is low (<50%), decrease threshold down to 1 (Reject-First floor).
     pub fn adjust_threshold(&self, hit_rate: f64) {
         let current = self.threshold.load(Ordering::Relaxed);
         if hit_rate > 0.8 {
             let new_val = (current + 1).min(15);
             self.threshold.store(new_val, Ordering::Relaxed);
-        } else if hit_rate < 0.5 && current > 0 {
+        } else if hit_rate < 0.5 && current > 1 {
             self.threshold.store(current - 1, Ordering::Relaxed);
         }
     }
 
-    /// Force-reset the sketch and doorkeeper (called periodically).
+    /// Standard W-TinyLFU aging: halve every 4-bit counter in the sketch and clear the doorkeeper.
     fn reset_sketch(&self) {
-        // Zero the sketch via raw pointer (single-writer pattern)
-        unsafe {
-            let ptr = self.sketch.as_ptr() as *mut u8;
-            std::ptr::write_bytes(ptr, 0, self.sketch.len());
+        for slot in &self.sketch {
+            let b = slot.load(Ordering::Relaxed);
+            slot.store((b >> 1) & 0x77, Ordering::Relaxed);
         }
-        // Zero the doorkeeper via raw pointer
-        unsafe {
-            let ptr = self.doorkeeper.as_ptr() as *mut u64;
-            std::ptr::write_bytes(ptr, 0, self.doorkeeper.len());
+        for word in &self.doorkeeper {
+            word.store(0, Ordering::Relaxed);
         }
     }
 
@@ -183,27 +180,30 @@ impl TinyLFU {
             let byte_idx = idx / 2;
             let is_high = idx % 2 == 1;
 
-            // SAFETY: We use atomic-like pattern with single writer guarantee
-            // (caller holds &self, sketch is not shared for writes)
-            let byte = unsafe { *self.sketch.as_ptr().add(byte_idx) };
-            let counter = if is_high {
-                (byte >> COUNTER_BITS) & COUNTER_MASK
-            } else {
-                byte & COUNTER_MASK
+            let slot = &self.sketch[byte_idx];
+            let new_counter = loop {
+                let byte = slot.load(Ordering::Relaxed);
+                let counter = if is_high {
+                    (byte >> COUNTER_BITS) & COUNTER_MASK
+                } else {
+                    byte & COUNTER_MASK
+                };
+                if counter >= COUNTER_MASK {
+                    break COUNTER_MASK;
+                }
+                let next = counter + 1;
+                let new_byte = if is_high {
+                    (byte & 0x0F) | (next << COUNTER_BITS)
+                } else {
+                    (byte & 0xF0) | next
+                };
+                if slot
+                    .compare_exchange_weak(byte, new_byte, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    break next;
+                }
             };
-
-            let new_counter = (counter + 1).min(COUNTER_MASK);
-            let new_byte = if is_high {
-                (byte & 0x0F) | (new_counter << COUNTER_BITS)
-            } else {
-                (byte & 0xF0) | new_counter
-            };
-
-            // SAFETY: single writer
-            unsafe {
-                let ptr = self.sketch.as_ptr() as *mut u8;
-                *ptr.add(byte_idx) = new_byte;
-            }
 
             if (new_counter as u64) < min_freq {
                 min_freq = new_counter as u64;
@@ -222,7 +222,7 @@ impl TinyLFU {
             let byte_idx = idx / 2;
             let is_high = idx % 2 == 1;
 
-            let byte = unsafe { *self.sketch.as_ptr().add(byte_idx) };
+            let byte = self.sketch[byte_idx].load(Ordering::Relaxed);
             let counter = if is_high {
                 (byte >> COUNTER_BITS) & COUNTER_MASK
             } else {
@@ -352,6 +352,28 @@ mod tests {
 
         filter.adjust_threshold(0.3); // again → 4
         assert_eq!(filter.threshold(), 4);
+
+        // Floor is 1 (Reject-First invariant)
+        filter.threshold.store(1, Ordering::Relaxed);
+        filter.adjust_threshold(0.1);
+        assert_eq!(filter.threshold(), 1);
+    }
+
+    #[test]
+    fn test_tinylfu_halving_preserves_ordering() {
+        let filter = TinyLFU::new(4096);
+        for _ in 0..9 {
+            filter.access(111); // doorkeeper + 8 increments
+        }
+        for _ in 0..3 {
+            filter.access(222); // doorkeeper + 2 increments
+        }
+        assert_eq!(filter.count_sketch(111), 8);
+        assert_eq!(filter.count_sketch(222), 2);
+
+        filter.reset_sketch();
+        assert_eq!(filter.count_sketch(111), 4);
+        assert_eq!(filter.count_sketch(222), 1);
     }
 
     #[test]

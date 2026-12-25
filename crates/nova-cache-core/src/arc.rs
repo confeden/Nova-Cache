@@ -874,6 +874,42 @@ where
         self.inner.lock().insert_t2(key, value)
     }
 
+    /// Evict a single resident entry according to ARC policy (returns `None` if empty).
+    pub fn evict_one(&self) -> Option<(K, V)> {
+        self.inner.lock().replace(false)
+    }
+
+    /// Update an existing resident entry in place and promote/refresh its recency.
+    /// Returns `true` if `key` was present and updated, `false` otherwise.
+    pub fn update_in_place<F>(&self, key: &K, f: F) -> bool
+    where
+        F: FnOnce(&mut V),
+    {
+        let mut inner = self.inner.lock();
+        let location = inner.directory.get(key).copied();
+        match location {
+            Some(Location::T1(idx)) => {
+                inner.t1_list.remove(idx);
+                let t2_idx = inner.t2_list.push_front(key.clone());
+                inner.directory.insert(key.clone(), Location::T2(t2_idx));
+                if let Some(val) = inner.values.get_mut(key) {
+                    f(val);
+                    return true;
+                }
+                false
+            }
+            Some(Location::T2(idx)) => {
+                inner.t2_list.move_to_front(idx);
+                if let Some(val) = inner.values.get_mut(key) {
+                    f(val);
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Remove `key` from the cache (including ghost entries).
     ///
     /// Returns the value if the key was present in T1 or T2.  Ghost
@@ -943,6 +979,45 @@ where
             .collect()
     }
 
+    /// Return the current adaptive parameter **p** and ghost lists (MRU -> LRU).
+    pub fn ghost_state(&self) -> (usize, Vec<K>, Vec<K>) {
+        let inner = self.inner.lock();
+        let b1: Vec<K> = inner.b1_list.keys().cloned().collect();
+        let b2: Vec<K> = inner.b2_list.keys().cloned().collect();
+        (inner.p, b1, b2)
+    }
+
+    /// Restore adaptive parameter **p** and ghost lists (B1, B2 in MRU -> LRU order).
+    /// Keys already present in the cache directory are skipped.
+    pub fn restore_ghost_state(&self, p: usize, b1: Vec<K>, b2: Vec<K>) {
+        let mut inner = self.inner.lock();
+        if inner.capacity == 0 {
+            return;
+        }
+        inner.p = p.min(inner.capacity);
+        let cap = inner.capacity;
+
+        // Iterate in reverse so push_front preserves MRU -> LRU order
+        for key in b1.into_iter().rev() {
+            if inner.b1_list.len() >= cap {
+                break;
+            }
+            if !inner.directory.contains_key(&key) {
+                let idx = inner.b1_list.push_front(key.clone());
+                inner.directory.insert(key, Location::B1(idx));
+            }
+        }
+        for key in b2.into_iter().rev() {
+            if inner.b2_list.len() >= cap {
+                break;
+            }
+            if !inner.directory.contains_key(&key) {
+                let idx = inner.b2_list.push_front(key.clone());
+                inner.directory.insert(key, Location::B2(idx));
+            }
+        }
+    }
+
     /// Restore the cache from a set of pre-existing entries.
     ///
     /// All entries are inserted as T1 (recency). The cache must be empty
@@ -958,6 +1033,31 @@ where
             let t1_idx = inner.t1_list.push_front(key.clone());
             inner.directory.insert(key.clone(), Location::T1(t1_idx));
             inner.values.insert(key, value);
+        }
+    }
+
+    /// Restore entries into the cache WITHOUT clearing existing entries.
+    ///
+    /// - If a key already exists in `values`, updates it in place via `merge(Some(existing), value)`.
+    /// - Otherwise, if `values.len() < capacity`, inserts it at MRU of T1 via `merge(None, value)`.
+    pub fn restore_or_merge<F>(&self, entries: Vec<(K, V)>, merge: F)
+    where
+        F: Fn(Option<&V>, V) -> V,
+    {
+        let mut inner = self.inner.lock();
+        if inner.capacity == 0 {
+            return;
+        }
+        for (key, value) in entries {
+            if let Some(existing) = inner.values.get(&key) {
+                let merged = merge(Some(existing), value);
+                inner.values.insert(key, merged);
+            } else if inner.values.len() < inner.capacity {
+                let merged = merge(None, value);
+                let t1_idx = inner.t1_list.push_front(key.clone());
+                inner.directory.insert(key.clone(), Location::T1(t1_idx));
+                inner.values.insert(key, merged);
+            }
         }
     }
 }
@@ -1014,6 +1114,46 @@ mod tests {
         // The LRU of T1 (key=1) should have been evicted.
         assert_eq!(cache.get(&1), None);
         assert_eq!(cache.get(&4), Some("d"));
+    }
+
+    #[test]
+    fn restore_or_merge_preserves_l2_and_merges_l1() {
+        let cache: ArcCache<u64, (Option<u32>, Option<u32>)> = ArcCache::new(8);
+        // Phase 3.1b: L2-only entries for keys 1 (slot 10) and 2 (slot 20)
+        cache.restore_entries(vec![(1, (None, Some(10))), (2, (None, Some(20)))]);
+        // Phase 3.1d: L1 snapshot has key 2 (overlap, l2=None) and key 3 (L1-only, l2=None)
+        cache.restore_or_merge(vec![(2, (Some(200), None)), (3, (Some(300), None))], |existing, incoming| {
+            let l2 = incoming.1.or_else(|| existing.and_then(|e| e.1));
+            (incoming.0, l2)
+        });
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get(&1), Some((None, Some(10))));
+        assert_eq!(cache.get(&2), Some((Some(200), Some(20))));
+        assert_eq!(cache.get(&3), Some((Some(300), None)));
+    }
+
+    #[test]
+    fn ghost_state_roundtrip_and_adaptation() {
+        let cache = ArcCache::new(2);
+        cache.insert(1, "one");
+        cache.insert(2, "two");
+        let _ = cache.get(&2); // promote 2 to T2 so |T1| < capacity
+        cache.insert(3, "three"); // evicts 1 from T1 into B1
+        let (p, b1, b2) = cache.ghost_state();
+        assert_eq!(b1, vec![1]);
+        assert!(b2.is_empty());
+
+        let restored = ArcCache::new(2);
+        restored.restore_ghost_state(p, b1, b2);
+        let (rp, rb1, rb2) = restored.ghost_state();
+        assert_eq!(rp, p);
+        assert_eq!(rb1, vec![1]);
+        assert_eq!(rb2, Vec::<i32>::new());
+
+        // Inserting 1 triggers B1 ghost hit -> raises p
+        restored.insert(1, "one");
+        assert_eq!(restored.stats().ghost_hits_b1, 1);
+        assert!(restored.p() >= 1);
     }
 
     // -----------------------------------------------------------------------
@@ -1452,5 +1592,20 @@ mod tests {
         assert!(cache.len() <= 64);
         let stats = cache.stats();
         assert!(stats.total_requests() > 0);
+    }
+
+    #[test]
+    fn evict_one_and_update_in_place() {
+        let cache = ArcCache::new(4);
+        assert_eq!(cache.evict_one(), None);
+        cache.insert(1, 10u32);
+        cache.insert(2, 20u32);
+        assert!(cache.update_in_place(&1, |v| *v = 100));
+        assert!(!cache.update_in_place(&99, |v| *v = 999));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.evict_one(), Some((2, 20)));
+        assert_eq!(cache.get(&1), Some(100));
+        assert_eq!(cache.evict_one(), Some((1, 100)));
+        assert_eq!(cache.evict_one(), None);
     }
 }

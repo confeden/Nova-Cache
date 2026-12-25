@@ -8,7 +8,7 @@
 //! - Write policy (write-through or write-back)
 //! - Game Mode settings (process priority, auto-detection)
 //! - Prefetch settings (sequential detection, read-ahead)
-//! - KDU settings (provider selection, paths)
+//! - Native driver loader settings
 
 use std::path::{Path, PathBuf};
 
@@ -50,9 +50,9 @@ pub struct NovaCacheConfig {
     #[serde(default)]
     pub prefetch: PrefetchConfig,
 
-    /// KDU (driver loader) settings.
+    /// Kernel driver loader settings.
     #[serde(default)]
-    pub kdu: KduConfig,
+    pub driver: DriverConfig,
 
     /// Volumes to cache.
     #[serde(default)]
@@ -128,7 +128,7 @@ impl Default for CacheConfig {
         Self {
             l1_size_mb: default_l1_size_mb(),
             block_size_kb: default_block_size_kb(),
-            algorithm: CacheAlgorithm::Arc,
+            algorithm: CacheAlgorithm::S3Fifo,
             l2: L2Config::default(),
             flush_interval_ms: default_flush_interval_ms(),
             flush_interval_max_ms: default_flush_interval_max_ms(),
@@ -138,6 +138,24 @@ impl Default for CacheConfig {
     }
 }
 
+/// Configuration for a single heterogeneous L2 backend device.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct L2BackendConfig {
+    /// Path to the backing cache file (e.g. `F:\l2_cache.dat`).
+    pub path: PathBuf,
+
+    /// Reserved cache capacity on this device in gigabytes.
+    pub size_gb: u32,
+
+    /// Whether this device is enabled for caching.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    /// Persistent random UUID assigned on first initialization to detect swapped/formatted drives.
+    #[serde(default)]
+    pub uuid: Option<u64>,
+}
+
 /// L2 (SSD) cache settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct L2Config {
@@ -145,22 +163,25 @@ pub struct L2Config {
     #[serde(default = "default_true")]
     pub enable: bool,
 
-    /// Path to the SSD cache file (primary backend).
+    /// Path to the SSD cache file (primary backend — legacy field kept for compatibility).
     #[serde(default = "default_l2_path")]
     pub path: PathBuf,
 
-    /// L2 cache size in gigabytes (total across all backends).
+    /// L2 cache size in gigabytes (total across all backends — legacy field kept for compatibility).
     #[serde(default = "default_l2_size_gb")]
     pub size_gb: u32,
 
-    /// Additional L2 backend paths. Each gets size_gb/len(backends+1) space.
-    /// The primary `path` is always included as the first backend.
+    /// Additional L2 backend paths (legacy field kept for compatibility).
     #[serde(default)]
     pub backends: Vec<PathBuf>,
 
     /// Whether to cache sequential reads in L2.
     #[serde(default = "default_true")]
     pub cache_sequential: bool,
+
+    /// Heterogeneous per-device L2 backend descriptors (must stay last for TOML serialization).
+    #[serde(default)]
+    pub devices: Vec<L2BackendConfig>,
 }
 
 impl Default for L2Config {
@@ -170,8 +191,69 @@ impl Default for L2Config {
             path: default_l2_path(),
             size_gb: default_l2_size_gb(),
             backends: Vec::new(),
+            devices: Vec::new(),
             cache_sequential: true,
         }
+    }
+}
+
+impl L2Config {
+    /// Resolve active device list from `devices` when populated, or synthesize from legacy
+    /// `path` / `backends` / `size_gb`.
+    pub fn resolved_devices(&self) -> Vec<L2BackendConfig> {
+        if !self.devices.is_empty() {
+            return self.devices.clone();
+        }
+        let mut paths = Vec::new();
+        if !self.path.as_os_str().is_empty() {
+            paths.push(self.path.clone());
+        }
+        for b in &self.backends {
+            if !b.as_os_str().is_empty() && !paths.iter().any(|p| p.eq_ignore_ascii_case_win(b)) {
+                paths.push(b.clone());
+            }
+        }
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let per_gb = (self.size_gb / paths.len() as u32).max(if self.size_gb > 0 { 1 } else { 0 });
+        paths
+            .into_iter()
+            .map(|path| L2BackendConfig {
+                path,
+                size_gb: per_gb,
+                enabled: self.enable && per_gb > 0,
+                uuid: None,
+            })
+            .collect()
+    }
+
+    /// Keep legacy `path`, `backends`, and `size_gb` fields aligned with `devices`.
+    pub fn sync_legacy_fields(&mut self) {
+        if self.devices.is_empty() {
+            return;
+        }
+        let enabled_devs: Vec<&L2BackendConfig> = self.devices.iter().filter(|d| d.enabled).collect();
+        self.enable = !enabled_devs.is_empty();
+        self.size_gb = enabled_devs.iter().map(|d| d.size_gb).sum();
+        if let Some(first) = enabled_devs.first() {
+            self.path = first.path.clone();
+            self.backends = enabled_devs.iter().map(|d| d.path.clone()).collect();
+        } else if let Some(first) = self.devices.first() {
+            self.path = first.path.clone();
+            self.backends.clear();
+        }
+    }
+}
+
+trait PathEqIgnoreCase {
+    fn eq_ignore_ascii_case_win(&self, other: &Path) -> bool;
+}
+
+impl PathEqIgnoreCase for PathBuf {
+    fn eq_ignore_ascii_case_win(&self, other: &Path) -> bool {
+        self.to_string_lossy()
+            .eq_ignore_ascii_case(&other.to_string_lossy())
     }
 }
 
@@ -179,7 +261,10 @@ impl Default for L2Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheAlgorithm {
-    /// Adaptive Replacement Cache — best general-purpose algorithm.
+    /// S3-FIFO + Hill Climbing — default scan-resistant low-contention algorithm.
+    #[serde(rename = "s3fifo")]
+    S3Fifo,
+    /// Adaptive Replacement Cache — classic recency/frequency balancer.
     Arc,
     /// Least Recently Used — simpler but less scan-resistant.
     Lru,
@@ -291,33 +376,24 @@ impl Default for PrefetchConfig {
     }
 }
 
-/// KDU (Kernel Driver Utility) configuration.
+/// Kernel driver loader configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct KduConfig {
-    /// Provider ID to use (see KDU documentation).
-    #[serde(default = "default_provider_id")]
-    pub provider_id: u32,
-
-    /// Path to kdu.exe.
-    #[serde(default = "default_kdu_path")]
-    pub kdu_path: PathBuf,
-
+pub struct DriverConfig {
     /// Automatically load the kernel driver on service start.
     #[serde(default = "default_true")]
     pub auto_load_driver: bool,
 
-    /// Fallback provider IDs to try if the primary fails.
-    #[serde(default = "default_fallback_providers")]
-    pub fallback_providers: Vec<u32>,
+    /// Optional explicit path to Novacache.sys. When None, defaults to
+    /// `<project_root>/driver/novacache/Release/Novacache.sys`.
+    #[serde(default)]
+    pub driver_path: Option<PathBuf>,
 }
 
-impl Default for KduConfig {
+impl Default for DriverConfig {
     fn default() -> Self {
         Self {
-            provider_id: default_provider_id(),
-            kdu_path: default_kdu_path(),
             auto_load_driver: true,
-            fallback_providers: default_fallback_providers(),
+            driver_path: None,
         }
     }
 }
@@ -361,7 +437,7 @@ fn default_block_size_kb() -> u32 {
 }
 
 fn default_algorithm() -> CacheAlgorithm {
-    CacheAlgorithm::Arc
+    CacheAlgorithm::S3Fifo
 }
 
 fn default_l2_path() -> PathBuf {
@@ -398,18 +474,6 @@ fn default_sequential_threshold_kb() -> u32 {
 
 fn default_prefetch_ahead_mb() -> u32 {
     16 // 16 MB
-}
-
-fn default_provider_id() -> u32 {
-    11 // MSI EneTechIo64 — not in MSFT blocklist
-}
-
-fn default_kdu_path() -> PathBuf {
-    PathBuf::from(r"kdu\kdu.exe")
-}
-
-fn default_fallback_providers() -> Vec<u32> {
-    vec![13, 22, 25, 27, 28, 30, 34] // Providers not in MSFT blocklist
 }
 
 fn default_true() -> bool {
@@ -514,7 +578,7 @@ impl Default for NovaCacheConfig {
             cache: CacheConfig::default(),
             game_mode: GameModeConfig::default(),
             prefetch: PrefetchConfig::default(),
-            kdu: KduConfig::default(),
+            driver: DriverConfig::default(),
             volumes: Vec::new(),
         }
     }
@@ -529,7 +593,7 @@ mod tests {
         let config = NovaCacheConfig::default();
         assert_eq!(config.cache.l1_size_mb, 2048);
         assert_eq!(config.cache.block_size_kb, 64);
-        assert_eq!(config.cache.algorithm, CacheAlgorithm::Arc);
+        assert_eq!(config.cache.algorithm, CacheAlgorithm::S3Fifo);
         assert_eq!(config.cache.flush_interval_ms, 500);
         assert_eq!(config.cache.flush_interval_max_ms, 5000);
         assert_eq!(config.cache.flush_dirty_threshold, 128);
@@ -605,5 +669,70 @@ l1_size_mb = 4096
         // Defaults should fill in
         assert_eq!(config.cache.block_size_kb, 64);
         assert!(config.game_mode.enabled);
+    }
+
+    #[test]
+    fn test_legacy_kdu_section_ignored() {
+        let toml_str = r#"
+[cache]
+l1_size_mb = 512
+
+[kdu]
+provider_id = 21
+kdu_path = 'E:\Programs\KDU\kdu.exe'
+auto_load_driver = true
+fallback_providers = [16, 17, 22]
+"#;
+        let config: NovaCacheConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.cache.l1_size_mb, 512);
+        assert!(config.driver.auto_load_driver);
+        assert!(config.driver.driver_path.is_none());
+    }
+
+    #[test]
+    fn test_l2_devices_resolution_and_legacy_sync() {
+        let mut legacy = L2Config {
+            enable: true,
+            path: PathBuf::from(r"F:\l2_cache.dat"),
+            size_gb: 20,
+            backends: vec![PathBuf::from(r"G:\l2_cache.dat")],
+            devices: Vec::new(),
+            cache_sequential: true,
+        };
+        let resolved = legacy.resolved_devices();
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].size_gb, 10);
+        assert_eq!(resolved[1].size_gb, 10);
+        assert!(resolved[0].enabled && resolved[1].enabled);
+
+        legacy.devices = vec![
+            L2BackendConfig {
+                path: PathBuf::from(r"N:\l2_cache.dat"),
+                size_gb: 64,
+                enabled: true,
+                uuid: Some(0xAA),
+            },
+            L2BackendConfig {
+                path: PathBuf::from(r"F:\l2_cache.dat"),
+                size_gb: 16,
+                enabled: true,
+                uuid: Some(0xBB),
+            },
+        ];
+        legacy.sync_legacy_fields();
+        assert_eq!(legacy.size_gb, 80);
+        assert_eq!(legacy.path, PathBuf::from(r"N:\l2_cache.dat"));
+        assert_eq!(legacy.backends.len(), 2);
+
+        let toml_str = toml::to_string_pretty(&legacy).unwrap();
+        let parsed: L2Config = toml::from_str(&toml_str).unwrap();
+        assert_eq!(parsed.devices, legacy.devices);
+
+        // Full top-level NovaCacheConfig roundtrip with populated devices[] (prevents ValueAfterTable)
+        let mut full = NovaCacheConfig::default();
+        full.cache.l2 = legacy;
+        let full_toml = toml::to_string_pretty(&full).unwrap();
+        let full_parsed: NovaCacheConfig = toml::from_str(&full_toml).unwrap();
+        assert_eq!(full_parsed.cache.l2.devices.len(), 2);
     }
 }

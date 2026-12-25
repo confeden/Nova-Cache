@@ -2230,6 +2230,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "953f07c43838f8e6f9758cab68bf5bed85465e7587ebe0b823f1bcd81978ad3a"
 
 [[package]]
+name = "lz4_flex"
+version = "0.11.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13591d77a9b6d941f7e6fcade7f9dfd9e801308752bde50c0a9bb5852778c22c"
+
+[[package]]
 name = "malloc_buf"
 version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2273,7 +2279,7 @@ dependencies = [
 
 [[package]]
 name = "memtest"
-version = "0.94.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2429,7 +2435,7 @@ checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
 name = "nova-bench"
-version = "0.94.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "rand 0.9.4",
@@ -2438,16 +2444,15 @@ dependencies = [
 
 [[package]]
 name = "nova-cache-core"
-version = "0.94.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
- "bytemuck",
  "crossbeam",
- "dashmap",
- "memmap2",
+ "lz4_flex",
  "parking_lot",
  "rand 0.9.4",
  "serde",
+ "serde_json",
  "thiserror 2.0.18",
  "toml",
  "tracing",
@@ -2456,7 +2461,7 @@ dependencies = [
 
 [[package]]
 name = "nova-cache-driver-comm"
-version = "0.94.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2468,7 +2473,7 @@ dependencies = [
 
 [[package]]
 name = "nova-cache-gui"
-version = "0.94.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -2483,19 +2488,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "nova-cache-kdu"
-version = "0.94.0"
-dependencies = [
- "anyhow",
- "serde",
- "thiserror 2.0.18",
- "tracing",
- "windows 0.58.0",
-]
-
-[[package]]
 name = "nova-cache-monitor"
-version = "0.94.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "dashmap",
@@ -2510,7 +2504,7 @@ dependencies = [
 
 [[package]]
 name = "nova-cache-service"
-version = "0.94.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2518,7 +2512,6 @@ dependencies = [
  "dashmap",
  "nova-cache-core",
  "nova-cache-driver-comm",
- "nova-cache-kdu",
  "nova-cache-monitor",
  "parking_lot",
  "serde",
@@ -2533,7 +2526,7 @@ dependencies = [
 
 [[package]]
 name = "nova-stress"
-version = "0.94.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "rand 0.9.4",

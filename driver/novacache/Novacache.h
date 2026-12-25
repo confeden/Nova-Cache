@@ -10,11 +10,6 @@
 #include <ntstrsafe.h>
 
 #define NOVACACHE_PORT_NAME      L"\\NovaCachePort"
-#define NOVACACHE_DEVICE_NAME    L"\\Device\\Novacache"
-#define NOVACACHE_SYMBOLIC_NAME  L"\\DosDevices\\Novacache"
-
-/*=== IOCTLs that user–mode may send ================================*/
-#define IOCTL_NOVACACHE_GET_STATS CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 /*=== Simple statistics structure ====================================*/
 typedef struct _NOVACACHE_STATS
@@ -54,6 +49,18 @@ typedef struct _SHARED_MEM_BLOCK_DESC {
 #define SHARED_MEM_FLAG_DIRTY          0x00000004  /* Block data is dirty (needs flush) */
 #define SHARED_MEM_FLAG_INVALIDATE     0x00000008  /* File is truncated/deleted/renamed (invalidate L1/L2) */
 
+/* I/O classification packed in bits 7:4 of SHARED_MEM_BLOCK_DESC.Flags */
+#define SHARED_MEM_IO_CLASS_SHIFT      4
+#define SHARED_MEM_IO_CLASS_MASK       0x000000F0
+
+#define SHARED_MEM_FLAG_L2_HIT         0x00000100  /* Kernel served L2 hit; promote block into L1 RAM */
+
+#define IO_CLASS_NORMAL                0  /* Reject-First L2 admission */
+#define IO_CLASS_SYSTEM_CODE           1  /* .exe, .dll, .sys, .mui, \Windows\System32\ */
+#define IO_CLASS_GAME_AND_SHADER       2  /* Shader caches, game archives, Steam/Epic/GOG */
+#define IO_CLASS_SMALL_RANDOM_META     3  /* .sqlite/.db/.ldb/.sst/.json/.ini/.cfg/.xml/... */
+#define IO_CLASS_BYPASS_L2             4  /* Browser Cache_Data/Media Cache, .tmp/.log, >=100MB media */
+
 typedef struct _SHARED_MEM_HEADER {
     volatile ULONG64 Head;
     volatile ULONG64 Tail;
@@ -80,6 +87,28 @@ typedef struct _CACHE_DIRECTORY_ENTRY {
     volatile ULONG64 SequenceNum;  /* generation counter — incremented on every update */
     PVOID FileObject;              /* FileObject pointer — disambiguates same-offset writes from different files */
 } CACHE_DIRECTORY_ENTRY, *PCACHE_DIRECTORY_ENTRY;
+
+#define NOVACACHE_MAX_L2_BACKENDS      8
+
+/* CACHE_DIRECTORY_ENTRY.Valid bit layout (zero ABI change):
+ *   bit 0:      valid flag (1 = occupied, 0 = empty)
+ *   bits 2:1:   saturating 2-bit kernel hit counter (0..3)
+ *   bit 3:      LZ4 compressed flag (L2 only: 1 = compressed payload at slot start)
+ *   bits 19:4:  compressed byte length (0..65535, L2 only)
+ *   bits 22:20: backend ID (0..7, L2 only) */
+#define CACHE_DIR_VALID_BIT            0x00000001
+#define CACHE_DIR_FREQ_SHIFT           1
+#define CACHE_DIR_FREQ_MASK            0x00000006
+#define CACHE_DIR_COMPRESSED_BIT       0x00000008
+#define CACHE_DIR_COMP_LEN_SHIFT       4
+#define CACHE_DIR_COMP_LEN_MASK        0x000FFFF0
+#define CACHE_DIR_BACKEND_SHIFT        20
+#define CACHE_DIR_BACKEND_MASK         0x00700000
+#define CACHE_DIR_IS_VALID(v)          (((v) & CACHE_DIR_VALID_BIT) != 0)
+#define CACHE_DIR_GET_FREQ(v)          (((ULONG32)(v) & CACHE_DIR_FREQ_MASK) >> CACHE_DIR_FREQ_SHIFT)
+#define CACHE_DIR_IS_COMPRESSED(v)     (((v) & CACHE_DIR_COMPRESSED_BIT) != 0)
+#define CACHE_DIR_GET_COMP_LEN(v)      (((ULONG32)(v) & CACHE_DIR_COMP_LEN_MASK) >> CACHE_DIR_COMP_LEN_SHIFT)
+#define CACHE_DIR_GET_BACKEND(v)       (((ULONG32)(v) & CACHE_DIR_BACKEND_MASK) >> CACHE_DIR_BACKEND_SHIFT)
 
 /*=== Helper macro to get the filter’s instance context ===============*/
 #define GET_INSTANCE_CONTEXT(Instance) \

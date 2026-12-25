@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use crossbeam::queue::ArrayQueue;
-use memmap2::MmapMut;
+use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -8,11 +9,117 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::warn;
 
+#[cfg(windows)]
+const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+#[cfg(windows)]
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+#[cfg(windows)]
+const ERROR_IO_PENDING_CODE: i32 = 997;
+
+struct AlignedBounceBuf {
+    ptr: *mut u8,
+    size: usize,
+}
+
+impl AlignedBounceBuf {
+    fn new(size: usize) -> Result<Self, String> {
+        let layout = Layout::from_size_align(size, 4096).map_err(|e| e.to_string())?;
+        let ptr = unsafe { alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return Err("aligned alloc failed".to_string());
+        }
+        Ok(Self { ptr, size })
+    }
+
+    fn ensure_size(&mut self, size: usize) -> Result<(*mut u8, usize), String> {
+        if self.size < size {
+            let new_buf = Self::new(size)?;
+            *self = new_buf;
+        }
+        Ok((self.ptr, self.size))
+    }
+}
+
+impl Drop for AlignedBounceBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.size > 0 {
+            if let Ok(layout) = Layout::from_size_align(self.size, 4096) {
+                unsafe { dealloc(self.ptr, layout) };
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ThreadOverlappedEvent(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl ThreadOverlappedEvent {
+    fn create() -> Result<Self, String> {
+        use windows::Win32::System::Threading::CreateEventW;
+        let handle = unsafe { CreateEventW(None, false, false, None) }
+            .map_err(|e| format!("CreateEventW failed: {:?}", e))?;
+        Ok(Self(handle))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ThreadOverlappedEvent {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static BOUNCE_BUF: RefCell<Option<AlignedBounceBuf>> = const { RefCell::new(None) };
+    #[cfg(windows)]
+    static IO_EVENT: RefCell<Option<ThreadOverlappedEvent>> = const { RefCell::new(None) };
+}
+
+fn with_bounce_buf<F, R>(size: usize, f: F) -> Result<R, String>
+where
+    F: FnOnce(&mut [u8]) -> Result<R, String>,
+{
+    BOUNCE_BUF.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        if opt.is_none() {
+            *opt = Some(AlignedBounceBuf::new(size)?);
+        }
+        let buf = opt.as_mut().unwrap();
+        let (ptr, _) = buf.ensure_size(size)?;
+        let slice = unsafe { std::slice::from_raw_parts_mut(ptr, size) };
+        f(slice)
+    })
+}
+
+#[cfg(windows)]
+fn with_io_event<F, R>(f: F) -> Result<R, String>
+where
+    F: FnOnce(windows::Win32::Foundation::HANDLE) -> Result<R, String>,
+{
+    IO_EVENT.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        if opt.is_none() {
+            *opt = Some(ThreadOverlappedEvent::create()?);
+        }
+        f(opt.as_ref().unwrap().0)
+    })
+}
+
+enum TierFile {
+    /// Lock-free parallel direct I/O using overlapped Win32 ReadFile/WriteFile.
+    #[cfg(windows)]
+    OverlappedDirect(File),
+    /// Fallback for small unaligned block sizes (tests) or non-Windows platforms.
+    Buffered(Mutex<File>),
+}
+
 pub struct SsdTier {
-    /// Memory-mapped file for zero-copy reads/writes
-    mmap: Option<Mutex<MmapMut>>,
-    /// Fallback file I/O when memory-mapping is unavailable
-    file: Option<Mutex<File>>,
+    file: TierFile,
     free_slots: Arc<ArrayQueue<usize>>,
     block_size: usize,
     total_slots: usize,
@@ -22,21 +129,27 @@ pub struct SsdTier {
 impl SsdTier {
     pub fn new(path: &Path, size_bytes: u64, block_size: usize) -> Result<Self> {
         let total_slots = size_bytes as usize / block_size;
-        let file = OpenOptions::new()
+
+        // Step 1: Open without NO_BUFFERING to set sparse + length
+        let setup_file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .open(path)
-            .context("Failed to open SSD cache file")?;
+            .context("Failed to create SSD cache file")?;
 
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
             use windows::Win32::Foundation::HANDLE;
-            use windows::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+            use windows::Win32::Storage::FileSystem::{
+                GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
+                FILE_FLAGS_AND_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
+            };
             use windows::Win32::System::IO::DeviceIoControl;
+            use windows::Win32::System::Ioctl::FSCTL_SET_SPARSE;
 
-            let handle = HANDLE(file.as_raw_handle() as _);
+            let handle = HANDLE(setup_file.as_raw_handle() as _);
             unsafe {
                 if let Err(e) =
                     DeviceIoControl(handle, FSCTL_SET_SPARSE, None, 0, None, 0, None, None)
@@ -47,26 +160,56 @@ impl SsdTier {
                         e
                     );
                 }
+                let wide: Vec<u16> = path
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let attrs = GetFileAttributesW(windows::core::PCWSTR(wide.as_ptr()));
+                if attrs != INVALID_FILE_ATTRIBUTES {
+                    let _ = SetFileAttributesW(
+                        windows::core::PCWSTR(wide.as_ptr()),
+                        FILE_FLAGS_AND_ATTRIBUTES(attrs | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0),
+                    );
+                }
             }
         }
 
-        file.set_len(size_bytes)
+        setup_file
+            .set_len(size_bytes)
             .context("Failed to pre-allocate SSD cache file")?;
+        drop(setup_file);
 
-        // SAFETY: The file will not be truncated while the mapping exists
-        let (mmap, file_fallback) = match unsafe { MmapMut::map_mut(&file) } {
-            Ok(m) => {
-                drop(file);
-                (Some(Mutex::new(m)), None)
-            }
-            Err(e) => {
-                warn!(
-                    "Failed to memory-map L2 cache file, falling back to file I/O: {:?}",
-                    e
-                );
-                (None, Some(Mutex::new(file)))
+        // Step 2: Reopen with FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED when 4KB-aligned
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let use_direct = block_size % 4096 == 0;
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create(false);
+            if use_direct {
+                opts.custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
+                TierFile::OverlappedDirect(
+                    opts.open(path)
+                        .context("Failed to reopen SSD cache file for overlapped direct I/O")?,
+                )
+            } else {
+                TierFile::Buffered(Mutex::new(
+                    opts.open(path)
+                        .context("Failed to reopen SSD cache file")?,
+                ))
             }
         };
+
+        #[cfg(not(windows))]
+        let file = TierFile::Buffered(Mutex::new(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(false)
+                .open(path)
+                .context("Failed to reopen SSD cache file")?,
+        ));
 
         let free_slots = Arc::new(ArrayQueue::new(total_slots));
         for i in 0..total_slots {
@@ -76,8 +219,7 @@ impl SsdTier {
         }
 
         Ok(Self {
-            mmap,
-            file: file_fallback,
+            file,
             free_slots,
             block_size,
             total_slots,
@@ -113,6 +255,67 @@ impl SsdTier {
         }
     }
 
+    #[cfg(windows)]
+    fn overlapped_read(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::ReadFile;
+        use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+
+        with_io_event(|event| {
+            let handle = HANDLE(file.as_raw_handle() as _);
+            let mut ov = OVERLAPPED::default();
+            ov.Anonymous.Anonymous.Offset = offset as u32;
+            ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+            ov.hEvent = event;
+
+            let mut bytes_read = 0u32;
+            let res = unsafe { ReadFile(handle, Some(buf), Some(&mut bytes_read), Some(&mut ov)) };
+            if let Err(e) = res {
+                let win32 = e.code().0 & 0xFFFF;
+                if win32 == ERROR_IO_PENDING_CODE {
+                    unsafe { GetOverlappedResult(handle, &ov, &mut bytes_read, true) }
+                        .map_err(|err| format!("GetOverlappedResult(read) failed: {:?}", err))?;
+                } else {
+                    return Err(format!("ReadFile failed: {:?}", e));
+                }
+            }
+            Ok(bytes_read as usize)
+        })
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::Other, msg))
+    }
+
+    #[cfg(windows)]
+    fn overlapped_write(file: &File, offset: u64, buf: &[u8]) -> std::io::Result<usize> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::WriteFile;
+        use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+
+        with_io_event(|event| {
+            let handle = HANDLE(file.as_raw_handle() as _);
+            let mut ov = OVERLAPPED::default();
+            ov.Anonymous.Anonymous.Offset = offset as u32;
+            ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+            ov.hEvent = event;
+
+            let mut bytes_written = 0u32;
+            let res =
+                unsafe { WriteFile(handle, Some(buf), Some(&mut bytes_written), Some(&mut ov)) };
+            if let Err(e) = res {
+                let win32 = e.code().0 & 0xFFFF;
+                if win32 == ERROR_IO_PENDING_CODE {
+                    unsafe { GetOverlappedResult(handle, &ov, &mut bytes_written, true) }
+                        .map_err(|err| format!("GetOverlappedResult(write) failed: {:?}", err))?;
+                } else {
+                    return Err(format!("WriteFile failed: {:?}", e));
+                }
+            }
+            Ok(bytes_written as usize)
+        })
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::Other, msg))
+    }
+
     pub fn read(&self, slot_id: usize, dst: &mut [u8]) -> Result<(), String> {
         if !self.is_healthy() {
             return Err("SSD cache tier is unhealthy (device removed or I/O error)".to_string());
@@ -123,29 +326,48 @@ impl SsdTier {
         if dst.len() > self.block_size {
             return Err("Destination buffer too large".to_string());
         }
+        if dst.is_empty() {
+            return Ok(());
+        }
 
-        let offset = (slot_id * self.block_size) as usize;
+        let offset = (slot_id as u64) * (self.block_size as u64);
         let len = dst.len();
 
-        if let Some(mmap) = &self.mmap {
-            let guard = mmap.lock().unwrap();
-            dst.copy_from_slice(&guard[offset..offset + len]);
-            Ok(())
-        } else if let Some(file) = &self.file {
-            let mut guard = file.lock().unwrap();
-            match guard
-                .seek(SeekFrom::Start(offset as u64))
-                .and_then(|_| guard.read_exact(dst))
-            {
-                Ok(()) => Ok(()),
-                Err(e) => {
-                    self.mark_unhealthy();
-                    Err(format!("SSD read failed: {:?}", e))
+        let result: Result<(), String> = match &self.file {
+            #[cfg(windows)]
+            TierFile::OverlappedDirect(file) => with_bounce_buf(self.block_size, |bounce| {
+                let read = Self::overlapped_read(file, offset, bounce)
+                    .map_err(|e| format!("SSD overlapped read failed: {:?}", e))?;
+                if read < len {
+                    return Err(format!(
+                        "SSD short read: expected {} bytes, got {}",
+                        len, read
+                    ));
                 }
+                dst.copy_from_slice(&bounce[..len]);
+                Ok(())
+            }),
+            TierFile::Buffered(mutex) => {
+                let mut guard = mutex.lock().unwrap();
+                (|| -> std::io::Result<()> {
+                    guard.seek(SeekFrom::Start(offset))?;
+                    with_bounce_buf(self.block_size, |bounce| {
+                        guard
+                            .read_exact(bounce)
+                            .map_err(|e| e.to_string())?;
+                        dst.copy_from_slice(&bounce[..len]);
+                        Ok(())
+                    })
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+                })()
+                .map_err(|e| format!("SSD read failed: {:?}", e))
             }
-        } else {
-            Err("No backing store available".to_string())
+        };
+
+        if result.is_err() {
+            self.mark_unhealthy();
         }
+        result
     }
 
     pub fn write(&self, slot_id: usize, src: &[u8]) -> Result<(), String> {
@@ -158,29 +380,151 @@ impl SsdTier {
         if src.len() > self.block_size {
             return Err("Source buffer too large".to_string());
         }
+        if src.is_empty() {
+            return Ok(());
+        }
 
-        let offset = (slot_id * self.block_size) as usize;
+        let offset = (slot_id as u64) * (self.block_size as u64);
         let len = src.len();
 
-        if let Some(mmap) = &self.mmap {
-            let mut guard = mmap.lock().unwrap();
-            guard[offset..offset + len].copy_from_slice(src);
-            Ok(())
-        } else if let Some(file) = &self.file {
-            let mut guard = file.lock().unwrap();
-            match guard
-                .seek(SeekFrom::Start(offset as u64))
-                .and_then(|_| guard.write_all(src))
-            {
-                Ok(()) => Ok(()),
-                Err(e) => {
-                    self.mark_unhealthy();
-                    Err(format!("SSD write failed: {:?}", e))
+        let result: Result<(), String> = match &self.file {
+            #[cfg(windows)]
+            TierFile::OverlappedDirect(file) => with_bounce_buf(self.block_size, |bounce| {
+                bounce[..len].copy_from_slice(src);
+                if len < self.block_size {
+                    bounce[len..].fill(0);
                 }
+                let written = Self::overlapped_write(file, offset, bounce)
+                    .map_err(|e| format!("SSD overlapped write failed: {:?}", e))?;
+                if written != self.block_size {
+                    return Err(format!(
+                        "SSD short write: expected {} bytes, got {}",
+                        self.block_size, written
+                    ));
+                }
+                Ok(())
+            }),
+            TierFile::Buffered(mutex) => {
+                let mut guard = mutex.lock().unwrap();
+                (|| -> std::io::Result<()> {
+                    guard.seek(SeekFrom::Start(offset))?;
+                    with_bounce_buf(self.block_size, |bounce| {
+                        bounce[..len].copy_from_slice(src);
+                        if len < self.block_size {
+                            bounce[len..].fill(0);
+                        }
+                        guard.write_all(bounce).map_err(|e| e.to_string())
+                    })
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+                })()
+                .map_err(|e| format!("SSD write failed: {:?}", e))
             }
-        } else {
-            Err("No backing store available".to_string())
+        };
+
+        if result.is_err() {
+            self.mark_unhealthy();
         }
+        result
+    }
+
+    /// Read only the 4 KB-aligned prefix covering `exact_len` bytes of a slot.
+    pub fn read_trimmed(&self, slot_id: usize, exact_len: usize, dst: &mut [u8]) -> Result<(), String> {
+        if !self.is_healthy() {
+            return Err("SSD cache tier is unhealthy (device removed or I/O error)".to_string());
+        }
+        if slot_id >= self.total_slots {
+            return Err("Invalid slot ID".to_string());
+        }
+        if exact_len > dst.len() || exact_len > self.block_size {
+            return Err("Invalid trimmed read length".to_string());
+        }
+        if exact_len == 0 {
+            return Ok(());
+        }
+
+        let aligned_len = ((exact_len + 4095) & !4095).min(self.block_size);
+        let offset = (slot_id as u64) * (self.block_size as u64);
+
+        let result: Result<(), String> = match &self.file {
+            #[cfg(windows)]
+            TierFile::OverlappedDirect(file) => with_bounce_buf(aligned_len, |bounce| {
+                let read = Self::overlapped_read(file, offset, bounce)
+                    .map_err(|e| format!("SSD trimmed read failed: {:?}", e))?;
+                if read < exact_len {
+                    return Err(format!(
+                        "SSD trimmed short read: expected >= {} bytes, got {}",
+                        exact_len, read
+                    ));
+                }
+                dst[..exact_len].copy_from_slice(&bounce[..exact_len]);
+                Ok(())
+            }),
+            TierFile::Buffered(mutex) => {
+                let mut guard = mutex.lock().unwrap();
+                (|| -> std::io::Result<()> {
+                    guard.seek(SeekFrom::Start(offset))?;
+                    guard.read_exact(&mut dst[..exact_len])
+                })()
+                .map_err(|e| format!("SSD trimmed read failed: {:?}", e))
+            }
+        };
+
+        if result.is_err() {
+            self.mark_unhealthy();
+        }
+        result
+    }
+
+    /// Write only the 4 KB-aligned prefix covering `src.len()` bytes of a slot.
+    pub fn write_trimmed(&self, slot_id: usize, src: &[u8]) -> Result<(), String> {
+        if !self.is_healthy() {
+            return Err("SSD cache tier is unhealthy (device removed or I/O error)".to_string());
+        }
+        if slot_id >= self.total_slots {
+            return Err("Invalid slot ID".to_string());
+        }
+        if src.len() > self.block_size {
+            return Err("Source buffer too large".to_string());
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+
+        let aligned_len = ((src.len() + 4095) & !4095).min(self.block_size);
+        let offset = (slot_id as u64) * (self.block_size as u64);
+        let len = src.len();
+
+        let result: Result<(), String> = match &self.file {
+            #[cfg(windows)]
+            TierFile::OverlappedDirect(file) => with_bounce_buf(aligned_len, |bounce| {
+                bounce[..len].copy_from_slice(src);
+                if len < aligned_len {
+                    bounce[len..].fill(0);
+                }
+                let written = Self::overlapped_write(file, offset, bounce)
+                    .map_err(|e| format!("SSD trimmed write failed: {:?}", e))?;
+                if written != aligned_len {
+                    return Err(format!(
+                        "SSD trimmed short write: expected {} bytes, got {}",
+                        aligned_len, written
+                    ));
+                }
+                Ok(())
+            }),
+            TierFile::Buffered(mutex) => {
+                let mut guard = mutex.lock().unwrap();
+                (|| -> std::io::Result<()> {
+                    guard.seek(SeekFrom::Start(offset))?;
+                    guard.write_all(src)
+                })()
+                .map_err(|e| format!("SSD trimmed write failed: {:?}", e))
+            }
+        };
+
+        if result.is_err() {
+            self.mark_unhealthy();
+        }
+        result
     }
 
     pub fn reserve_slots(&self, slots_to_reserve: &[usize]) {
@@ -221,12 +565,10 @@ impl SsdTier {
                 "SSD cache tier is unhealthy",
             ));
         }
-        if let Some(mmap) = &self.mmap {
-            mmap.lock().unwrap().flush()
-        } else if let Some(file) = &self.file {
-            file.lock().unwrap().sync_data()
-        } else {
-            Ok(())
+        match &self.file {
+            #[cfg(windows)]
+            TierFile::OverlappedDirect(file) => file.sync_data(),
+            TierFile::Buffered(mutex) => mutex.lock().unwrap().sync_data(),
         }
     }
 }
@@ -240,8 +582,8 @@ mod tests {
     fn test_ssd_tier_basic() -> Result<()> {
         let temp_dir = std::env::temp_dir();
         let path = temp_dir.join("ssd_test_basic.bin");
-        let size_bytes = 1024 * 64; // 64KB
-        let block_size = 1024; // 1KB per slot
+        let size_bytes = 1024 * 64;
+        let block_size = 1024;
         let ssd = SsdTier::new(&path, size_bytes, block_size)?;
 
         assert!(ssd.is_healthy());
@@ -265,8 +607,8 @@ mod tests {
     fn test_ssd_tier_concurrent() -> Result<()> {
         let temp_dir = std::env::temp_dir();
         let path = temp_dir.join("ssd_test_concurrent.bin");
-        let size_bytes = 1024 * 1024; // 1MB
-        let block_size = 1024; // 1KB
+        let size_bytes = 1024 * 1024;
+        let block_size = 1024;
         let ssd = Arc::new(SsdTier::new(&path, size_bytes, block_size)?);
 
         let mut handles = Vec::new();
@@ -290,6 +632,49 @@ mod tests {
         }
 
         assert_eq!(ssd.free_slots(), 1024);
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn test_ssd_tier_direct_io_parallel_64k() -> Result<()> {
+        let temp_dir = std::env::temp_dir();
+        let path = temp_dir.join("ssd_test_direct_64k.bin");
+        let block_size = 64 * 1024;
+        let total_slots = 64usize;
+        let ssd = Arc::new(SsdTier::new(
+            &path,
+            (block_size * total_slots) as u64,
+            block_size,
+        )?);
+
+        let mut handles = Vec::new();
+        for t in 0..8u8 {
+            let ssd_clone = ssd.clone();
+            handles.push(thread::spawn(move || {
+                for iter in 0..4u8 {
+                    let slot = ssd_clone.allocate().expect("Failed to allocate 64K slot");
+                    let pattern = t.wrapping_mul(17).wrapping_add(iter);
+                    let data = vec![pattern; block_size];
+                    ssd_clone.write(slot, &data).expect("Direct write failed");
+
+                    let mut read_data = vec![0u8; block_size];
+                    ssd_clone
+                        .read(slot, &mut read_data)
+                        .expect("Direct read failed");
+                    assert_eq!(data, read_data);
+
+                    ssd_clone.free(slot);
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().expect("Thread panicked");
+        }
+
+        ssd.flush()?;
+        assert_eq!(ssd.free_slots(), total_slots);
         let _ = std::fs::remove_file(path);
         Ok(())
     }

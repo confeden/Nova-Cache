@@ -11,6 +11,9 @@ pub struct FilterPort {
     handle: HANDLE,
 }
 
+unsafe impl Send for FilterPort {}
+unsafe impl Sync for FilterPort {}
+
 impl FilterPort {
     /// Connects to a minifilter communication port by name, passing connection context.
     ///
@@ -87,6 +90,79 @@ impl FilterPort {
     /// Exposes the raw Windows handle for this port.
     pub fn raw_handle(&self) -> RawHandle {
         self.handle.0 as _
+    }
+
+    /// Ask the kernel driver to detach and close all L2 backing files safely.
+    pub fn detach_l2(&self) -> Result<(), windows::core::Error> {
+        self.detach_l2_backend(u32::MAX)
+    }
+
+    /// Ask the kernel driver to detach and close a specific L2 backend (`0..7`) or all (`u32::MAX`).
+    pub fn detach_l2_backend(&self, backend_id: u32) -> Result<(), windows::core::Error> {
+        let req = crate::messages::DriverRequest::new_detach_l2_backend(backend_id);
+        let mut resp = [0u8; std::mem::size_of::<crate::messages::DriverStats>()];
+        let _ = self.send_message(bytemuck::bytes_of(&req), &mut resp)?;
+        Ok(())
+    }
+
+    /// Ask the kernel driver to open and attach backend 0 (`\??\X:\l2_cache.dat`).
+    pub fn attach_l2(&self, nt_path: &str) -> Result<(), windows::core::Error> {
+        self.attach_l2_backend(0, nt_path)
+    }
+
+    /// Ask the kernel driver to open and attach a specific L2 backend (`0..7`).
+    pub fn attach_l2_backend(
+        &self,
+        backend_id: u32,
+        nt_path: &str,
+    ) -> Result<(), windows::core::Error> {
+        let req = crate::messages::DriverRequest::new_attach_l2_backend(backend_id, nt_path);
+        let mut resp = [0u8; std::mem::size_of::<crate::messages::DriverStats>()];
+        let _ = self.send_message(bytemuck::bytes_of(&req), &mut resp)?;
+        Ok(())
+    }
+
+    /// Query whether the kernel driver currently considers any L2 backend online.
+    pub fn is_l2_online(&self) -> bool {
+        let req = crate::messages::DriverRequest::new_get_l2_status();
+        let mut resp = [0u8; std::mem::size_of::<crate::messages::DriverStats>()];
+        self.send_message(bytemuck::bytes_of(&req), &mut resp).is_ok()
+    }
+
+    /// Query per-backend driver status bitmasks: returns `(online_mask, tripped_mask)`.
+    pub fn get_l2_status_mask(&self) -> Result<(u64, u64), windows::core::Error> {
+        let req = crate::messages::DriverRequest::new_get_l2_status_mask();
+        let mut resp = [0u8; std::mem::size_of::<crate::messages::DriverStats>()];
+        let _ = self.send_message(bytemuck::bytes_of(&req), &mut resp)?;
+        let stats: &crate::messages::DriverStats = bytemuck::from_bytes(&resp);
+        Ok((stats.read_operations, stats.write_operations))
+    }
+
+    /// Clear a kernel file-invalidation fence once user-mode has purged all cached blocks for `(volume_id, file_id)`.
+    pub fn clear_file_fence(&self, volume_id: u32, file_id: u64) -> Result<(), windows::core::Error> {
+        let req = crate::messages::DriverRequest::new_clear_file_fence(volume_id, file_id);
+        let mut resp = [0u8; std::mem::size_of::<crate::messages::DriverStats>()];
+        let _ = self.send_message(bytemuck::bytes_of(&req), &mut resp)?;
+        Ok(())
+    }
+
+    /// Push per-backend zero-regression queue cap & multi-chunk bypass hints to the kernel driver.
+    pub fn set_l2_backend_hints(
+        &self,
+        backend_id: u32,
+        is_hot_stripe: bool,
+        max_batch_chunks: u8,
+        max_inflight: u8,
+    ) -> Result<(), windows::core::Error> {
+        let req = crate::messages::DriverRequest::new_set_l2_backend_hints(
+            backend_id,
+            is_hot_stripe,
+            max_batch_chunks,
+            max_inflight,
+        );
+        let mut resp = [0u8; std::mem::size_of::<crate::messages::DriverStats>()];
+        let _ = self.send_message(bytemuck::bytes_of(&req), &mut resp)?;
+        Ok(())
     }
 }
 

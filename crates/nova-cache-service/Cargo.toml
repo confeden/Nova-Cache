@@ -1,9 +1,10 @@
 [package]
 name = "nova-cache-service"
-version = "0.94.0"
+version = "1.0.0"
 edition = "2021"
-description = "Windows service binary — orchestrates cache engine, driver comm, KDU, and monitoring"
-license = "MIT"
+description = "Windows service binary — orchestrates cache engine, driver comm, and monitoring"
+license-file = "../../LICENSE"
+publish = false
 
 [[bin]]
 name = "nova-cache-service"
@@ -22,7 +23,6 @@ serde_json = { workspace = true }
 parking_lot = { workspace = true }
 nova-cache-core = { path = "../nova-cache-core" }
 nova-cache-driver-comm = { path = "../nova-cache-driver-comm" }
-nova-cache-kdu = { path = "../nova-cache-kdu" }
 nova-cache-monitor = { path = "../nova-cache-monitor" }
 bytemuck = { workspace = true }
 crossbeam = { workspace = true }

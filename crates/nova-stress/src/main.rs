@@ -124,7 +124,7 @@ impl Stats {
     }
 }
 
-fn write_test_file(path: &str, idx: usize, file_size: usize, fill_byte: u8) -> Result<()> {
+fn write_test_file(path: &str, _idx: usize, file_size: usize, fill_byte: u8) -> Result<()> {
     let mut data = vec![0u8; file_size];
     data[4..].fill(fill_byte);
     let data_crc = simple_crc32(&data[4..]);

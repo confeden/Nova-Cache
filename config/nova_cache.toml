@@ -6,16 +6,16 @@ log_path = 'C:\ProgramData\NovaCache\nova_cache.log'
 [cache]
 l1_size_mb = 512
 block_size_kb = 64
-algorithm = "arc"
+algorithm = "s3fifo"
 flush_interval_ms = 500
 flush_interval_max_ms = 5000
 flush_dirty_threshold = 128
 max_dirty_blocks = 4096
 
 [cache.l2]
-enable = true
-path = 'I:\l2_cache.dat'
-size_gb = 111
+enable = false
+path = ''
+size_gb = 0
 backends = []
 cache_sequential = true
 
@@ -36,16 +36,5 @@ prefetch_min_window_mb = 1
 prefetch_max_window_mb = 64
 max_block_metadata = 100000
 
-[kdu]
-provider_id = 21
-kdu_path = 'E:\Programs\KDU\kdu.exe'
+[driver]
 auto_load_driver = true
-fallback_providers = [
-    16,
-    17,
-    22,
-]
-
-[[volumes]]
-volume = "D"
-enabled = true

@@ -64,7 +64,7 @@
       <IgnoreAllDefaultLibraries>true</IgnoreAllDefaultLibraries>
       <AdditionalDependencies>ntoskrnl.lib;hal.lib;fltMgr.lib;BufferOverflowK.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalLibraryDirectories>C:\Program Files (x86)\Windows Kits\10\Lib\10.0.28000.0\km\x64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalOptions>/DRIVER /SECTION:INIT,d /IGNORE:4078,4198,4210 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/DRIVER /INTEGRITYCHECK /SECTION:INIT,d /IGNORE:4078,4198,4210 %(AdditionalOptions)</AdditionalOptions>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
   </ItemDefinitionGroup>
@@ -90,7 +90,7 @@
       <IgnoreAllDefaultLibraries>true</IgnoreAllDefaultLibraries>
       <AdditionalDependencies>ntoskrnl.lib;hal.lib;fltMgr.lib;BufferOverflowK.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalLibraryDirectories>C:\Program Files (x86)\Windows Kits\10\Lib\10.0.28000.0\km\x64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalOptions>/DRIVER /SECTION:INIT,d /IGNORE:4078,4198,4210 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/DRIVER /INTEGRITYCHECK /SECTION:INIT,d /IGNORE:4078,4198,4210 %(AdditionalOptions)</AdditionalOptions>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>

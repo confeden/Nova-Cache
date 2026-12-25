@@ -1,12 +1,24 @@
 use crossbeam::channel::Receiver;
-use dashmap::DashSet;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek};
-use std::os::windows::fs::OpenOptionsExt;
-use std::sync::Arc;
+use dashmap::{DashMap, DashSet};
+use std::alloc::{alloc, dealloc, Layout};
+use std::sync::{Arc, OnceLock};
 use tracing::info;
 
-use crate::orchestrator::{CachedBlockData, SlotLocation};
+#[cfg(windows)]
+use windows::core::PCWSTR;
+#[cfg(windows)]
+use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+#[cfg(windows)]
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FileIdType, GetFileSizeEx, GetFinalPathNameByHandleW, OpenFileById, ReadFile,
+    SetFilePointerEx, FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING,
+    FILE_GENERIC_READ, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GETFINALPATHNAMEBYHANDLE_FLAGS,
+    OPEN_EXISTING,
+};
+
+use crate::orchestrator::SlotLocation;
+use nova_cache_driver_comm::shared_mem::IoClass;
 
 #[derive(Debug, Clone, Copy)]
 pub struct BlockMetadata {
@@ -15,16 +27,111 @@ pub struct BlockMetadata {
     pub file_object: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrefetchSource {
+    Markov,
+    Leap,
+    BundleHead,
+    SubblockFill,
+}
+
+/// TTL for the unopenable-file negative cache (ms).
+const UNOPENABLE_TTL_MS: u64 = 60_000;
+const UNOPENABLE_MAX_ENTRIES: usize = 4096;
+/// Maximum queue age before a speculative HDD prefetch job is dropped as stale.
+const STALE_HDD_JOB_MS: u64 = 150;
+
+pub(crate) fn is_file_unopenable(
+    state: &crate::orchestrator::ServiceStateShared,
+    volume_id: u32,
+    file_object: u64,
+    now_ms: u64,
+) -> bool {
+    if file_object == 0 {
+        return true;
+    }
+    if let Some(entry) = state.unopenable_files.get(&(volume_id, file_object)) {
+        if now_ms.saturating_sub(*entry.value()) < UNOPENABLE_TTL_MS {
+            return true;
+        }
+        drop(entry);
+        state.unopenable_files.remove(&(volume_id, file_object));
+    }
+    false
+}
+
+pub(crate) fn mark_file_unopenable(
+    state: &crate::orchestrator::ServiceStateShared,
+    volume_id: u32,
+    file_object: u64,
+    now_ms: u64,
+) {
+    if file_object == 0 {
+        return;
+    }
+    if state.unopenable_files.len() >= UNOPENABLE_MAX_ENTRIES {
+        let keys: Vec<(u32, u64)> = state
+            .unopenable_files
+            .iter()
+            .take(UNOPENABLE_MAX_ENTRIES / 2)
+            .map(|e| *e.key())
+            .collect();
+        for k in keys {
+            state.unopenable_files.remove(&k);
+        }
+    }
+    state.unopenable_files.insert((volume_id, file_object), now_ms);
+}
+
+fn job_block_ids(job: &PrefetchJob, block_size: usize, count: usize, stride: i64) -> Vec<(u64, u64)> {
+    let mut out = Vec::with_capacity(count);
+    let bs = block_size as u64;
+    let base_off = job.offset - (job.offset % bs);
+    for k in 0..count {
+        let off_i128 = base_off as i128 + (k as i128) * (stride as i128);
+        if off_i128 < 0 || off_i128 > u64::MAX as i128 {
+            break;
+        }
+        let raw_off = off_i128 as u64;
+        let blk_off = raw_off - (raw_off % bs);
+        let bid = crate::orchestrator::make_block_id(job.volume_id, blk_off, job.file_object);
+        out.push((blk_off, bid));
+    }
+    out
+}
+
+fn cancel_inflight_all(state: &crate::orchestrator::ServiceStateShared, items: &[(u64, u64)]) {
+    for &(_, bid) in items {
+        state.prefetch_telemetry.cancel_inflight(bid);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PrefetchJob {
     pub block_id: u64,
     pub volume_id: u32,
     pub offset: u64,
     pub file_object: u64,
+    /// Number of blocks to prefetch starting at `offset` (default 1, capped to COALESCE_MAX_BLOCKS).
+    pub count: u32,
+    /// Signed byte stride between consecutive blocks in this job (default `block_size as i64`).
+    pub stride_bytes: i64,
+    /// File I/O class (used when `admit_to_l2` is true for sub-block full-block fills).
+    pub io_class: IoClass,
+    /// When true (unaligned sub-block fill), admit fetched full 64 KB blocks to L2 SSD.
+    pub admit_to_l2: bool,
+    /// Originating prefetch subsystem (used for read-only telemetry).
+    pub source: PrefetchSource,
+    /// Monotonic ms timestamp when the job was enqueued (used for lead-time telemetry).
+    pub enqueued_ms: u64,
 }
 
-/// Maximum number of contiguous blocks to merge into a single HDD read.
-const COALESCE_MAX_BLOCKS: usize = 8;
+/// Maximum number of contiguous or strided blocks to fetch per `OpenFileById` job.
+pub const COALESCE_MAX_BLOCKS: usize = 8;
+
+/// Required buffer alignment for Win32 `FILE_FLAG_NO_BUFFERING`.
+const NO_BUFFERING_ALIGN: usize = 4096;
 
 /// Blocks that have been prefetched but not yet consumed by the application.
 pub type PrefetchedSet = Arc<DashSet<u64>>;
@@ -33,198 +140,840 @@ pub fn new_prefetched_set() -> PrefetchedSet {
     Arc::new(DashSet::new())
 }
 
+/// RAII wrapper for a Win32 `HANDLE`.
+#[cfg(windows)]
+struct OwnedHandle(HANDLE);
+
+#[cfg(windows)]
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// 4 KB-aligned heap buffer suitable for `FILE_FLAG_NO_BUFFERING` reads.
+struct AlignedBuffer {
+    ptr: *mut u8,
+    layout: Layout,
+    len: usize,
+}
+
+impl AlignedBuffer {
+    fn new(size: usize) -> Option<Self> {
+        let alloc_size = size.max(NO_BUFFERING_ALIGN);
+        let rounded = (alloc_size + NO_BUFFERING_ALIGN - 1) & !(NO_BUFFERING_ALIGN - 1);
+        let layout = Layout::from_size_align(rounded, NO_BUFFERING_ALIGN).ok()?;
+        let ptr = unsafe { alloc(layout) };
+        if ptr.is_null() {
+            return None;
+        }
+        Some(Self {
+            ptr,
+            layout,
+            len: rounded,
+        })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for AlignedBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            dealloc(self.ptr, self.layout);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn get_volume_root_handle(volume_id: u32) -> Option<HANDLE> {
+    if volume_id >= 26 {
+        return None;
+    }
+    static CACHE: OnceLock<DashMap<u32, isize>> = OnceLock::new();
+    let cache = CACHE.get_or_init(DashMap::new);
+
+    if let Some(entry) = cache.get(&volume_id) {
+        return Some(HANDLE(*entry.value() as *mut std::ffi::c_void));
+    }
+
+    let drive_char = (volume_id as u8 + b'A') as char;
+    let vol_path = format!("\\\\.\\{}:\\\0", drive_char);
+    let wide: Vec<u16> = vol_path.encode_utf16().collect();
+
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .ok()?;
+
+    if handle.is_invalid() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+
+    match cache.entry(volume_id) {
+        dashmap::mapref::entry::Entry::Occupied(existing) => {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            Some(HANDLE(*existing.get() as *mut std::ffi::c_void))
+        }
+        dashmap::mapref::entry::Entry::Vacant(vacant) => {
+            vacant.insert(handle.0 as isize);
+            Some(handle)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_handle_by_id(volume_id: u32, file_id: u64) -> Option<OwnedHandle> {
+    if file_id == 0 {
+        return None;
+    }
+    let vol_handle = get_volume_root_handle(volume_id)?;
+    let desc = FILE_ID_DESCRIPTOR {
+        dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
+        Type: FileIdType,
+        Anonymous: FILE_ID_DESCRIPTOR_0 {
+            FileId: file_id as i64,
+        },
+    };
+    let handle = unsafe {
+        OpenFileById(
+            vol_handle,
+            &desc,
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            FILE_FLAG_NO_BUFFERING,
+        )
+    }
+    .ok()?;
+
+    if handle.is_invalid() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    Some(OwnedHandle(handle))
+}
+
+#[cfg(windows)]
+fn read_unbuffered_at(handle: HANDLE, offset: u64, buf: &mut [u8], read_len: usize) -> Option<usize> {
+    let aligned_len = read_len.min(buf.len());
+    unsafe {
+        SetFilePointerEx(handle, offset as i64, None, FILE_BEGIN).ok()?;
+        let mut bytes_read: u32 = 0;
+        ReadFile(handle, Some(&mut buf[..aligned_len]), Some(&mut bytes_read), None).ok()?;
+        Some(bytes_read as usize)
+    }
+}
+
+/// Helper used by tests and diagnostics: open an NTFS file by its 64-bit FileId
+/// using `FILE_FLAG_NO_BUFFERING` and read exact bytes starting at a block-aligned offset.
+#[cfg(windows)]
+pub fn open_file_by_id_and_read(
+    volume_id: u32,
+    file_id: u64,
+    offset: u64,
+    len: usize,
+) -> Option<Vec<u8>> {
+    let file = open_handle_by_id(volume_id, file_id)?;
+    let mut file_size: i64 = 0;
+    unsafe {
+        GetFileSizeEx(file.0, &mut file_size).ok()?;
+    }
+    if file_size <= 0 || offset >= file_size as u64 {
+        return None;
+    }
+    let mut buf = AlignedBuffer::new(len)?;
+    let max_len = buf.len;
+    let n = read_unbuffered_at(file.0, offset, buf.as_mut_slice(), max_len)?;
+    let clamped = n.min(len).min((file_size as u64 - offset) as usize);
+    Some(buf.as_slice()[..clamped].to_vec())
+}
+
+/// Resolve an NTFS file ID to its Win32 path (best-effort, background threads only).
+/// Uses `FILE_READ_ATTRIBUTES` with full sharing so locked game/browser files succeed.
+#[cfg(windows)]
+pub(crate) fn resolve_file_path_by_id(volume_id: u32, file_id: u64) -> Option<String> {
+    if file_id == 0 {
+        return None;
+    }
+    let vol_handle = get_volume_root_handle(volume_id)?;
+    let desc = FILE_ID_DESCRIPTOR {
+        dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
+        Type: FileIdType,
+        Anonymous: FILE_ID_DESCRIPTOR_0 {
+            FileId: file_id as i64,
+        },
+    };
+    let handle = unsafe {
+        OpenFileById(
+            vol_handle,
+            &desc,
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            Default::default(),
+        )
+    }
+    .ok()?;
+    if handle.is_invalid() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let owned = OwnedHandle(handle);
+
+    let mut buf = vec![0u16; 512];
+    let len = unsafe {
+        GetFinalPathNameByHandleW(owned.0, &mut buf, GETFINALPATHNAMEBYHANDLE_FLAGS(0))
+    };
+    if len == 0 {
+        return None;
+    }
+    if (len as usize) >= buf.len() {
+        buf.resize(len as usize + 1, 0);
+        let len2 = unsafe {
+            GetFinalPathNameByHandleW(owned.0, &mut buf, GETFINALPATHNAMEBYHANDLE_FLAGS(0))
+        };
+        if len2 == 0 || (len2 as usize) >= buf.len() {
+            return None;
+        }
+        let s = String::from_utf16_lossy(&buf[..len2 as usize]);
+        return Some(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string());
+    }
+    let s = String::from_utf16_lossy(&buf[..len as usize]);
+    Some(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn resolve_file_path_by_id(_volume_id: u32, _file_id: u64) -> Option<String> {
+    None
+}
+
 /// Check if this block was prefetched. If so, report effectiveness and remove from tracking.
 pub fn check_prefetch_effectiveness(
     block_id: u64,
     prefetched: &PrefetchedSet,
     stats: &nova_cache_core::stats::CacheStats,
     prefetch_engine: &Arc<parking_lot::Mutex<nova_cache_monitor::prefetch::PrefetchEngine>>,
+    telemetry: &crate::prefetch_telemetry::PrefetchTelemetry,
 ) {
+    telemetry.record_foreground_read_hit(block_id, crate::orchestrator::monotonic_ms());
     if prefetched.remove(&block_id).is_some() {
-        stats.prefetch_useful.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        stats
+            .prefetch_useful
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(mut engine) = prefetch_engine.try_lock() {
             engine.report_useful();
         }
     }
 }
 
+fn is_block_in_l1(state: &crate::orchestrator::ServiceStateShared, block_id: u64) -> bool {
+    let cache = state.arc_cache.read().clone();
+    if let Some(cached) = cache.get(&block_id) {
+        matches!(cached.slot, SlotLocation::Pool(_))
+    } else {
+        false
+    }
+}
+
+fn record_prefetched_block(
+    state: &Arc<crate::orchestrator::ServiceStateShared>,
+    block_id: u64,
+    volume_id: u32,
+    offset: u64,
+    file_object: u64,
+    data: Vec<u8>,
+    l2_persistent: Option<nova_cache_core::l2_pool::L2Slot>,
+    io_class: IoClass,
+    admit_to_l2: bool,
+    is_speculative: bool,
+    block_size: usize,
+) {
+    state.block_metadata_map.insert(
+        block_id,
+        BlockMetadata {
+            volume_id,
+            offset,
+            file_object,
+        },
+    );
+    state.register_file_block(volume_id, file_object, block_id);
+    if is_speculative {
+        state.prefetched_blocks.insert(block_id);
+    }
+
+    let mut l2_slot_opt = l2_persistent;
+    if admit_to_l2
+        && l2_slot_opt.is_none()
+        && data.len() == block_size
+        && !state.pending_l2_writes.contains(&block_id)
+        && state.l2_pool.read().is_healthy()
+    {
+        let cache_seq = state.config.read().cache.l2.cache_sequential;
+        let vol_prof = state.volume_stats.volume_intensity_profile(volume_id);
+        let (should_admit, initial_score) = crate::orchestrator::decide_l2_admission(
+            io_class,
+            false,
+            cache_seq,
+            false,
+            &state.tinylfu,
+            block_id,
+            vol_prof.l2_score_delta,
+            vol_prof.suppress_seq_normal,
+        );
+        if should_admit {
+            let placement_class = match io_class {
+                IoClass::GameAndShader => nova_cache_core::l2_placement::PlacementClass::ParallelStripe,
+                IoClass::BypassL2 => nova_cache_core::l2_placement::PlacementClass::ColdOverflow,
+                _ => nova_cache_core::l2_placement::PlacementClass::LatencyCritical,
+            };
+            let chunk_idx = offset / block_size.max(1) as u64;
+            let slot_opt = state
+                .l2_pool
+                .read()
+                .allocate_placed(file_object, chunk_idx, placement_class);
+            if let Some(slot) = slot_opt {
+                let arc_buf = Arc::new(data.clone());
+                state.inflight_l2_blocks.insert(block_id, arc_buf.clone());
+                state.pending_l2_writes.insert(block_id);
+                let _ = state.l2_writer_tx.send(crate::l2_writer::L2WriteJob {
+                    block_id,
+                    volume_id,
+                    offset,
+                    file_object: file_object as usize,
+                    slot: slot.clone(),
+                    data: arc_buf,
+                    is_sequential: false,
+                    initial_score,
+                    retried: false,
+                });
+                l2_slot_opt = Some(slot);
+            }
+        }
+    }
+
+    let (shared_slot, _) = state
+        .shared_ring
+        .read()
+        .insert_l1_cache_returning_slot(volume_id, offset, &data, file_object as usize);
+    let arc_cache = state.arc_cache.read().clone();
+    if let Some(slot) = shared_slot {
+        if crate::orchestrator::insert_into_l1_cache(
+            state,
+            &arc_cache,
+            block_id,
+            slot,
+            data.len(),
+            l2_slot_opt,
+            false,
+        ) && is_speculative
+        {
+            state
+                .stats
+                .prefetch_ops
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+struct SubblockFillGuard<'a> {
+    set: &'a DashSet<u64>,
+    block_id: u64,
+    active: bool,
+}
+
+impl Drop for SubblockFillGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.set.remove(&self.block_id);
+        }
+    }
+}
+
 fn process_prefetch_job(
-    state: &crate::orchestrator::ServiceStateShared,
+    state: &Arc<crate::orchestrator::ServiceStateShared>,
     job: PrefetchJob,
     block_size: usize,
 ) {
-    let already_in_l1 = {
-        let cache = state.arc_cache.read().clone();
-        if let Some(cached) = cache.get(&job.block_id) {
-            matches!(cached.slot, SlotLocation::Pool(_))
-        } else {
-            false
-        }
+    let _guard = SubblockFillGuard {
+        set: &state.inflight_subblock_fills,
+        block_id: job.block_id,
+        active: job.admit_to_l2,
     };
 
-    if already_in_l1 {
+    if job.file_object == 0 || block_size == 0 {
+        return;
+    }
+    let count = (job.count.max(1) as usize).min(COALESCE_MAX_BLOCKS);
+    let stride = if job.stride_bytes == 0 {
+        block_size as i64
+    } else {
+        job.stride_bytes
+    };
+    let is_speculative = !matches!(job.source, PrefetchSource::SubblockFill);
+    let all_items = job_block_ids(&job, block_size, count, stride);
+    if all_items.is_empty() {
         return;
     }
 
-    let cached_l2_slot = {
-        let cache = state.arc_cache.read().clone();
-        cache.get(&job.block_id).and_then(|c| c.l2_persistent.clone())
-    };
+    let now_ms = crate::orchestrator::monotonic_ms();
+    if is_file_unopenable(state, job.volume_id, job.file_object, now_ms) {
+        state
+            .prefetch_telemetry
+            .record_worker_skip_unopenable(job.source);
+        cancel_inflight_all(state, &all_items);
+        return;
+    }
 
-    if let Some(l2_slot) = cached_l2_slot {
-        if !state.pending_l2_writes.contains(&job.block_id) {
-            let mut data = vec![0u8; block_size];
-            if state.l2_pool.read().read(&l2_slot, &mut data).is_ok() {
-                let l2_persistent = Some(l2_slot);
-                insert_into_cache(state, job.block_id, data, l2_persistent);
+    // Multi-block L2 SSD -> L1 RAM fast-path for ALL jobs (count >= 1).
+    // Promotes any resident L2 blocks directly into L1 RAM with zero HDD seek,
+    // leaving only true cold blocks for HDD fetching.
+    let mut skipped_l1 = 0u64;
+    let mut remaining: Vec<(u64, u64)> = Vec::with_capacity(all_items.len());
+    for &(blk_off, bid) in &all_items {
+        if is_block_in_l1(state, bid) {
+            skipped_l1 += 1;
+            state.prefetch_telemetry.cancel_inflight(bid);
+            continue;
+        }
+        let cached_l2_slot = state
+            .l2_index_map
+            .get(&bid)
+            .map(|e| e.slot.clone())
+            .or_else(|| {
+                let cache = state.arc_cache.read().clone();
+                cache.get(&bid).and_then(|c| c.l2_persistent.clone())
+            });
+        if let Some(mut l2_slot) = cached_l2_slot {
+            if !state.pending_l2_writes.contains(&bid)
+                && !state.failed_l2_writes.contains(&bid)
+            {
+                if l2_slot.comp_len == 0 {
+                    if let Some(cl) = state.l2_comp_len_map.get(&bid) {
+                        l2_slot.comp_len = *cl.value();
+                    }
+                }
+                let read_len = l2_slot.effective_len(block_size);
+                let mut data = vec![0u8; read_len];
+                if state.l2_pool.read().read(&l2_slot, &mut data).is_ok() {
+                    let ready_ms = crate::orchestrator::monotonic_ms();
+                    record_prefetched_block(
+                        state,
+                        bid,
+                        job.volume_id,
+                        blk_off,
+                        job.file_object,
+                        data,
+                        Some(l2_slot),
+                        job.io_class,
+                        false,
+                        is_speculative,
+                        block_size,
+                    );
+                    state.prefetch_telemetry.record_worker_l2_promoted(
+                        job.source,
+                        bid,
+                        job.enqueued_ms,
+                        ready_ms,
+                    );
+                    continue;
+                }
+            }
+        }
+        remaining.push((blk_off, bid));
+    }
+
+    if remaining.is_empty() {
+        if count == 1 && skipped_l1 > 0 {
+            state
+                .prefetch_telemetry
+                .record_worker_skip_already_l1(job.source);
+        } else if skipped_l1 > 0 {
+            state
+                .prefetch_telemetry
+                .record_worker_skip_already_cached(job.source, skipped_l1, 0);
+        }
+        return;
+    }
+
+    // BundleHead and Markov are strictly L2 SSD -> L1 RAM pre-warmers (0.35 ms, zero HDD contention).
+    if matches!(job.source, PrefetchSource::BundleHead | PrefetchSource::Markov) {
+        cancel_inflight_all(state, &remaining);
+        return;
+    }
+
+    // Stale-job guard: drop queued speculative HDD fetches older than 150 ms so
+    // workers always stay focused on the game's current loading phase.
+    if is_speculative
+        && job.enqueued_ms > 0
+        && crate::orchestrator::monotonic_ms().saturating_sub(job.enqueued_ms) > STALE_HDD_JOB_MS
+    {
+        state.prefetch_telemetry.record_worker_skip_stale(job.source);
+        cancel_inflight_all(state, &remaining);
+        return;
+    }
+
+    // Leap HDD fallback is allowed ONLY for sequential streams while HDD is idle;
+    // non-game speculative prefetch also yields to active foreground misses (< 25 ms).
+    if job.source == PrefetchSource::Leap {
+        let last_miss = state
+            .last_foreground_miss_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let hdd_busy =
+            last_miss > 0 && crate::orchestrator::monotonic_ms().saturating_sub(last_miss) < 25;
+        if stride != block_size as i64 || hdd_busy {
+            let first_in_l2 = state.l2_index_map.contains_key(&remaining[0].1);
+            state.prefetch_telemetry.record_worker_skip_hdd_busy(
+                job.source,
+                remaining.len() > 1,
+                first_in_l2,
+            );
+            cancel_inflight_all(state, &remaining);
+            return;
+        }
+    } else if is_speculative && job.io_class != IoClass::GameAndShader {
+        let last_miss = state
+            .last_foreground_miss_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if last_miss > 0 && crate::orchestrator::monotonic_ms().saturating_sub(last_miss) < 25 {
+            let first_in_l2 = state.l2_index_map.contains_key(&remaining[0].1);
+            state.prefetch_telemetry.record_worker_skip_hdd_busy(
+                job.source,
+                remaining.len() > 1,
+                first_in_l2,
+            );
+            cancel_inflight_all(state, &remaining);
+            return;
+        }
+    }
+
+    fetch_from_hdd(state, &job, &remaining, block_size, stride, is_speculative);
+}
+
+/// Fetch one or more contiguous or strided blocks from HDD via Win32 `OpenFileById`
+/// using `FILE_FLAG_NO_BUFFERING` so prefetch reads never pollute the OS standby list.
+fn fetch_from_hdd(
+    state: &Arc<crate::orchestrator::ServiceStateShared>,
+    job: &PrefetchJob,
+    remaining: &[(u64, u64)],
+    block_size: usize,
+    stride_bytes: i64,
+    is_speculative: bool,
+) {
+    #[cfg(not(windows))]
+    {
+        let _ = (state, job, remaining, block_size, stride_bytes, is_speculative);
+        return;
+    }
+
+    #[cfg(windows)]
+    {
+        // At most 1 active HDD prefetch per spinning volume to prevent queue thrashing
+        let vol_idx = (job.volume_id as usize).min(25);
+        let Some(_hdd_guard) = state.hdd_prefetch_locks[vol_idx].try_lock() else {
+            state
+                .prefetch_telemetry
+                .record_worker_skip_hdd_lock_busy(job.source);
+            cancel_inflight_all(state, remaining);
+            return;
+        };
+
+        let file = match open_handle_by_id(job.volume_id, job.file_object) {
+            Some(h) => h,
+            None => {
+                mark_file_unopenable(
+                    state,
+                    job.volume_id,
+                    job.file_object,
+                    crate::orchestrator::monotonic_ms(),
+                );
+                state.prefetch_telemetry.record_worker_hdd_error(job.source);
+                cancel_inflight_all(state, remaining);
                 return;
             }
-        }
-    }
+        };
 
-    fetch_from_hdd(state, job);
-}
-
-/// Fetch from HDD, coalescing nearby blocks into a single read.
-fn fetch_from_hdd(
-    state: &crate::orchestrator::ServiceStateShared,
-    job: PrefetchJob,
-) {
-    let block_size = state.config.read().cache.block_size_kb as u32 * 1024;
-    let chunk_offset = job.offset - (job.offset % block_size as u64);
-
-    let max_coalesce = (state.prefetch_sender.len() > 128).then_some(COALESCE_MAX_BLOCKS).unwrap_or(1);
-
-    let mut file_result = {
-        let path = format!("\\\\?\\Volume{{{}}}\\{}", job.volume_id, job.file_object);
-        File::open(&path)
-    };
-
-    if file_result.is_err() && job.file_object == 0 {
-        let drive_char = (job.volume_id as u8 + b'A') as char;
-        let vol_path = format!("\\\\.\\{}:", drive_char);
-        file_result = OpenOptions::new()
-            .read(true)
-            .custom_flags(0x80000000 | 0x00000001)
-            .open(&vol_path);
-    }
-
-    let mut file_obj = match file_result {
-        Ok(f) => f,
-        Err(_) => return,
-    };
-
-    if file_obj.seek(std::io::SeekFrom::Start(chunk_offset)).is_err() {
-        return;
-    }
-
-    // Read the first block (always required)
-    let mut data = vec![0u8; block_size as usize];
-    let bytes_read = match file_obj.read(&mut data) {
-        Ok(n) => n,
-        Err(_) => return,
-    };
-    data.truncate(bytes_read);
-    let crc32 = crate::perf_tracker::crc32c(&data);
-
-    let ring = state.shared_ring.read().clone();
-    ring.insert_l1_cache(job.volume_id, chunk_offset, &data, crc32, job.file_object as usize);
-
-    insert_into_cache(state, job.block_id, data, None);
-
-    // Coalesce: read additional contiguous blocks while the file is seeked
-    if max_coalesce > 1 && bytes_read as usize == block_size as usize {
-        for i in 1..max_coalesce {
-            let next_offset = chunk_offset + i as u64 * block_size as u64;
-            let next_block_id = crate::orchestrator::make_block_id(
+        let mut file_size: i64 = 0;
+        if unsafe { GetFileSizeEx(file.0, &mut file_size) }.is_err() || file_size <= 0 {
+            mark_file_unopenable(
+                state,
                 job.volume_id,
-                next_offset,
                 job.file_object,
+                crate::orchestrator::monotonic_ms(),
             );
-
-            // Stop if already in L1
-            let already = {
-                let cache = state.arc_cache.read().clone();
-                cache.get(&next_block_id).map(|c| matches!(c.slot, SlotLocation::Pool(_))).unwrap_or(false)
-            };
-            if already {
-                break;
-            }
-
-            // Stop if this block is already pending a prefetch or write
-            if state.pending_l2_writes.contains(&next_block_id) {
-                continue;
-            }
-
-            let mut extra = vec![0u8; block_size as usize];
-            match file_obj.read(&mut extra) {
-                Ok(n) if n > 0 => {
-                    extra.truncate(n);
-                    let crc32_extra = crate::perf_tracker::crc32c(&extra);
-                    ring.insert_l1_cache(
-                        job.volume_id,
-                        next_offset,
-                        &extra,
-                        crc32_extra,
-                        job.file_object as usize,
-                    );
-                    insert_into_cache(state, next_block_id, extra, None);
-                }
-                _ => break,
-            }
+            state.prefetch_telemetry.record_worker_hdd_error(job.source);
+            cancel_inflight_all(state, remaining);
+            return;
         }
-    }
-}
+        let file_size = file_size as u64;
 
-fn insert_into_cache(
-    state: &crate::orchestrator::ServiceStateShared,
-    block_id: u64,
-    data: Vec<u8>,
-    l2_persistent: Option<nova_cache_core::l2_pool::L2Slot>,
-) {
-    let pool = state.pool.read().clone();
-    if let Some(l1_slot) = pool.allocate() {
-        if pool.write(l1_slot, &data).is_ok() {
-            state.stats.l1_block_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Tiny < 64 KB files are valid small files already cached in L1, not errors.
+        if job.source == PrefetchSource::SubblockFill && file_size < block_size as u64 {
+            cancel_inflight_all(state, remaining);
+            return;
+        }
 
-            let block_info = CachedBlockData {
-                size: data.len(),
-                slot: SlotLocation::Pool(l1_slot),
-                l2_persistent,
+        // Leap HDD read-ahead is restricted to genuine large streaming files (>= 4 MB)
+        // and capped at 4 blocks (256 KB) so small game bundles never cause wasted HDD seeks.
+        let target = if job.source == PrefetchSource::Leap {
+            if file_size < 4 * 1024 * 1024 {
+                cancel_inflight_all(state, remaining);
+                return;
+            }
+            let capped = remaining.len().min(4);
+            if capped < remaining.len() {
+                cancel_inflight_all(state, &remaining[capped..]);
+            }
+            &remaining[..capped]
+        } else {
+            remaining
+        };
+        if target.is_empty() {
+            return;
+        }
+
+        if stride_bytes == block_size as i64 {
+            // Contiguous batch: coalesce into ONE SetFilePointerEx + ONE ReadFile per run
+            let first_off = target[0].0;
+            if first_off >= file_size {
+                cancel_inflight_all(state, target);
+                return;
+            }
+            let remaining_blocks =
+                ((file_size - first_off) + block_size as u64 - 1) / block_size as u64;
+            let max_blocks = target.len().min(remaining_blocks as usize).min(COALESCE_MAX_BLOCKS);
+            if max_blocks == 0 {
+                cancel_inflight_all(state, target);
+                return;
+            }
+            if max_blocks < target.len() {
+                cancel_inflight_all(state, &target[max_blocks..]);
+            }
+
+            // Skip leading blocks already present in L1 or L2
+            let mut start_idx = 0usize;
+            let mut skipped_l1 = 0u64;
+            let mut skipped_l2 = 0u64;
+            while start_idx < max_blocks {
+                let (_, bid) = target[start_idx];
+                if is_block_in_l1(state, bid) {
+                    skipped_l1 += 1;
+                    state.prefetch_telemetry.cancel_inflight(bid);
+                } else if state.l2_index_map.contains_key(&bid) {
+                    skipped_l2 += 1;
+                    state.prefetch_telemetry.cancel_inflight(bid);
+                } else {
+                    break;
+                }
+                start_idx += 1;
+            }
+            if start_idx >= max_blocks {
+                state.prefetch_telemetry.record_worker_skip_already_cached(
+                    job.source,
+                    skipped_l1,
+                    skipped_l2,
+                );
+                return;
+            }
+
+            let mut run_blocks = 1usize;
+            let mut expected_next_off = target[start_idx].0 + block_size as u64;
+            while start_idx + run_blocks < max_blocks {
+                let (next_off, next_bid) = target[start_idx + run_blocks];
+                if next_off != expected_next_off
+                    || is_block_in_l1(state, next_bid)
+                    || state.l2_index_map.contains_key(&next_bid)
+                {
+                    break;
+                }
+                expected_next_off += block_size as u64;
+                run_blocks += 1;
+            }
+            if start_idx + run_blocks < max_blocks {
+                cancel_inflight_all(state, &target[start_idx + run_blocks..max_blocks]);
+            }
+
+            let batch_offset = target[start_idx].0;
+            let total_bytes = run_blocks * block_size;
+            let mut buf = match AlignedBuffer::new(total_bytes) {
+                Some(b) => b,
+                None => {
+                    cancel_inflight_all(state, &target[start_idx..start_idx + run_blocks]);
+                    return;
+                }
             };
 
-            let arc_cache = state.arc_cache.read().clone();
-            state.stats.prefetch_ops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let bytes_read = match read_unbuffered_at(file.0, batch_offset, buf.as_mut_slice(), total_bytes) {
+                Some(n) if n > 0 => n,
+                _ => {
+                    state.prefetch_telemetry.record_worker_hdd_error(job.source);
+                    cancel_inflight_all(state, &target[start_idx..start_idx + run_blocks]);
+                    return;
+                }
+            };
 
-            let evicted = arc_cache.insert(block_id, block_info);
+            let slice = buf.as_slice();
+            let ready_ms = crate::orchestrator::monotonic_ms();
+            for i in 0..run_blocks {
+                let (blk_off, bid) = target[start_idx + i];
+                let rel_start = i * block_size;
+                if rel_start >= bytes_read || blk_off >= file_size {
+                    state.prefetch_telemetry.cancel_inflight(bid);
+                    continue;
+                }
+                let max_valid = (file_size - blk_off) as usize;
+                let copy_len = (bytes_read - rel_start).min(block_size).min(max_valid);
+                if copy_len == 0 {
+                    state.prefetch_telemetry.cancel_inflight(bid);
+                    continue;
+                }
+                if is_block_in_l1(state, bid) || state.pending_l2_writes.contains(&bid) {
+                    state.prefetch_telemetry.cancel_inflight(bid);
+                    continue;
+                }
 
-            if let Some((_evicted_id, evicted_data)) = evicted {
-                match evicted_data.slot {
-                    SlotLocation::Pool(slot) => {
-                        pool.free(slot);
-                        state.stats.l1_block_count.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    SlotLocation::Ssd(ref slot) => {
-                        state.l2_pool.read().free(slot);
-                        state.stats.l2_block_count.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                        if let Some(ref l2_slot) = evicted_data.l2_persistent {
-                            if l2_slot.backend != slot.backend || l2_slot.slot != slot.slot {
-                                state.l2_pool.read().free(l2_slot);
+                let existing_l2 = state
+                    .l2_index_map
+                    .get(&bid)
+                    .map(|e| e.slot.clone())
+                    .or_else(|| {
+                        let cache = state.arc_cache.read().clone();
+                        cache.get(&bid).and_then(|c| c.l2_persistent.clone())
+                    });
+                record_prefetched_block(
+                    state,
+                    bid,
+                    job.volume_id,
+                    blk_off,
+                    job.file_object,
+                    slice[rel_start..rel_start + copy_len].to_vec(),
+                    existing_l2,
+                    job.io_class,
+                    job.admit_to_l2,
+                    is_speculative,
+                    block_size,
+                );
+                state.prefetch_telemetry.record_worker_hdd_fetched(
+                    job.source,
+                    bid,
+                    job.enqueued_ms,
+                    ready_ms,
+                );
+            }
+        } else {
+            // Strided batch (Leap +2, +4, -1, ...): reuse the single open HANDLE & buffer
+            let mut buf = match AlignedBuffer::new(block_size) {
+                Some(b) => b,
+                None => {
+                    cancel_inflight_all(state, target);
+                    return;
+                }
+            };
+            for &(blk_off, bid) in target {
+                if blk_off >= file_size
+                    || is_block_in_l1(state, bid)
+                    || state.pending_l2_writes.contains(&bid)
+                {
+                    state.prefetch_telemetry.cancel_inflight(bid);
+                    continue;
+                }
+
+                // Prefer L2 hit promotion if available before hitting HDD
+                let cached_l2 = state
+                    .l2_index_map
+                    .get(&bid)
+                    .map(|e| e.slot.clone())
+                    .or_else(|| {
+                        let cache = state.arc_cache.read().clone();
+                        cache.get(&bid).and_then(|c| c.l2_persistent.clone())
+                    });
+                if let Some(mut l2_slot) = cached_l2 {
+                    if !state.failed_l2_writes.contains(&bid) {
+                        if l2_slot.comp_len == 0 {
+                            if let Some(cl) = state.l2_comp_len_map.get(&bid) {
+                                l2_slot.comp_len = *cl.value();
                             }
+                        }
+                        let read_len = l2_slot.effective_len(block_size);
+                        let mut l2_data = vec![0u8; read_len];
+                        if state.l2_pool.read().read(&l2_slot, &mut l2_data).is_ok() {
+                            let ready_ms = crate::orchestrator::monotonic_ms();
+                            record_prefetched_block(
+                                state,
+                                bid,
+                                job.volume_id,
+                                blk_off,
+                                job.file_object,
+                                l2_data,
+                                Some(l2_slot),
+                                job.io_class,
+                                false,
+                                is_speculative,
+                                block_size,
+                            );
+                            state.prefetch_telemetry.record_worker_l2_promoted(
+                                job.source,
+                                bid,
+                                job.enqueued_ms,
+                                ready_ms,
+                            );
+                            continue;
                         }
                     }
                 }
-                // Track prefetch waste: evicted block might never be consumed
-                if state.prefetched_blocks.contains(&_evicted_id) {
-                    state.stats.prefetch_wasted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    state.prefetched_blocks.remove(&_evicted_id);
-                    if let Some(mut engine) = state.prefetch_engine.try_lock() {
-                        engine.report_wasted();
+
+                let bytes_read = match read_unbuffered_at(file.0, blk_off, buf.as_mut_slice(), block_size) {
+                    Some(n) if n > 0 => n,
+                    _ => {
+                        state.prefetch_telemetry.record_worker_hdd_error(job.source);
+                        state.prefetch_telemetry.cancel_inflight(bid);
+                        continue;
                     }
+                };
+                let copy_len = bytes_read.min(block_size).min((file_size - blk_off) as usize);
+                if copy_len == 0 {
+                    state.prefetch_telemetry.cancel_inflight(bid);
+                    continue;
                 }
+                let ready_ms = crate::orchestrator::monotonic_ms();
+                record_prefetched_block(
+                    state,
+                    bid,
+                    job.volume_id,
+                    blk_off,
+                    job.file_object,
+                    buf.as_slice()[..copy_len].to_vec(),
+                    None,
+                    job.io_class,
+                    job.admit_to_l2,
+                    is_speculative,
+                    block_size,
+                );
+                state.prefetch_telemetry.record_worker_hdd_fetched(
+                    job.source,
+                    bid,
+                    job.enqueued_ms,
+                    ready_ms,
+                );
             }
-        } else {
-            pool.free(l1_slot);
         }
     }
 }
@@ -238,13 +987,16 @@ fn prefetch_worker_loop(
     std::thread::Builder::new()
         .name(format!("nova-prefetch-{}", worker_id))
         .spawn(move || {
+            crate::orchestrator::set_thread_background_priority();
             info!("Prefetch worker {} started.", worker_id);
             use std::time::Duration;
 
-            while !state.shutdown_requested.load(std::sync::atomic::Ordering::Relaxed) {
+            while !state
+                .shutdown_requested
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
                 match receiver.recv_timeout(Duration::from_millis(500)) {
                     Ok(job) => {
-                        state.prefetched_blocks.insert(job.block_id);
                         process_prefetch_job(&state, job, block_size);
                     }
                     Err(crossbeam::channel::RecvTimeoutError::Timeout) => {}
@@ -269,4 +1021,66 @@ pub fn start_prefetch_workers(
     }
     info!("Started {} parallel prefetch workers", worker_count);
     handles
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn test_open_file_by_id_reads_exact_bytes() {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+
+        let dir = std::env::temp_dir().join("novacache_open_by_id_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Determine drive letter index (0='A', 2='C', 4='E', ...)
+        let path_str = dir.to_string_lossy();
+        let drive_byte = path_str.as_bytes()[0].to_ascii_uppercase();
+        let volume_id = (drive_byte - b'A') as u32;
+
+        // Test 1: 3 full 64 KB blocks
+        let file_path = dir.join("aligned.bin");
+        let mut expected = vec![0u8; 3 * 65536];
+        for (i, b) in expected.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31) ^ (i >> 8)) & 0xFF) as u8;
+        }
+        std::fs::write(&file_path, &expected).unwrap();
+
+        let f = std::fs::File::open(&file_path).unwrap();
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info).unwrap() };
+        let file_id = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+        drop(f);
+
+        let got = open_file_by_id_and_read(volume_id, file_id, 0, 3 * 65536)
+            .expect("OpenFileById read failed");
+        assert_eq!(got, expected);
+
+        let got_mid = open_file_by_id_and_read(volume_id, file_id, 65536, 65536)
+            .expect("OpenFileById mid-block read failed");
+        assert_eq!(got_mid, expected[65536..2 * 65536]);
+
+        // Test 2: non-block-aligned EOF clamping (70 KB)
+        let short_path = dir.join("short.bin");
+        let short_data: Vec<u8> = (0..(70 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&short_path, &short_data).unwrap();
+
+        let f2 = std::fs::File::open(&short_path).unwrap();
+        let mut info2 = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(HANDLE(f2.as_raw_handle()), &mut info2).unwrap() };
+        let file_id2 = ((info2.nFileIndexHigh as u64) << 32) | (info2.nFileIndexLow as u64);
+        drop(f2);
+
+        let got_tail = open_file_by_id_and_read(volume_id, file_id2, 65536, 65536)
+            .expect("OpenFileById short tail read failed");
+        assert_eq!(got_tail, short_data[65536..]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -132,7 +132,6 @@ crates/
 ├── nova-cache-gui          — Graphical monitor (egui)
 ├── nova-cache-monitor      — Prefetch engine, stats collection
 ├── nova-cache-driver-comm  — Shared memory protocol definitions
-├── nova-cache-kdu          — KDU driver loading interop
 ├── nova-bench              — Benchmarking tool
 └── nova-stress             — Stress testing tool
 driver/
@@ -147,4 +146,4 @@ Built with:
 - [Windows Kernel-Mode Driver Framework (WDK)](https://learn.microsoft.com/en-us/windows-hardware/drivers/)
 - [Rust](https://www.rust-lang.org/) and [tokio](https://tokio.rs/)
 - [egui](https://github.com/emilk/egui) — immediate mode GUI
-- [KDU](https://github.com/hfiref0x/KDU) — kernel driver utility
+

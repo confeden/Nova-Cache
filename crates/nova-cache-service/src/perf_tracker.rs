@@ -87,15 +87,16 @@ impl PerformanceTracker {
     pub fn ticks_to_ns(&self, ticks: u64) -> u64 {
         let freq = self.perf_counter_freq.load(Ordering::Relaxed);
         if freq == 0 {
-            return ticks;
+            return 0;
         }
-        ticks * 1_000_000_000 / freq
+        ((ticks as u128).saturating_mul(1_000_000_000u128) / (freq as u128)) as u64
     }
 
     pub fn record_hdd_read(&mut self, pre_op_tick: u64, post_op_tick: u64) {
         if post_op_tick > 0 {
             let latency_ns = if pre_op_tick > 0 && post_op_tick > pre_op_tick {
                 self.ticks_to_ns(post_op_tick - pre_op_tick)
+                    .min(250_000_000)
             } else {
                 0
             };
@@ -109,6 +110,7 @@ impl PerformanceTracker {
         if post_op_tick > 0 {
             let latency_ns = if pre_op_tick > 0 && post_op_tick > pre_op_tick {
                 self.ticks_to_ns(post_op_tick - pre_op_tick)
+                    .min(250_000_000)
             } else {
                 0
             };
@@ -151,7 +153,8 @@ impl PerformanceTracker {
     /// Both hits and misses are in chunk units (64KB blocks), consistent with service-side counters.
     /// e.g., 1.35 = 35% faster, 5.61 = 461% faster, 0.56 = 44% slower
     pub fn get_perf_multiplier(&self) -> f64 {
-        let hits = self.total_cache_read_ops.load(Ordering::Relaxed) as f64;
+        let hits = (self.total_cache_read_ops.load(Ordering::Relaxed)
+            + self.driver_cache_hits.load(Ordering::Relaxed)) as f64;
         let misses = self.total_hdd_read_ops.load(Ordering::Relaxed) as f64;
         let total = hits + misses;
 
@@ -160,14 +163,11 @@ impl PerformanceTracker {
         }
 
         let avg_hdd_ns = if misses > 0.0 {
-            self.total_hdd_read_time_ns.load(Ordering::Relaxed) as f64 / misses
+            (self.total_hdd_read_time_ns.load(Ordering::Relaxed) as f64 / misses).max(10_000.0)
         } else {
-            return 1.0;
+            // Conservative 0.5 ms baseline for 64KB block when 100% served from cache
+            500_000.0
         };
-
-        if avg_hdd_ns <= 0.0 {
-            return 1.0;
-        }
 
         const CACHE_NS: f64 = 1000.0;
         let without_cache_ns = total * avg_hdd_ns;
@@ -247,5 +247,34 @@ mod tests {
     fn test_boost_no_data() {
         let tracker = PerformanceTracker::new();
         assert_eq!(tracker.get_perf_multiplier(), 1.0);
+    }
+
+    #[test]
+    fn test_boost_counts_driver_cache_hits() {
+        let mut tracker = PerformanceTracker::new();
+        tracker.set_perf_counter_freq(1_000_000); // 1 tick = 1 us
+        tracker.record_hdd_read(100, 600); // 500 us
+        tracker.update_driver_counters(100, 1, 0);
+        assert!(tracker.get_perf_multiplier() > 10.0);
+    }
+
+    #[test]
+    fn test_ticks_to_ns_zero_freq_and_overflow_safe() {
+        let tracker = PerformanceTracker::new();
+        assert_eq!(tracker.ticks_to_ns(123_456), 0);
+        tracker.set_perf_counter_freq(10_000_000); // 10 MHz (typical QPC)
+        // Large tick delta that would overflow u64 * 1_000_000_000
+        assert_eq!(tracker.ticks_to_ns(20_000_000_000), 2_000_000_000_000);
+    }
+
+    #[test]
+    fn test_record_hdd_clamps_outliers_to_250ms() {
+        let mut tracker = PerformanceTracker::new();
+        tracker.set_perf_counter_freq(1_000_000); // 1 tick = 1 us
+        tracker.record_hdd_read(100, 5_000_100); // 5 seconds -> clamped to 250 ms
+        tracker.record_hdd_write(100, 10_000_100); // 10 seconds -> clamped to 250 ms
+        let snap = tracker.get_snapshot();
+        assert_eq!(snap.hdd_read_latency_us, 250_000.0);
+        assert_eq!(snap.hdd_write_latency_us, 250_000.0);
     }
 }

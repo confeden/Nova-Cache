@@ -1,7 +1,9 @@
 [package]
 name = "nova-bench"
-version = "0.94.0"
+version = "1.0.0"
 edition = "2024"
+license-file = "../../LICENSE"
+publish = false
 
 [dependencies]
 anyhow = { workspace = true }

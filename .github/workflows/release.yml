@@ -1,0 +1,295 @@
+name: Release (Online Signed)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release version tag (e.g. v1.0.1)'
+        required: false
+        default: 'v1.0.0-manual'
+
+permissions:
+  contents: write
+
+jobs:
+  build-sign-release:
+    runs-on: windows-latest
+    env:
+      RUST_BACKTRACE: 1
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.release_tag }}") {
+            "${{ inputs.release_tag }}"
+          } else {
+            "${{ github.ref_name }}"
+          }
+          $clean = $tag -replace '[^A-Za-z0-9._-]', '-'
+          "tag=$clean" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry & build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Locate MSBuild and ensure Windows SDK/WDK
+        id: toolchain
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" | Select-Object -First 1
+          if (-not $msbuild) {
+            throw "MSBuild.exe not found on runner"
+          }
+          Write-Host "MSBuild: $msbuild"
+          "msbuild=$msbuild" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          # Find latest installed Windows Kit version containing km\ntddk.h
+          $kitsRoot = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          $kmVers = @()
+          if (Test-Path "$kitsRoot\Include") {
+            $kmVers = Get-ChildItem "$kitsRoot\Include" -Directory |
+              Where-Object { Test-Path (Join-Path $_.FullName "km\ntddk.h") } |
+              Sort-Object { [Version]$_.Name } -Descending
+          }
+          if (-not $kmVers) {
+            Write-Host "WDK KM headers not preinstalled; installing WDK via NuGet (Microsoft.Windows.WDK.x64)..."
+            $wdkDir = Join-Path $env:RUNNER_TEMP "wdk"
+            New-Item -ItemType Directory -Path $wdkDir -Force | Out-Null
+            nuget.exe install Microsoft.Windows.WDK.x64 -OutputDirectory $wdkDir -ExcludeVersion -NonInteractive
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to install Microsoft.Windows.WDK.x64 via nuget"
+            }
+            $sdkInc = Get-ChildItem "$wdkDir\Microsoft.Windows.WDK.x64\c\Include" -Directory |
+              Where-Object { Test-Path (Join-Path $_.FullName "km\ntddk.h") } |
+              Sort-Object { [Version]$_.Name } -Descending | Select-Object -First 1
+            if (-not $sdkInc) {
+              throw "Could not locate km\ntddk.h in downloaded WDK NuGet package"
+            }
+            $kitVer = $sdkInc.Name
+            $kitIncRoot = "$wdkDir\Microsoft.Windows.WDK.x64\c\Include\$kitVer"
+            $kitLibRoot = "$wdkDir\Microsoft.Windows.WDK.x64\c\Lib\$kitVer"
+          } else {
+            $kitVer = $kmVers[0].Name
+            $kitIncRoot = "$kitsRoot\Include\$kitVer"
+            $kitLibRoot = "$kitsRoot\Lib\$kitVer"
+          }
+          Write-Host "Using WDK version: $kitVer"
+          "kit_ver=$kitVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "kit_inc=$kitIncRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "kit_lib=$kitLibRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          # Detect available MSVC PlatformToolset
+          $toolset = "v143"
+          $vsInst = & $vswhere -latest -products * -property installationPath | Select-Object -First 1
+          if ($vsInst -and (Test-Path "$vsInst\MSBuild\Microsoft\VC")) {
+            $vcDir = Get-ChildItem "$vsInst\MSBuild\Microsoft\VC" -Directory | Sort-Object Name -Descending | Select-Object -First 1
+            if ($vcDir -and $vcDir.Name -match '^v(\d+)') {
+              $toolset = "v$($Matches[1])"
+            }
+          }
+          Write-Host "Using PlatformToolset: $toolset"
+          "toolset=$toolset" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          # Locate newest x64 signtool.exe
+          $signtool = Get-ChildItem "$kitsRoot\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) {
+            throw "signtool.exe (x64) not found under $kitsRoot\bin"
+          }
+          Write-Host "Signtool: $($signtool.FullName)"
+          "signtool=$($signtool.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build kernel driver (Novacache.sys)
+        shell: pwsh
+        run: |
+          $msbuild = "${{ steps.toolchain.outputs.msbuild }}"
+          $kitVer = "${{ steps.toolchain.outputs.kit_ver }}"
+          $kitInc = "${{ steps.toolchain.outputs.kit_inc }}"
+          $kitLib = "${{ steps.toolchain.outputs.kit_lib }}"
+          $toolset = "${{ steps.toolchain.outputs.toolset }}"
+
+          # Patch include/lib paths dynamically on runner without committing changes
+          $projPath = "driver/novacache/Novacache.vcxproj"
+          $xml = Get-Content $projPath -Raw
+          $xml = $xml -replace 'C:\\Program Files \(x86\)\\Windows Kits\\10\\Include\\10\.0\.28000\.0', $kitInc
+          $xml = $xml -replace 'C:\\Program Files \(x86\)\\Windows Kits\\10\\Lib\\10\.0\.28000\.0', $kitLib
+          $xml = $xml -replace '<WindowsTargetPlatformVersion>10\.0\.28000\.0</WindowsTargetPlatformVersion>', "<WindowsTargetPlatformVersion>$kitVer</WindowsTargetPlatformVersion>"
+          $xml = $xml -replace '<PlatformToolset>v145</PlatformToolset>', "<PlatformToolset>$toolset</PlatformToolset>"
+          Set-Content -Path $projPath -Value $xml -Encoding utf8
+
+          & $msbuild $projPath "/p:Configuration=Release" "/p:Platform=x64" "/t:Build" "/v:minimal" /m
+          if ($LASTEXITCODE -ne 0) {
+            throw "MSBuild driver build failed"
+          }
+          if (-not (Test-Path "driver/novacache/Release/Novacache.sys")) {
+            throw "Novacache.sys missing after build"
+          }
+
+      - name: Build Rust release binaries
+        shell: pwsh
+        run: |
+          cargo build --release --bin nova-cache-service --bin nova-cache-gui --bin nova-bench --bin memtest
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo build --release failed"
+          }
+
+      - name: Sign driver and executables online
+        shell: pwsh
+        env:
+          NOVA_SIGN_PFX_BASE64: ${{ secrets.NOVA_SIGN_PFX_BASE64 }}
+          NOVA_SIGN_PFX_PASSWORD: ${{ secrets.NOVA_SIGN_PFX_PASSWORD }}
+        run: |
+          $signtool = "${{ steps.toolchain.outputs.signtool }}"
+          $certOutDir = Join-Path $env:RUNNER_TEMP "nova_signing"
+          New-Item -ItemType Directory -Path $certOutDir -Force | Out-Null
+          $cerPath = Join-Path $certOutDir "NovaCache.cer"
+
+          $usePfx = (-not [string]::IsNullOrWhiteSpace($env:NOVA_SIGN_PFX_BASE64))
+          if ($usePfx) {
+            Write-Host "Using repository signing certificate from NOVA_SIGN_PFX_BASE64 secret..."
+            $pfxPath = Join-Path $certOutDir "nova_sign.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:NOVA_SIGN_PFX_BASE64))
+            $secPwd = ConvertTo-SecureString -String $env:NOVA_SIGN_PFX_PASSWORD -AsPlainText -Force
+            $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfxPath, $secPwd, [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable)
+            [IO.File]::WriteAllBytes($cerPath, $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+            $signAuth = @("/f", $pfxPath, "/p", $env:NOVA_SIGN_PFX_PASSWORD)
+          } else {
+            Write-Host "NOVA_SIGN_PFX_BASE64 not set; generating 10-year CI self-signed certificate (CN=Nova Cache Release)..."
+            $cert = New-SelfSignedCertificate `
+              -Type Custom `
+              -Subject "CN=Nova Cache Release" `
+              -KeyUsage DigitalSignature `
+              -CertStoreLocation "Cert:\CurrentUser\My" `
+              -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3") `
+              -NotAfter (Get-Date).AddYears(10) `
+              -Confirm:$false
+            [IO.File]::WriteAllBytes($cerPath, $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+            $signAuth = @("/sha1", $cert.Thumbprint)
+          }
+
+          $targets = @(
+            "driver\novacache\Release\Novacache.sys",
+            "target\release\nova-cache-service.exe",
+            "target\release\nova-cache-gui.exe"
+          )
+
+          foreach ($t in $targets) {
+            Write-Host "Signing $t..."
+            & $signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 @signAuth $t
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "Timestamped signing failed for $t; retrying without timestamp..."
+              & $signtool sign /fd SHA256 @signAuth $t
+              if ($LASTEXITCODE -ne 0) {
+                throw "signtool sign failed for $t"
+              }
+            }
+            $sig = Get-AuthenticodeSignature $t
+            if (-not $sig.SignerCertificate) {
+              throw "Signature missing on $t (Status=$($sig.Status))"
+            }
+            Write-Host "Signed $t -> Thumbprint=$($sig.SignerCertificate.Thumbprint) Status=$($sig.Status)"
+          }
+
+          Copy-Item $cerPath "NovaCache.cer" -Force
+          if (Test-Path $certOutDir) {
+            # Remove private key PFX immediately
+            $pfx = Join-Path $certOutDir "nova_sign.pfx"
+            if (Test-Path $pfx) { Remove-Item $pfx -Force }
+          }
+
+      - name: Package release ZIP
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $pkgDir = Join-Path $env:RUNNER_TEMP "NovaCache-$tag-win64"
+          New-Item -ItemType Directory -Path "$pkgDir\driver\novacache\Release" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$pkgDir\config" -Force | Out-Null
+
+          Copy-Item "target\release\nova-cache-gui.exe" "$pkgDir\" -Force
+          Copy-Item "target\release\nova-cache-service.exe" "$pkgDir\" -Force
+          Copy-Item "target\release\nova-bench.exe" "$pkgDir\" -Force
+          Copy-Item "target\release\memtest.exe" "$pkgDir\" -Force
+          Copy-Item "driver\novacache\Release\Novacache.sys" "$pkgDir\driver\novacache\Release\" -Force
+          Copy-Item "NovaCache.cer" "$pkgDir\" -Force
+          Copy-Item "NovaCache.cer" "$pkgDir\driver\novacache\Release\" -Force
+          Copy-Item "scripts\Uninstall-NovaCache.cmd" "$pkgDir\" -Force
+
+          @"
+          [general]
+          log_level = "info"
+          auto_start = true
+          log_path = 'C:\ProgramData\NovaCache\nova_cache.log'
+
+          [cache]
+          l1_size_mb = 512
+          block_size_kb = 64
+          algorithm = "s3fifo"
+          flush_interval_ms = 500
+          flush_interval_max_ms = 5000
+          flush_dirty_threshold = 128
+          max_dirty_blocks = 4096
+
+          [cache.l2]
+          enable = false
+          path = ''
+          size_gb = 0
+          backends = []
+          cache_sequential = true
+
+          [game_mode]
+          enabled = true
+          priority_boost = 2.0
+          detect_games = true
+          custom_games = []
+          game_directories = []
+
+          [prefetch]
+          enabled = true
+          sequential_threshold_kb = 512
+          prefetch_ahead_mb = 16
+          fragment_aware = true
+          worker_threads = 4
+          prefetch_min_window_mb = 1
+          prefetch_max_window_mb = 64
+          max_block_metadata = 100000
+
+          [driver]
+          auto_load_driver = true
+          "@ | Set-Content -Path "$pkgDir\config\nova_cache.toml" -Encoding utf8
+
+          $zipPath = "NovaCache-$tag-win64.zip"
+          Compress-Archive -Path "$pkgDir\*" -DestinationPath $zipPath -Force
+          Write-Host "Packaged $zipPath"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NovaCache-${{ steps.meta.outputs.tag }}-win64
+          path: NovaCache-${{ steps.meta.outputs.tag }}-win64.zip
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: NovaCache-${{ steps.meta.outputs.tag }}-win64.zip
+          generate_release_notes: true

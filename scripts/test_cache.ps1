@@ -1,7 +1,8 @@
 # Nova Cache Integration Test Script
 # Tests: write, read-back, IPC, flush, performance
 
-$testDir = "E:\Desktop\Scripts\Nova Cache\test_data"
+$root = Split-Path -Parent $PSScriptRoot
+$testDir = Join-Path $root "temp\test_data"
 $testFile = "$testDir\test_write.bin"
 $testFile2 = "$testDir\test_write2.bin"
 $logFile = "$testDir\test_log.txt"

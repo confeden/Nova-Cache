@@ -1,9 +1,10 @@
 [package]
 name = "nova-cache-gui"
-version = "0.94.0"
+version = "1.0.0"
 edition = "2021"
 description = "Nova Cache GUI — egui dashboard for cache stats, heatmaps, and configuration"
-license = "MIT"
+license-file = "../../LICENSE"
+publish = false
 
 [[bin]]
 name = "nova-cache-gui"
@@ -18,5 +19,5 @@ serde_json = { workspace = true }
 eframe = "0.31"
 egui = "0.31"
 nova-cache-core = { path = "../nova-cache-core" }
-windows = { workspace = true, features = ["Win32_UI_Shell", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Ioctl", "Win32_System_IO", "Win32_System_Threading"] }
+windows = { workspace = true, features = ["Win32_UI_Shell", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Ioctl", "Win32_System_IO", "Win32_System_Threading", "Win32_System_Registry"] }
 tray-icon = "0.24"

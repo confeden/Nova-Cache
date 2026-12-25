@@ -11,6 +11,7 @@ use windows::core::PCWSTR;
 const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x2D1400;
 
 #[repr(align(4096))]
+#[allow(dead_code)]
 struct AlignedBuffer {
     data: [u8; 4096],
 }

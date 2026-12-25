@@ -17,8 +17,6 @@ use windows::Win32::System::Pipes::{
 };
 
 use crate::orchestrator::ServiceStateShared;
-use nova_cache_core::l2_pool::L2Pool;
-use nova_cache_core::pool::MemoryPool;
 
 const PIPE_NAME: &str = r"\\.\pipe\NovaCacheIpc";
 
@@ -50,7 +48,7 @@ fn create_pipe_with_dacl() -> Result<NamedPipeServer> {
             PCWSTR(pipe_name_wide.as_ptr()),
             open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            1,
+            255,
             65536,
             65536,
             0,
@@ -113,6 +111,35 @@ pub enum IpcRequest {
     },
     GetFlushStatus,
     FlushNow,
+    InspectL2Drive {
+        drive: String,
+    },
+    FormatL2Drive {
+        drive: String,
+        confirm: bool,
+    },
+    AddL2Backend {
+        path: String,
+        size_gb: u32,
+    },
+    RemoveL2Backend {
+        backend_id: u8,
+        safe_drain: Option<bool>,
+    },
+    ResizeL2Backend {
+        backend_id: u8,
+        size_gb: u32,
+    },
+    DetachL2Backend {
+        backend_id: u8,
+    },
+    ReattachL2Backend {
+        backend_id: u8,
+    },
+    GetL2Topology,
+    GetPrefetchTelemetry,
+    DetachL2,
+    ReattachL2,
     Shutdown,
 }
 
@@ -189,11 +216,12 @@ impl IpcServer {
             }
 
             let state_clone = state.clone();
-            // Handle client synchronously — don't create new pipe until this client disconnects
-            if let Err(e) = Self::handle_client(server, state_clone).await {
-                error!("Error handling IPC client: {:?}", e);
-            }
-            // Client disconnected — loop back to create new pipe
+            // Handle each client concurrently so GUI and CLI/diagnostic tools never block each other.
+            tokio::spawn(async move {
+                if let Err(e) = Self::handle_client(server, state_clone).await {
+                    error!("Error handling IPC client: {:?}", e);
+                }
+            });
         }
     }
 
@@ -227,6 +255,7 @@ impl IpcServer {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn compute_volume_bitmap(conf: &nova_cache_core::config::NovaCacheConfig) -> u32 {
         let mut bitmap: u32 = 0;
         for vol in &conf.volumes {
@@ -249,6 +278,18 @@ impl IpcServer {
         match req {
             IpcRequest::Ping => IpcResponse::ok(json!({ "message": "pong" })),
             IpcRequest::GetStats => {
+                // Sync live driver-side counters directly from shared memory so IPC
+                // stays real-time even while the ring consumer is draining large batches.
+                {
+                    let ring_ref = state.shared_ring.read();
+                    let freq = ring_ref.get_perf_counter_freq();
+                    let (hits, reads, writes) = ring_ref.get_driver_counters();
+                    let pt = state.perf_tracker.lock();
+                    if freq > 0 {
+                        pt.set_perf_counter_freq(freq);
+                    }
+                    pt.update_driver_counters(hits, reads, writes);
+                }
                 let core_stats = state.arc_cache.read().stats();
                 let pt = state.perf_tracker.lock();
                 let snapshot = pt.get_snapshot();
@@ -260,7 +301,10 @@ impl IpcServer {
                 } else {
                     0
                 };
-                let l2_total_blocks = if block_size_bytes > 0 {
+                let pool_total_l2 = state.l2_pool.read().total_slots() as u64;
+                let l2_total_blocks = if pool_total_l2 > 0 {
+                    pool_total_l2
+                } else if block_size_bytes > 0 {
                     std::fs::metadata(&conf.cache.l2.path)
                         .map(|m| m.len() / block_size_bytes)
                         .unwrap_or(0)
@@ -286,6 +330,14 @@ impl IpcServer {
                     "l1_block_count": state.stats.l1_block_count.load(std::sync::atomic::Ordering::Relaxed),
                     "l1_total_blocks": l1_total_blocks,
                     "l2_total_blocks": l2_total_blocks,
+                    "prefetch_ops": state.stats.prefetch_ops.load(std::sync::atomic::Ordering::Relaxed),
+                    "prefetch_useful": state.stats.prefetch_useful.load(std::sync::atomic::Ordering::Relaxed),
+                    "prefetch_wasted": state.stats.prefetch_wasted.load(std::sync::atomic::Ordering::Relaxed),
+                    "l2_compressed_blocks": state.stats.l2_compressed_blocks.load(std::sync::atomic::Ordering::Relaxed),
+                    "l2_bytes_saved": state.stats.l2_bytes_saved.load(std::sync::atomic::Ordering::Relaxed),
+                    "l2_state": state.l2_state_name(),
+                    "l2_media_kind": state.l2_media_kind.read().clone(),
+                    "l2_removable": state.l2_removable.load(std::sync::atomic::Ordering::Relaxed),
                 }))
             }
             IpcRequest::GetConfig => {
@@ -301,112 +353,85 @@ impl IpcServer {
                 l1_size_mb,
                 l2_size_gb,
             } => {
-                let mut conf = state.config.write();
                 let mut l1_changed = false;
                 let mut l2_changed = false;
-                if let Some(l1) = l1_size_mb {
-                    if conf.cache.l1_size_mb != l1 as u32 {
-                        conf.cache.l1_size_mb = l1 as u32;
-                        l1_changed = true;
-                    }
-                }
-                if let Some(l2) = l2_size_gb {
-                    if conf.cache.l2.size_gb != l2 as u32 {
-                        conf.cache.l2.size_gb = l2 as u32;
-                        l2_changed = true;
-                    }
-                }
+                let mut new_l1 = 0u32;
+                let mut requested_l2 = 0u32;
 
-                // Save config to disk
-                let config_path = std::env::current_dir()
-                    .map(|d| d.join("config").join("nova_cache.toml"))
-                    .unwrap_or_default();
-                if config_path.exists() {
-                    if let Err(e) = conf.save(&config_path) {
-                        error!("Failed to save config: {:?}", e);
-                    } else {
-                        info!("Config saved to {}", config_path.display());
+                {
+                    let mut conf = state.config.write();
+                    if let Some(l1) = l1_size_mb {
+                        if conf.cache.l1_size_mb != l1 as u32 {
+                            conf.cache.l1_size_mb = l1 as u32;
+                            new_l1 = l1 as u32;
+                            l1_changed = true;
+                        }
+                    }
+                    if let Some(l2) = l2_size_gb {
+                        if conf.cache.l2.size_gb != l2 as u32 {
+                            requested_l2 = l2 as u32;
+                            l2_changed = true;
+                        }
+                    }
+                    if l1_changed {
+                        let _ = conf.save(&state.config_path);
                     }
                 }
 
                 let mut messages = Vec::new();
 
                 if l1_changed {
-                    let new_l1 = conf.cache.l1_size_mb;
-                    let block_size = conf.cache.block_size_kb as usize * 1024;
-                    let new_capacity =
-                        (new_l1 as u64 * 1024 * 1024) / (conf.cache.block_size_kb as u64 * 1024);
-                    let new_num_slots = (new_l1 as usize * 1024 * 1024) / block_size;
+                    let block_size = state.config.read().cache.block_size_kb as usize * 1024;
+                    let new_capacity = (new_l1 as u64 * 1024 * 1024) / block_size as u64;
 
-                    drop(conf);
-
-                    // Resize ARC cache
                     state.arc_cache.read().resize(new_capacity as usize);
-                    info!("ARC cache resized to {} blocks", new_capacity);
-
-                    // Replace memory pool
-                    let new_pool = Arc::new(MemoryPool::new(new_num_slots, block_size));
-                    *state.pool.write() = new_pool;
                     info!(
-                        "Memory pool replaced: {} slots x {} bytes",
-                        new_num_slots, block_size
+                        "L1 metadata index resized to {} blocks ({} MB; kernel shared-mem updates on restart)",
+                        new_capacity, new_l1
                     );
-
                     messages.push(format!("L1 resized to {} MB", new_l1));
-                } else {
-                    drop(conf);
                 }
 
                 if l2_changed {
-                    let mut enable_set = false;
-                    {
-                        let mut conf = state.config.write();
-                        if conf.cache.l2.size_gb > 0 && !conf.cache.l2.path.as_os_str().is_empty() {
-                            conf.cache.l2.enable = true;
-                            enable_set = true;
-                        }
-                        let config_path = std::env::current_dir()
-                            .map(|d| d.join("config").join("nova_cache.toml"))
-                            .unwrap_or_default();
-                        if config_path.exists() {
-                            if let Err(e) = conf.save(&config_path) {
-                                error!("Failed to save config: {:?}", e);
-                            }
-                        }
-                    }
-                    let l2_gb = state.config.read().cache.l2.size_gb;
-                    let paths: Vec<std::path::PathBuf> = {
-                        let conf = state.config.read();
-                        let mut p = Vec::new();
-                        if !conf.cache.l2.path.as_os_str().is_empty() {
-                            p.push(conf.cache.l2.path.clone());
-                        }
-                        p.extend(conf.cache.l2.backends.iter().cloned());
-                        p
-                    };
-                    let block_size = state.config.read().cache.block_size_kb as usize * 1024;
-
-                    if !paths.is_empty() && l2_gb > 0 {
-                        let size_per_backend =
-                            (l2_gb as u64 * 1024 * 1024 * 1024) / paths.len().max(1) as u64;
-                        match L2Pool::new(&paths, size_per_backend, block_size) {
-                            Ok(new_pool) => {
-                                *state.l2_pool.write() = new_pool;
-                                info!("L2 pool recreated: {} backends, {} GB", paths.len(), l2_gb);
+                    if requested_l2 > 0 && !state.backend_paths.is_empty() {
+                        match state.resize_all_l2_backends_proportional(requested_l2) {
+                            Ok(results) => {
+                                let actual_total: u32 = results.iter().map(|(_, _, g)| *g).sum();
+                                let breakdown: Vec<String> = results
+                                    .iter()
+                                    .map(|(_, p, g)| {
+                                        let ch = p
+                                            .to_string_lossy()
+                                            .chars()
+                                            .next()
+                                            .unwrap_or('?')
+                                            .to_ascii_uppercase();
+                                        format!("{}: {} GB", ch, g)
+                                    })
+                                    .collect();
+                                let msg = format!(
+                                    "Resized L2 to {} GB ({})",
+                                    actual_total,
+                                    breakdown.join(", ")
+                                );
+                                info!("{}", msg);
+                                messages.push(msg);
                             }
                             Err(e) => {
-                                warn!("Failed to recreate L2 pool after size change: {:?}", e);
+                                return IpcResponse::error(format!("L2 resize failed: {}", e));
                             }
                         }
                     } else {
-                        *state.l2_pool.write() = L2Pool::empty();
+                        let mut conf = state.config.write();
+                        conf.cache.l2.size_gb = requested_l2;
+                        if requested_l2 == 0 {
+                            conf.cache.l2.enable = false;
+                        }
+                        if let Err(e) = conf.save(&state.config_path) {
+                            error!("Failed to save config: {:?}", e);
+                        }
+                        messages.push(format!("L2 target size set to {} GB", requested_l2));
                     }
-
-                    info!("L2 size set to {} GB with {} backends", l2_gb, paths.len());
-                    messages.push(format!(
-                        "L2 size set to {} GB.",
-                        l2_gb
-                    ));
                 }
 
                 IpcResponse::ok(json!({ "message": messages.join(". ") }))
@@ -437,85 +462,101 @@ impl IpcServer {
             }
             IpcRequest::SetL2Backends { paths } => {
                 let new_paths: Vec<std::path::PathBuf> =
-                    paths.iter().map(|p| std::path::PathBuf::from(p)).collect();
-                let mut backends_changed = false;
-                {
-                    let mut conf = state.config.write();
-                    if let Some(first) = new_paths.first() {
-                        conf.cache.l2.enable = true;
-                        conf.cache.l2.path = first.clone();
-                    } else {
-                        conf.cache.l2.enable = false;
-                        conf.cache.l2.path = std::path::PathBuf::new();
-                    }
-                    conf.cache.l2.backends = if new_paths.len() > 1 {
-                        new_paths[1..].to_vec()
-                    } else {
-                        Vec::new()
-                    };
-                    let config_path = std::env::current_dir()
-                        .map(|d| d.join("config").join("nova_cache.toml"))
-                        .unwrap_or_default();
-                    if config_path.exists() {
-                        if let Err(e) = conf.save(&config_path) {
-                            error!("Failed to save config: {:?}", e);
-                        } else {
-                            info!("Config saved to {}", config_path.display());
-                            backends_changed = true;
+                    paths.iter().map(std::path::PathBuf::from).collect();
+                let current_ids: Vec<(u8, std::path::PathBuf)> = state
+                    .backend_paths
+                    .iter()
+                    .map(|e| (*e.key(), e.value().clone()))
+                    .collect();
+                let default_gb = {
+                    let conf = state.config.read();
+                    (conf.cache.l2.size_gb / new_paths.len().max(1) as u32).max(1)
+                };
+
+                // Remove backends no longer requested
+                for (id, cur_path) in &current_ids {
+                    let keep = new_paths.iter().any(|np| {
+                        np.to_string_lossy()
+                            .eq_ignore_ascii_case(&cur_path.to_string_lossy())
+                    });
+                    if !keep {
+                        if let Err(e) = state.remove_l2_backend(*id, true) {
+                            warn!("Failed removing backend {}: {:?}", id, e);
                         }
                     }
                 }
-
-                // Recreate L2 pool if config has valid L2 settings
-                if backends_changed {
-                    let conf = state.config.read();
-                    let l2_enable = conf.cache.l2.enable;
-                    let l2_size = conf.cache.l2.size_gb;
-                    let block_size = conf.cache.block_size_kb as usize * 1024;
-                    drop(conf);
-
-                    if l2_enable && l2_size > 0 && !new_paths.is_empty() {
-                        let size_per_backend =
-                            (l2_size as u64 * 1024 * 1024 * 1024) / new_paths.len().max(1) as u64;
-                        match L2Pool::new(&new_paths, size_per_backend, block_size) {
-                            Ok(new_pool) => {
-                                *state.l2_pool.write() = new_pool;
-                                info!("L2 pool recreated with {} backends", new_paths.len());
-                            }
-                            Err(e) => {
-                                warn!("Failed to recreate L2 pool: {:?}", e);
-                            }
+                // Hot-add any newly requested backends
+                for np in &new_paths {
+                    let exists = current_ids.iter().any(|(_, cp)| {
+                        cp.to_string_lossy()
+                            .eq_ignore_ascii_case(&np.to_string_lossy())
+                    });
+                    if !exists {
+                        if let Err(e) = state.add_l2_backend(np.clone(), default_gb) {
+                            warn!("Failed adding backend {}: {:?}", np.display(), e);
                         }
-                    } else if new_paths.is_empty() || !l2_enable || l2_size == 0 {
-                        *state.l2_pool.write() = L2Pool::empty();
-                        info!("L2 pool cleared (disabled or no backends)");
                     }
                 }
 
                 IpcResponse::ok(json!({
-                    "message": format!("{} L2 backends configured.", new_paths.len()),
+                    "message": format!("{} L2 backends active.", state.l2_pool.read().backend_count()),
                 }))
             }
+            IpcRequest::AddL2Backend { path, size_gb } => {
+                let p = std::path::PathBuf::from(&path);
+                match state.add_l2_backend(p, size_gb) {
+                    Ok(id) => IpcResponse::ok(json!({
+                        "backend_id": id,
+                        "message": format!("Hot-added L2 backend {} ({}, {} GB).", id, path, size_gb),
+                    })),
+                    Err(e) => IpcResponse::error(format!("Add L2 backend failed: {}", e)),
+                }
+            }
+            IpcRequest::RemoveL2Backend {
+                backend_id,
+                safe_drain,
+            } => match state.remove_l2_backend(backend_id, safe_drain.unwrap_or(true)) {
+                Ok(()) => IpcResponse::ok(json!({
+                    "message": format!("Removed L2 backend {} safely.", backend_id),
+                })),
+                Err(e) => IpcResponse::error(format!("Remove L2 backend failed: {}", e)),
+            },
+            IpcRequest::ResizeL2Backend {
+                backend_id,
+                size_gb,
+            } => match state.resize_l2_backend(backend_id, size_gb) {
+                Ok(()) => IpcResponse::ok(json!({
+                    "message": format!("Resized L2 backend {} to {} GB.", backend_id, size_gb),
+                })),
+                Err(e) => IpcResponse::error(format!("Resize L2 backend failed: {}", e)),
+            },
+            IpcRequest::DetachL2Backend { backend_id } => {
+                match state.detach_l2_backend(backend_id) {
+                    Ok(()) => IpcResponse::ok(json!({
+                        "l2_state": state.l2_state_name(),
+                        "message": format!("L2 backend {} safely ejected.", backend_id),
+                    })),
+                    Err(e) => IpcResponse::error(format!("Detach L2 backend failed: {}", e)),
+                }
+            }
+            IpcRequest::ReattachL2Backend { backend_id } => {
+                match state.reattach_l2_backend(backend_id) {
+                    Ok(resynced) => IpcResponse::ok(json!({
+                        "l2_state": state.l2_state_name(),
+                        "resynced_blocks": resynced,
+                        "message": format!("L2 backend {} reattached ({} blocks resynced).", backend_id, resynced),
+                    })),
+                    Err(e) => IpcResponse::error(format!("Reattach L2 backend failed: {}", e)),
+                }
+            }
+            IpcRequest::GetL2Topology => IpcResponse::ok(state.topology_snapshot()),
             IpcRequest::GetL2Backends => {
+                let mut snap = state.topology_snapshot();
                 let pool_guard = state.l2_pool.read();
-                let backends: Vec<serde_json::Value> = pool_guard
-                    .backend_info()
-                    .iter()
-                    .map(|(path, speed, free, total)| {
-                        json!({
-                            "path": path.to_string_lossy(),
-                            "speed_mbps": speed,
-                            "free_slots": free,
-                            "total_slots": total,
-                        })
-                    })
-                    .collect();
-                IpcResponse::ok(json!({
-                    "backends": backends,
-                    "total_free": pool_guard.total_free_slots(),
-                    "total_slots": pool_guard.total_slots(),
-                    "healthy": pool_guard.is_healthy(),
-                }))
+                snap["total_free"] = json!(pool_guard.total_free_slots());
+                snap["total_slots"] = json!(pool_guard.total_slots());
+                snap["healthy"] = json!(pool_guard.is_healthy());
+                IpcResponse::ok(snap)
             }
             IpcRequest::ApplyL2Changes { l2_size_gb } => {
                 let progress = state.l2_migration_progress.clone();
@@ -576,103 +617,149 @@ impl IpcServer {
                     "progress": progress,
                 }))
             }
-            IpcRequest::GetVolumes => {
-                let conf = state.config.read();
-                let volumes: Vec<serde_json::Value> = conf
-                    .volumes
-                    .iter()
-                    .map(|v| {
-                        json!({
-                            "volume": v.volume,
-                            "enabled": v.enabled,
-                            "l1_override_mb": v.l1_size_mb_override,
-                            "l2_override_gb": v.l2_size_gb_override,
-                        })
-                    })
-                    .collect();
-                IpcResponse::ok(json!({
-                    "volumes": volumes,
-                    "l1_size_mb": conf.cache.l1_size_mb,
-                    "l2_size_gb": conf.cache.l2.size_gb,
-                }))
-            }
+            IpcRequest::GetVolumes => IpcResponse::ok(state.volumes_telemetry_snapshot()),
             IpcRequest::AddVolume { volume, enabled } => {
-                let mut conf = state.config.write();
-                let vol_upper = volume.to_uppercase();
-                if conf
-                    .volumes
-                    .iter()
-                    .any(|v| v.volume.to_uppercase() == vol_upper)
-                {
-                    return IpcResponse::error(format!(
-                        "Volume {} is already configured",
-                        vol_upper
-                    ));
-                }
-                let new_vol = nova_cache_core::config::VolumeConfig {
-                    volume: vol_upper.clone(),
-                    enabled: enabled.unwrap_or(true),
-                    l1_size_mb_override: None,
-                    l2_size_gb_override: None,
-                    block_size_kb_override: None,
+                let Some(ch) = volume.chars().next() else {
+                    return IpcResponse::error("Invalid volume letter");
                 };
-                conf.volumes.push(new_vol);
-                let bitmap = Self::compute_volume_bitmap(&conf);
-                drop(conf);
-
-                // Update driver bitmap
-                // Note: shared_ring is not in ServiceStateShared; the bitmap update
-                // happens on next service restart. For now we just save to config.
-                info!(
-                    "Added volume {}. Bitmap will apply on next restart.",
-                    vol_upper
-                );
-                IpcResponse::ok(json!({
-                    "message": format!("Volume {} added. Restart service to apply.", vol_upper),
-                    "volume_bitmap": bitmap,
-                }))
+                match state.add_cached_volume(ch, enabled.unwrap_or(true)) {
+                    Ok(bitmap) => IpcResponse::ok(json!({
+                        "message": format!("Volume {}:\\ added live (no restart needed).", ch.to_ascii_uppercase()),
+                        "volume_bitmap": bitmap,
+                    })),
+                    Err(e) => IpcResponse::error(e.to_string()),
+                }
             }
             IpcRequest::RemoveVolume { volume } => {
-                let mut conf = state.config.write();
-                let vol_upper = volume.to_uppercase();
-                let before = conf.volumes.len();
-                conf.volumes
-                    .retain(|v| v.volume.to_uppercase() != vol_upper);
-                if conf.volumes.len() == before {
-                    return IpcResponse::error(format!("Volume {} not found", vol_upper));
+                let Some(ch) = volume.chars().next() else {
+                    return IpcResponse::error("Invalid volume letter");
+                };
+                match state.remove_cached_volume(ch) {
+                    Ok(bitmap) => IpcResponse::ok(json!({
+                        "message": format!("Volume {}:\\ removed live and purged from cache.", ch.to_ascii_uppercase()),
+                        "volume_bitmap": bitmap,
+                    })),
+                    Err(e) => IpcResponse::error(e.to_string()),
                 }
-                let bitmap = Self::compute_volume_bitmap(&conf);
-                drop(conf);
-                info!(
-                    "Removed volume {}. Bitmap will apply on next restart.",
-                    vol_upper
-                );
-                IpcResponse::ok(json!({
-                    "message": format!("Volume {} removed. Restart service to apply.", vol_upper),
-                    "volume_bitmap": bitmap,
-                }))
             }
             IpcRequest::SetVolumeEnabled { volume, enabled } => {
-                let mut conf = state.config.write();
-                let vol_upper = volume.to_uppercase();
-                if let Some(vol) = conf
-                    .volumes
-                    .iter_mut()
-                    .find(|v| v.volume.to_uppercase() == vol_upper)
-                {
-                    vol.enabled = enabled;
-                    let bitmap = Self::compute_volume_bitmap(&conf);
-                    drop(conf);
-                    info!(
-                        "Volume {} enabled={}. Bitmap will apply on next restart.",
-                        vol_upper, enabled
-                    );
-                    IpcResponse::ok(json!({
-                        "message": format!("Volume {} {}.", vol_upper, if enabled { "enabled" } else { "disabled" }),
+                let Some(ch) = volume.chars().next() else {
+                    return IpcResponse::error("Invalid volume letter");
+                };
+                match state.set_cached_volume_enabled(ch, enabled) {
+                    Ok(bitmap) => IpcResponse::ok(json!({
+                        "message": format!(
+                            "Volume {}:\\ {} live (no restart needed).",
+                            ch.to_ascii_uppercase(),
+                            if enabled { "enabled" } else { "paused & purged" }
+                        ),
                         "volume_bitmap": bitmap,
-                    }))
-                } else {
-                    IpcResponse::error(format!("Volume {} not found", vol_upper))
+                    })),
+                    Err(e) => IpcResponse::error(e.to_string()),
+                }
+            }
+            IpcRequest::InspectL2Drive { drive } => {
+                let letter = match drive.chars().next() {
+                    Some(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase(),
+                    _ => return IpcResponse::error("Invalid drive letter"),
+                };
+                let cached_vols: Vec<char> = state
+                    .config
+                    .read()
+                    .volumes
+                    .iter()
+                    .filter(|v| v.enabled)
+                    .filter_map(|v| v.volume.chars().next())
+                    .collect();
+                match crate::drive_manager::inspect_drive(letter, &cached_vols) {
+                    Ok(profile) => IpcResponse::ok(serde_json::to_value(profile).unwrap_or_default()),
+                    Err(e) => IpcResponse::error(format!("Inspect failed: {}", e)),
+                }
+            }
+            IpcRequest::FormatL2Drive { drive, confirm } => {
+                let letter = match drive.chars().next() {
+                    Some(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase(),
+                    _ => return IpcResponse::error("Invalid drive letter"),
+                };
+                let (cached_vols, is_active_l2) = {
+                    let conf = state.config.read();
+                    let vols: Vec<char> = conf
+                        .volumes
+                        .iter()
+                        .filter(|v| v.enabled)
+                        .filter_map(|v| v.volume.chars().next())
+                        .collect();
+                    let active_ch = conf
+                        .cache
+                        .l2
+                        .path
+                        .to_string_lossy()
+                        .chars()
+                        .next()
+                        .map(|c| c.to_ascii_uppercase());
+                    (vols, active_ch == Some(letter))
+                };
+                let target_backend_id = state
+                    .backend_paths
+                    .iter()
+                    .find(|e| {
+                        e.value()
+                            .to_string_lossy()
+                            .chars()
+                            .next()
+                            .map(|c| c.to_ascii_uppercase())
+                            == Some(letter)
+                    })
+                    .map(|e| *e.key());
+                if !confirm {
+                    return IpcResponse::error("Confirmation required to format drive");
+                }
+                if let Some(bid) = target_backend_id {
+                    let _ = state.detach_l2_backend(bid);
+                } else if is_active_l2 {
+                    state
+                        .manual_l2_detach
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    state.enter_l1_only_fallback("formatting active L2 drive");
+                }
+                match crate::drive_manager::format_l2_drive(letter, None, true, &cached_vols) {
+                    Ok(profile) => {
+                        if let Some(bid) = target_backend_id {
+                            if let Err(e) = state.reattach_l2_backend(bid) {
+                                warn!("Post-format L2 backend {} reconnect failed: {:?}", bid, e);
+                            }
+                        } else if is_active_l2 {
+                            state
+                                .manual_l2_detach
+                                .store(false, std::sync::atomic::Ordering::SeqCst);
+                            if let Err(e) = state.try_reconnect_l2() {
+                                warn!("Post-format L2 reconnect failed: {:?}", e);
+                            }
+                        }
+                        IpcResponse::ok(serde_json::to_value(profile).unwrap_or_default())
+                    }
+                    Err(e) => IpcResponse::error(format!("Format failed: {}", e)),
+                }
+            }
+            IpcRequest::DetachL2 => {
+                state
+                    .manual_l2_detach
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                state.enter_l1_only_fallback("manual detach / safe eject");
+                IpcResponse::ok(json!({
+                    "l2_state": state.l2_state_name(),
+                }))
+            }
+            IpcRequest::ReattachL2 => {
+                state
+                    .manual_l2_detach
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                match state.try_reconnect_l2() {
+                    Ok(resynced) => IpcResponse::ok(json!({
+                        "l2_state": state.l2_state_name(),
+                        "resynced_blocks": resynced,
+                    })),
+                    Err(e) => IpcResponse::error(format!("Reattach L2 failed: {}", e)),
                 }
             }
             IpcRequest::Shutdown => {
@@ -683,16 +770,21 @@ impl IpcServer {
                 IpcResponse::ok(json!({ "message": "Shutdown initiated" }))
             }
             IpcRequest::SetWriteBack { enabled } => {
+                if enabled && state.online_fixed_backend_ids().is_empty() {
+                    return IpcResponse::error(
+                        "Cannot enable write-back: no fixed (non-removable) L2 SSD backend is online. Removable USB drives stay in unplug-safe write-through mode.",
+                    );
+                }
                 let ring = state.shared_ring.read();
                 ring.set_write_back_enabled(enabled);
                 drop(ring);
 
                 info!(
-                    "Write-back {} via IPC (driver-level, config no longer stores write policy)",
+                    "Write-back {} via IPC (driver-level, pinned to fixed SSD backends only)",
                     if enabled { "enabled" } else { "disabled" }
                 );
                 IpcResponse::ok(json!({
-                    "message": format!("Write-back {} (driver-level)", if enabled { "enabled" } else { "disabled" }),
+                    "message": format!("Write-back {} (fixed SSD backends only)", if enabled { "enabled" } else { "disabled" }),
                     "write_back_enabled": enabled,
                 }))
             }
@@ -784,6 +876,9 @@ impl IpcServer {
                     "flushed": total - failed_ids.len(),
                     "remaining": remaining,
                 }))
+            }
+            IpcRequest::GetPrefetchTelemetry => {
+                IpcResponse::ok(state.prefetch_telemetry.snapshot_json())
             }
         }
     }

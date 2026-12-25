@@ -1,67 +1,52 @@
 ;=====================================================================
-; Novacache.inf – Installation INF for the NovaCache filter
+; Novacache.inf - Windows 11 24H2 compliant primitive-driver INF
 ;=====================================================================
 
 [Version]
-Signature   = "$Windows NT$"
-Class       = Filter
-ClassGuid   = {0D1EA0BF-4AA3-4C42-9E74-92B82F2F0380}
-Provider    = %ProviderName%
+Signature   = "$WINDOWS NT$"
+Class       = ActivityMonitor
+ClassGuid   = {b86dff51-a31e-4bac-b3cf-e8cfe75c9fc2}
+Provider    = %Provider%
 DriverVer   = 06/05/2026,1.0.0.0
-DefaultUninstall.NTamd64 = DefaultUninstall
+CatalogFile = Novacache.cat
+PnpLockdown = 1
 
-[Manufacturer]
-%MfgName% = FilterDevice,NTx86,NTamd64
+[DefaultInstall.NTamd64]
+CopyFiles = DriverFiles
 
-[FilterDevice.NTx86]
-%NovacacheDeviceDesc% = Install.Novacache, Filter.Novacache
+[DefaultInstall.NTamd64.Services]
+AddService = Novacache,,ServiceInstall
 
-[FilterDevice.NTamd64]
-%NovacacheDeviceDesc% = Install.Novacache, Filter.Novacache
-
-[Install.Novacache]
-CopyFiles = @Novacache.sys
-
-[Install.Novacache.Services]
-AddService = Novacache, %SPSVCINST_ASSOCSERVICE%, Novacache_Service_Inst
-
-[Novacache_Service_Inst]
-ServiceType    = SERVICE_KERNEL_DRIVER
-StartType      = SERVICE_DEMAND_START
-ErrorControl   = SERVICE_ERROR_NORMAL
-ServiceBinary  = %12%\Novacache.sys
+[ServiceInstall]
+DisplayName    = %ServiceName%
+ServiceBinary  = %13%\Novacache.sys
+ServiceType    = 2
+StartType      = 3
+ErrorControl   = 1
 LoadOrderGroup = "FSFilter Activity Monitor"
 Dependencies   = FltMgr
-AddReg         = Novacache.AddReg
+AddReg         = InstanceSettings
 
-[Novacache.AddReg]
-HKR,,"SupportedFeatures",0x00010001,0x3
-HKR,"Instances","DefaultInstance",0x00000000,"Novacache Instance"
-HKR,"Instances\Novacache Instance","Altitude",0x00000000,"180100"
-HKR,"Instances\Novacache Instance","Flags",0x00010001,0x0
+[InstanceSettings]
+HKR,"Parameters","SupportedFeatures",0x00010001,0x3
+HKR,"Parameters\Instances","DefaultInstance",0x00000000,%InstanceName%
+HKR,"Parameters\Instances\Novacache Instance","Altitude",0x00000000,"180100"
+HKR,"Parameters\Instances\Novacache Instance","Flags",0x00010001,0x0
 
-[DefaultUninstall.NTamd64]
-DelFiles   = @Novacache.sys
-DelReg     = Novacache.DelReg
+[DestinationDirs]
+DriverFiles = 13
 
-[DefaultUninstall.NTamd64.Services]
-DelService = Novacache,0x200
-
-[Novacache.DelReg]
-HKR,,
-
-[SourceDisksNames]
-1 = %DiskName%,,,
+[DriverFiles]
+Novacache.sys
 
 [SourceDisksFiles]
 Novacache.sys = 1
 
-[DestinationDirs]
-DefaultDestDir = 12   ; %SystemRoot%\system32\drivers
+[SourceDisksNames]
+1 = %DiskName%
 
 [Strings]
-ProviderName          = "NovaCache"
-MfgName               = "NovaCache"
-NovacacheDeviceDesc   = "NovaCache Mini-filter driver"
-DiskName              = "NovaCache Installation Disk"
-SPSVCINST_ASSOCSERVICE= 0x00000002 ; SERVICE_ERROR_NORMAL
+Provider     = "NovaCache"
+ServiceName  = "NovaCache"
+InstanceName = "Novacache Instance"
+DiskName     = "NovaCache Installation Disk"

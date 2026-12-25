@@ -64,6 +64,39 @@ pub fn normalize_path(raw_path: &str, mappings: &HashMap<String, String>) -> Str
     raw_path.to_string()
 }
 
+/// Stop an existing real-time ETW trace session by name if it exists.
+/// Prevents `AlreadyExist` errors after an unclean shutdown or crash.
+fn stop_existing_etw_session(name: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Diagnostics::Etw::{
+        ControlTraceW, CONTROLTRACE_HANDLE, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES,
+    };
+
+    let name_wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
+    let total_size = props_size + name_wide.len() * std::mem::size_of::<u16>();
+    let mut buffer = vec![0u64; total_size.div_ceil(8)];
+
+    unsafe {
+        let props = buffer.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+        (*props).Wnode.BufferSize = total_size as u32;
+        (*props).LoggerNameOffset = props_size as u32;
+        let name_dst = (buffer.as_mut_ptr() as *mut u8).add(props_size) as *mut u16;
+        std::ptr::copy_nonoverlapping(name_wide.as_ptr(), name_dst, name_wide.len());
+
+        let status = ControlTraceW(
+            CONTROLTRACE_HANDLE::default(),
+            PCWSTR(name_wide.as_ptr()),
+            props,
+            EVENT_TRACE_CONTROL_STOP,
+        );
+        // ERROR_SUCCESS (0) = stopped stale session; ERROR_WMI_INSTANCE_NOT_FOUND (4201) = absent
+        if status.0 == 0 {
+            info!("Stopped stale ETW session '{}'.", name);
+        }
+    }
+}
+
 pub struct EtwMonitor {
     trace: Option<UserTrace>,
 }
@@ -125,6 +158,7 @@ impl EtwMonitor {
             .build();
 
         info!("Starting real-time ETW I/O trace session...");
+        stop_existing_etw_session("NovaCacheEtwSession");
 
         let trace = UserTrace::new()
             .named("NovaCacheEtwSession".to_string())

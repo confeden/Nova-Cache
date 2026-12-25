@@ -13,8 +13,7 @@ const PREDICTOR_MASK: usize = PREDICTOR_ENTRIES_PER_SHARD - 1;
 #[derive(Clone, Copy)]
 struct PredictorEntry {
     block_a: u64,
-    block_b: u64,
-    confidence: u8,
+    targets: [(u64, u8); 2],
 }
 
 pub struct MarkovPredictor {
@@ -28,8 +27,7 @@ impl MarkovPredictor {
             shards.push(RwLock::new(vec![
                 PredictorEntry {
                     block_a: u64::MAX,
-                    block_b: u64::MAX,
-                    confidence: 0
+                    targets: [(u64::MAX, 0), (u64::MAX, 0)],
                 };
                 PREDICTOR_ENTRIES_PER_SHARD
             ]));
@@ -62,25 +60,38 @@ impl MarkovPredictor {
         let entry = &mut shard[entry_idx];
 
         if entry.block_a == block_a {
-            if entry.block_b == block_b {
-                entry.confidence = entry.confidence.saturating_add(1).min(10);
+            if entry.targets[0].0 == block_b {
+                entry.targets[0].1 = entry.targets[0].1.saturating_add(1).min(10);
+            } else if entry.targets[1].0 == block_b {
+                entry.targets[1].1 = entry.targets[1].1.saturating_add(1).min(10);
+            } else if entry.targets[0].0 == u64::MAX || entry.targets[0].1 == 0 {
+                entry.targets[0] = (block_b, 1);
+            } else if entry.targets[1].0 == u64::MAX || entry.targets[1].1 == 0 {
+                entry.targets[1] = (block_b, 1);
             } else {
-                if entry.confidence > 0 {
-                    entry.confidence -= 1;
+                // Both slots occupied — decay the weaker successor and replace once it hits 0
+                let victim = if entry.targets[0].1 <= entry.targets[1].1 {
+                    0
                 } else {
-                    entry.block_b = block_b;
-                    entry.confidence = 1;
+                    1
+                };
+                if entry.targets[victim].1 > 0 {
+                    entry.targets[victim].1 -= 1;
+                    if entry.targets[victim].1 == 0 {
+                        entry.targets[victim] = (block_b, 1);
+                    }
+                } else {
+                    entry.targets[victim] = (block_b, 1);
                 }
             }
         } else {
-            // Replace entry
+            // Replace entry with fresh 2-way state
             entry.block_a = block_a;
-            entry.block_b = block_b;
-            entry.confidence = 1;
+            entry.targets = [(block_b, 1), (u64::MAX, 0)];
         }
     }
 
-    /// Predict the next block given block_a
+    /// Predict the highest-confidence next block given block_a (requires confidence >= 2)
     pub fn predict(&self, block_a: u64) -> Option<u64> {
         let h = Self::hash(block_a);
         let shard_idx = h & SHARD_MASK;
@@ -89,11 +100,184 @@ impl MarkovPredictor {
         let shard = self.shards[shard_idx].read();
         let entry = &shard[entry_idx];
 
-        // Return prediction if we have seen it at least twice (confidence >= 2)
-        if entry.block_a == block_a && entry.confidence >= 2 {
-            Some(entry.block_b)
-        } else {
-            None
+        if entry.block_a != block_a {
+            return None;
         }
+        let mut best: Option<(u64, u8)> = None;
+        for &(b, conf) in &entry.targets {
+            if b != u64::MAX && b != block_a && conf >= 2 {
+                if best.map(|(_, bc)| conf > bc).unwrap_or(true) {
+                    best = Some((b, conf));
+                }
+            }
+        }
+        best.map(|(b, _)| b)
+    }
+
+    /// Follow predicted transitions up to `max_depth` steps with cycle protection.
+    pub fn predict_chain(&self, block_a: u64, max_depth: usize) -> Vec<u64> {
+        let mut out = Vec::with_capacity(max_depth);
+        let mut cur = block_a;
+        for _ in 0..max_depth {
+            let Some(next) = self.predict(cur) else {
+                break;
+            };
+            if next == block_a || out.contains(&next) {
+                break;
+            }
+            out.push(next);
+            cur = next;
+        }
+        out
+    }
+
+    /// Export all transitions with `confidence >= min_confidence` for persistence.
+    pub fn export_entries(&self, min_confidence: u8) -> Vec<(u64, u64, u8)> {
+        let mut out = Vec::new();
+        for shard_lock in &self.shards {
+            let shard = shard_lock.read();
+            for entry in shard.iter() {
+                if entry.block_a == u64::MAX {
+                    continue;
+                }
+                for &(b, conf) in &entry.targets {
+                    if b != u64::MAX && entry.block_a != b && conf >= min_confidence {
+                        out.push((entry.block_a, b, conf));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Restore persisted transitions into the 2-way predictor shards.
+    pub fn import_entries(&self, entries: &[(u64, u64, u8)]) {
+        for &(block_a, block_b, confidence) in entries {
+            if block_a == u64::MAX || block_a == block_b || confidence == 0 {
+                continue;
+            }
+            let h = Self::hash(block_a);
+            let shard_idx = h & SHARD_MASK;
+            let entry_idx = (h >> 6) & PREDICTOR_MASK;
+            let clamped = confidence.min(10);
+
+            let mut shard = self.shards[shard_idx].write();
+            let entry = &mut shard[entry_idx];
+            if entry.block_a == u64::MAX {
+                entry.block_a = block_a;
+                entry.targets = [(block_b, clamped), (u64::MAX, 0)];
+            } else if entry.block_a == block_a {
+                if entry.targets[0].0 == block_b {
+                    entry.targets[0].1 = entry.targets[0].1.max(clamped);
+                } else if entry.targets[1].0 == block_b {
+                    entry.targets[1].1 = entry.targets[1].1.max(clamped);
+                } else if entry.targets[0].0 == u64::MAX || entry.targets[0].1 == 0 {
+                    entry.targets[0] = (block_b, clamped);
+                } else if entry.targets[1].0 == u64::MAX || entry.targets[1].1 == 0 {
+                    entry.targets[1] = (block_b, clamped);
+                } else {
+                    let victim = if entry.targets[0].1 <= entry.targets[1].1 {
+                        0
+                    } else {
+                        1
+                    };
+                    if clamped > entry.targets[victim].1 {
+                        entry.targets[victim] = (block_b, clamped);
+                    }
+                }
+            } else {
+                let existing_max = entry.targets[0].1.max(entry.targets[1].1);
+                if clamped > existing_max {
+                    entry.block_a = block_a;
+                    entry.targets = [(block_b, clamped), (u64::MAX, 0)];
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_predict_requires_confidence_two() {
+        let p = MarkovPredictor::new();
+        assert_eq!(p.predict(10), None);
+        p.record_transition(10, 20);
+        assert_eq!(p.predict(10), None);
+        p.record_transition(10, 20);
+        assert_eq!(p.predict(10), Some(20));
+    }
+
+    #[test]
+    fn test_self_transition_ignored() {
+        let p = MarkovPredictor::new();
+        p.record_transition(5, 5);
+        p.record_transition(5, 5);
+        assert_eq!(p.predict(5), None);
+    }
+
+    #[test]
+    fn test_conflict_reduces_confidence_and_replaces() {
+        let p = MarkovPredictor::new();
+        p.record_transition(1, 2);
+        p.record_transition(1, 2); // slot 0: (2, 2)
+        assert_eq!(p.predict(1), Some(2));
+        // 2-way entry keeps second successor without destroying slot 0
+        p.record_transition(1, 3); // slot 1: (3, 1)
+        p.record_transition(1, 3); // slot 1: (3, 2)
+        p.record_transition(1, 3); // slot 1: (3, 3) -> wins!
+        assert_eq!(p.predict(1), Some(3));
+        // A third distinct successor decays the weaker slot (2) and eventually replaces it
+        p.record_transition(1, 4); // slot 0: (2, 1)
+        p.record_transition(1, 4); // slot 0 replaced with (4, 1)
+        let exported = p.export_entries(2);
+        assert!(exported.contains(&(1, 3, 3)));
+    }
+
+    #[test]
+    fn test_two_way_branching_and_predict_chain() {
+        let p = MarkovPredictor::new();
+        // Branching from 10 -> 20 and 10 -> 30 both retained
+        p.record_transition(10, 20);
+        p.record_transition(10, 20); // conf 2
+        p.record_transition(10, 30);
+        p.record_transition(10, 30);
+        p.record_transition(10, 30); // conf 3
+        let exported = p.export_entries(2);
+        assert!(exported.contains(&(10, 20, 2)));
+        assert!(exported.contains(&(10, 30, 3)));
+
+        // Chain: 1 -> 2 -> 3 -> 4
+        for (a, b) in [(1, 2), (2, 3), (3, 4)] {
+            p.record_transition(a, b);
+            p.record_transition(a, b);
+        }
+        assert_eq!(p.predict_chain(1, 3), vec![2, 3, 4]);
+
+        // Cycle protection: 50 -> 51 -> 50
+        for (a, b) in [(50, 51), (51, 50)] {
+            p.record_transition(a, b);
+            p.record_transition(a, b);
+        }
+        assert_eq!(p.predict_chain(50, 4), vec![51]);
+    }
+
+    #[test]
+    fn test_export_and_import_roundtrip() {
+        let p = MarkovPredictor::new();
+        p.record_transition(100, 101);
+        p.record_transition(100, 101);
+        p.record_transition(100, 101); // conf = 3
+        p.record_transition(200, 201); // conf = 1 (should be excluded by min_confidence=2)
+
+        let exported = p.export_entries(2);
+        assert_eq!(exported, vec![(100, 101, 3)]);
+
+        let p2 = MarkovPredictor::new();
+        p2.import_entries(&exported);
+        assert_eq!(p2.predict(100), Some(101));
+        assert_eq!(p2.predict(200), None);
     }
 }

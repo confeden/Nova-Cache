@@ -1,7 +1,9 @@
 [package]
 name = "nova-stress"
-version = "0.94.0"
+version = "1.0.0"
 edition = "2021"
+license-file = "../../LICENSE"
+publish = false
 
 [dependencies]
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading"] }

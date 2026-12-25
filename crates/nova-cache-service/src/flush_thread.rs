@@ -1,24 +1,21 @@
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
-#[cfg(windows)]
-use windows::Win32::System::Memory::SetProcessWorkingSetSizeEx;
-#[cfg(windows)]
-use windows::Win32::System::Threading::GetCurrentProcess;
-
 use crate::journal::Journal;
+use nova_cache_driver_comm::shared_mem::SharedMemoryRing;
 
 #[derive(Debug, Clone)]
 pub struct DirtyBlock {
     pub block_id: u64,
     pub volume_id: u32,
     pub offset: u64,
+    pub file_object: usize,
     pub data: Vec<u8>,
     pub journal_sequence: u64,
+    pub backend_id: u32,
     pub slot_id: u32,
 }
 
@@ -32,7 +29,9 @@ pub struct FlushThread {
     l2_pool: Arc<parking_lot::RwLock<nova_cache_core::l2_pool::L2Pool>>,
     block_size: usize,
     running: Arc<AtomicBool>,
-    l2_mmap_flush_interval_ms: u64,
+    l2_sync_interval_ms: u64,
+    shared_ring: Arc<SharedMemoryRing>,
+    l2_index_map: Arc<dashmap::DashMap<u64, crate::orchestrator::L2ResidentEntry>>,
 }
 
 impl FlushThread {
@@ -45,6 +44,8 @@ impl FlushThread {
         max_dirty_blocks: usize,
         l2_pool: Arc<parking_lot::RwLock<nova_cache_core::l2_pool::L2Pool>>,
         block_size: usize,
+        shared_ring: Arc<SharedMemoryRing>,
+        l2_index_map: Arc<dashmap::DashMap<u64, crate::orchestrator::L2ResidentEntry>>,
     ) -> Self {
         Self {
             dirty_blocks,
@@ -56,7 +57,9 @@ impl FlushThread {
             l2_pool,
             block_size,
             running: Arc::new(AtomicBool::new(true)),
-            l2_mmap_flush_interval_ms: 30000,
+            l2_sync_interval_ms: 30000,
+            shared_ring,
+            l2_index_map,
         }
     }
 
@@ -98,26 +101,39 @@ impl FlushThread {
         let l2_pool = self.l2_pool.clone();
         let _block_size = self.block_size;
         let running = self.running.clone();
-        let mmap_flush_ms = self.l2_mmap_flush_interval_ms;
+        let l2_sync_ms = self.l2_sync_interval_ms;
+        let shared_ring = self.shared_ring.clone();
+        let l2_index_map = self.l2_index_map.clone();
 
         std::thread::Builder::new()
             .name("nova-flush".to_string())
             .spawn(move || {
+                // CPU below-normal only (NO THREAD_MODE_BACKGROUND_BEGIN) to avoid I/O priority
+                // inversion across FlushFileBuffers/sync_all on the write-back journal.
+                crate::orchestrator::set_thread_below_normal_priority();
                 info!(
-                    "Flush thread started (base={}ms, max={}ms, threshold={}, max_dirty={}, mmap_flush={}ms)",
-                    base_ms, max_ms, threshold, max_dirty, mmap_flush_ms
+                    "Flush thread started (base={}ms, max={}ms, threshold={}, max_dirty={}, l2_sync={}ms)",
+                    base_ms, max_ms, threshold, max_dirty, l2_sync_ms
                 );
 
-                let mut last_mmap_flush = std::time::Instant::now();
+                let mut last_l2_sync = std::time::Instant::now();
+                const JOURNAL_TRUNCATE_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 
                 while running.load(Ordering::Relaxed) {
                     let current_dirty = dirty_blocks.lock().len();
+                    let journal_oversized = journal.file_size() > JOURNAL_TRUNCATE_THRESHOLD_BYTES;
 
-                    // If over max dirty limit, skip sleep and flush immediately
+                    // If over max dirty limit or journal exceeded 32 MB, skip sleep and flush immediately
                     if current_dirty >= max_dirty {
                         warn!(
                             "Dirty block cap reached ({}/{}), flushing all",
                             current_dirty, max_dirty
+                        );
+                    } else if journal_oversized && current_dirty > 0 {
+                        info!(
+                            "Journal exceeds 32 MB ({} MB), flushing all {} dirty blocks to truncate",
+                            journal.file_size() / (1024 * 1024),
+                            current_dirty
                         );
                     } else {
                         let sleep_ms =
@@ -125,20 +141,16 @@ impl FlushThread {
                         std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
                     }
 
-                    // Periodically flush memory-mapped L2 cache to disk
-                    if last_mmap_flush.elapsed() >= std::time::Duration::from_millis(mmap_flush_ms) {
+                    // Periodically sync L2 direct-I/O backing file to disk (never trim process WS!)
+                    if last_l2_sync.elapsed() >= std::time::Duration::from_millis(l2_sync_ms) {
                         l2_pool.read().flush();
-                        #[cfg(windows)]
-                        unsafe {
-                            let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, Default::default());
-                        }
-                        last_mmap_flush = std::time::Instant::now();
+                        last_l2_sync = std::time::Instant::now();
                     }
 
-                    // 1. Pick keys to flush — flush ALL if over cap, else dynamic batch
+                    // 1. Pick keys to flush — flush ALL if over cap or journal oversized, else dynamic batch
                     let keys: Vec<u64> = {
                         let map = dirty_blocks.lock();
-                        if current_dirty >= max_dirty {
+                        if current_dirty >= max_dirty || journal_oversized {
                             map.keys().copied().collect()
                         } else {
                             // Dynamic batch: more blocks when dirty count is high
@@ -167,9 +179,13 @@ impl FlushThread {
                         continue;
                     }
 
+                    if !l2_pool.read().is_healthy() {
+                        continue;
+                    }
+
                     info!("Flush thread: flushing {} dirty blocks", batch.len());
 
-                    // 3. Write to L2 via memory-mapped L2 pool
+                    // 3. Write to L2 via direct-I/O L2 pool
                     let (flushed_sequences, failed_ids) = flush_batch_to_disk(&l2_pool, &batch);
 
                     if !flushed_sequences.is_empty() {
@@ -189,17 +205,56 @@ impl FlushThread {
                                 flushed_sequences.len()
                             );
                         }
-                    }
-
-                    // 4. ONLY NOW remove successfully flushed blocks from dirty_blocks
-                    {
-                        let mut map = dirty_blocks.lock();
-                        for block in &batch {
-                            if !failed_ids.contains(&block.block_id) {
-                                map.remove(&block.block_id);
+                        // Update L2 directory and remove from dirty_blocks atomically under lock
+                        // ONLY if no INVALIDATE or newer write replaced the block while flushing.
+                        let mut l2_updated: usize = 0;
+                        {
+                            let mut map = dirty_blocks.lock();
+                            for block in &batch {
+                                if !failed_ids.contains(&block.block_id) {
+                                    let is_current = map
+                                        .get(&block.block_id)
+                                        .map(|cur| cur.journal_sequence)
+                                        == Some(block.journal_sequence);
+                                    if is_current {
+                                        l2_index_map.insert(
+                                            block.block_id,
+                                            crate::orchestrator::L2ResidentEntry {
+                                                slot: nova_cache_core::l2_pool::L2Slot::raw(
+                                                    block.backend_id,
+                                                    block.slot_id,
+                                                ),
+                                                volume_id: block.volume_id,
+                                                offset: block.offset,
+                                                file_object: block.file_object as u64,
+                                            },
+                                        );
+                                        shared_ring.insert_l2_cache_entry(
+                                            block.volume_id,
+                                            block.offset,
+                                            block.file_object,
+                                            block.backend_id as u8,
+                                            block.slot_id,
+                                            0,
+                                            true,
+                                        );
+                                        map.remove(&block.block_id);
+                                        l2_updated += 1;
+                                    }
+                                }
+                            }
+                            // Re-queue failed blocks only if no newer entry exists
+                            for block in &batch {
+                                if failed_ids.contains(&block.block_id) {
+                                    map.entry(block.block_id).or_insert_with(|| block.clone());
+                                }
                             }
                         }
-                        // Re-queue failed blocks only if no newer entry exists
+                        if l2_updated > 0 {
+                            info!("Flush thread: updated L2 directory for {} blocks", l2_updated);
+                        }
+                    } else {
+                        let mut map = dirty_blocks.lock();
                         for block in &batch {
                             if failed_ids.contains(&block.block_id) {
                                 map.entry(block.block_id).or_insert_with(|| block.clone());
@@ -244,10 +299,7 @@ pub fn flush_batch_to_disk(
     let mut failed = Vec::new();
 
     for block in batch {
-        let slot = nova_cache_core::l2_pool::L2Slot {
-            backend: 0,
-            slot: block.slot_id,
-        };
+        let slot = nova_cache_core::l2_pool::L2Slot::raw(block.backend_id, block.slot_id);
 
         match pool.write(&slot, &block.data) {
             Ok(_) => {
@@ -256,8 +308,8 @@ pub fn flush_batch_to_disk(
             Err(e) => {
                 failed.push(block.block_id);
                 error!(
-                    "Failed to flush block 0x{:016X} to L2 slot {}: {:?}",
-                    block.block_id, block.slot_id, e
+                    "Failed to flush block 0x{:016X} to L2 backend {} slot {}: {:?}",
+                    block.block_id, block.backend_id, block.slot_id, e
                 );
             }
         }

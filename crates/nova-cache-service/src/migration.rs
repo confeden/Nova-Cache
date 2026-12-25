@@ -13,7 +13,7 @@ use crate::orchestrator::{CachedBlockData, SlotLocation};
 
 pub fn migrate_l2(
     l2_pool: &Arc<RwLock<L2Pool>>,
-    arc_cache: &Arc<RwLock<Arc<nova_cache_core::arc::ArcCache<u64, CachedBlockData>>>>,
+    arc_cache: &Arc<RwLock<Arc<nova_cache_core::cache_engine::CacheEngine<u64, CachedBlockData>>>>,
     _stats: &Arc<CacheStats>,
     new_paths: &[PathBuf],
     new_size_gb: u32,
@@ -42,7 +42,10 @@ pub fn migrate_l2(
 
     if new_paths.is_empty() {
         info!("No L2 backends configured, clearing cache");
-        let new_cache = Arc::new(nova_cache_core::arc::ArcCache::new(1));
+        let new_cache = Arc::new(nova_cache_core::cache_engine::CacheEngine::new(
+            nova_cache_core::config::CacheAlgorithm::S3Fifo,
+            1,
+        ));
         *arc_cache.write() = new_cache;
         progress.store(-1, Ordering::Release);
         return;
@@ -102,6 +105,12 @@ pub fn migrate_l2(
                         backend_index: slot.backend,
                         slot_id: slot.slot,
                         in_t2: false,
+                        volume_id: 0,
+                        offset: 0,
+                        file_object: 0,
+                        comp_len: slot.comp_len,
+                        data_crc32: 0,
+                        valid_len: slot.valid_len,
                     });
                 }
             }
@@ -130,7 +139,16 @@ pub fn migrate_l2(
             let cache = arc_cache.read();
             cache.len()
         };
-        let new_cache = Arc::new(nova_cache_core::arc::ArcCache::new(
+        let old_alg = match &**arc_cache.read() {
+            nova_cache_core::cache_engine::CacheEngine::S3Fifo(_) => {
+                nova_cache_core::config::CacheAlgorithm::S3Fifo
+            }
+            nova_cache_core::cache_engine::CacheEngine::Arc(_) => {
+                nova_cache_core::config::CacheAlgorithm::Arc
+            }
+        };
+        let new_cache = Arc::new(nova_cache_core::cache_engine::CacheEngine::new(
+            old_alg,
             old_count.max(new_arc_entries.len()),
         ));
         new_cache.restore_entries(new_arc_entries);

@@ -222,17 +222,18 @@ function Step-BuildDriver {
 
 function Step-BuildRust {
     Log "Step 4/6: Build Rust binaries"
-    $bins = @("nova-cache-service.exe")
+    $bins = @("nova-cache-service.exe", "nova-cache-gui.exe")
+    $sources = @(Get-ChildItem "$ROOT\Cargo.toml","$ROOT\crates\*\Cargo.toml","$ROOT\crates\*\src\*.rs" -ErrorAction 0).FullName
     $allUp = $true
     foreach ($bin in $bins) {
         $p = "$ROOT\target\release\$bin"
-        if ($Force -or -not (Test-Path $p)) { $allUp = $false; break }
+        if ($Force -or -not (NewerThan $p $sources)) { $allUp = $false; break }
     }
     if ($allUp) { Skip "Rust binaries up to date"; return }
 
-    Log "  cargo build --release..."
+    Log "  cargo build --release --bin nova-cache-service --bin nova-cache-gui..."
     Push-Location $ROOT
-    cargo build --release --bin nova-cache-service 2>&1 | ForEach-Object { Write-Host "    $_" }
+    cargo build --release --bin nova-cache-service --bin nova-cache-gui 2>&1 | ForEach-Object { Write-Host "    $_" }
     if ($LASTEXITCODE -ne 0) { Pop-Location; Fail "Rust build failed" }
     Pop-Location
     Ok "Rust binaries built"
@@ -246,17 +247,11 @@ function Step-Sign {
     $sys = "$ROOT\driver\novacache\Release\Novacache.sys"
     if (-not (Test-Path $sys)) { Fail "$sys not found - build driver first" }
 
-    # Check if already signed (Authenticode signature present and valid)
-    $sig = Get-AuthenticodeSignature $sys -EA 0
-    if ($sig.Status -eq "Valid" -and -not $Force) { Skip "already signed"; return }
-
-    # Stop service and unload driver to release file lock
-    sc stop Novacache 2>&1 | Out-Null
-    Start-Sleep -Seconds 2
-    fltmc unload Novacache 2>&1 | Out-Null
-
-    # Create test cert (PowerShell only - no dialog, no signtool create)
-    $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object { $_.Subject -match "NovaCacheTest" } | Select-Object -First 1
+    # Create or reuse test cert with a private key in CurrentUser\My
+    $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
+        Where-Object { $_.Subject -match "NovaCacheTest" -and $_.HasPrivateKey } |
+        Sort-Object NotAfter -Descending |
+        Select-Object -First 1
     if (-not $cert) {
         Log "  Creating self-signed test certificate..."
         $cert = New-SelfSignedCertificate `
@@ -268,37 +263,65 @@ function Step-Sign {
             -NotAfter (Get-Date).AddYears(10) `
             -Confirm:$false
         if (-not $cert) { Fail "Failed to create test certificate" }
-        Ok "Certificate created"
+        Ok "Certificate created ($($cert.Thumbprint))"
     }
 
-    # Add to Trusted Root (silent - no dialog)
-    $rootStore = [System.Security.Cryptography.X509Certificates.X509Store]::new("Root", "CurrentUser")
-    $rootStore.Open("ReadWrite")
-    $existing = $rootStore.Certificates | Where-Object { $_.Subject -match "NovaCacheTest" }
-    if (-not $existing) {
-        $rootStore.Add($cert)
-        Log "  Added certificate to Trusted Root"
-    }
-    $rootStore.Close()
+    # Export public-only cert so private keys are never copied into trust stores
+    $pubCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+        $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
+    )
 
-    # Add to Trusted Publishers (for driver signing)
-    $pubStore = [System.Security.Cryptography.X509Certificates.X509Store]::new("TrustedPublisher", "CurrentUser")
-    $pubStore.Open("ReadWrite")
-    $existing = $pubStore.Certificates | Where-Object { $_.Subject -match "NovaCacheTest" }
-    if (-not $existing) {
-        $pubStore.Add($cert)
-        Log "  Added certificate to Trusted Publishers"
+    # Install into both LocalMachine (checked by kernel in Test Mode) and CurrentUser stores, matched by Thumbprint
+    $stores = @(
+        @{ Scope = "LocalMachine"; Name = "Root" }
+        @{ Scope = "LocalMachine"; Name = "TrustedPublisher" }
+        @{ Scope = "CurrentUser"; Name = "Root" }
+        @{ Scope = "CurrentUser"; Name = "TrustedPublisher" }
+    )
+    foreach ($s in $stores) {
+        $store = [System.Security.Cryptography.X509Certificates.X509Store]::new($s.Name, $s.Scope)
+        try {
+            $store.Open("ReadWrite")
+            $existing = $store.Certificates | Where-Object { $_.Thumbprint -eq $cert.Thumbprint }
+            if (-not $existing) {
+                $store.Add($pubCert)
+                Log "  Added certificate ($($cert.Thumbprint)) to $($s.Scope)\$($s.Name)"
+            }
+        } finally {
+            $store.Close()
+        }
     }
-    $pubStore.Close()
 
-    Log "  Signing Novacache.sys..."
-    & $signtool sign /fd SHA256 /a /n "NovaCacheTest" $sys 2>&1
+    # Check signature after trust stores are synced
+    $sig = Get-AuthenticodeSignature $sys -EA 0
+    if ($sig.Status -eq "Valid" -and $sig.SignerCertificate -and $sig.SignerCertificate.Thumbprint -eq $cert.Thumbprint -and -not $Force) {
+        Skip "already signed ($($cert.Thumbprint))"
+        return
+    }
+
+    # Stop service and unload driver to release file lock
+    sc stop Novacache 2>&1 | Out-Null
+    Start-Sleep -Seconds 2
+    fltmc unload Novacache 2>&1 | Out-Null
+
+    Log "  Signing Novacache.sys ($($cert.Thumbprint))..."
+    & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint $sys 2>&1
     if ($LASTEXITCODE -ne 0) { Fail "Signing failed" }
-    Ok "Novacache.sys signed"
+    $verify = Get-AuthenticodeSignature $sys -EA 0
+    if (-not $verify -or $verify.Status -ne "Valid") {
+        Fail "Driver signed, but signature validation failed (Status=$($verify.Status))"
+    }
+    Ok "Novacache.sys signed ($($cert.Thumbprint))"
 }
 
 function Step-Run {
     Log "Step 6/6: Start service"
+
+    $startOpts = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control" -EA 0).SystemStartOptions
+    if (-not ($startOpts -and $startOpts -match "TESTSIGNING")) {
+        Log "  WARNING: Test Signing Mode is NOT active in this boot session."
+        Log "  Use DriverMode_Switch.cmd on Desktop and reboot so Novacache.sys can load natively."
+    }
 
     # Clean up old instances
     sc stop Novacache 2>&1 | Out-Null

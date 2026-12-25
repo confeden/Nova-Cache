@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Result};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -8,7 +9,7 @@ use std::sync::Mutex;
 use tracing::{info, warn};
 
 const JOURNAL_MAGIC: u32 = 0x4E4F5641; // "NOVA"
-const JOURNAL_VERSION: u32 = 1;
+const JOURNAL_VERSION: u32 = 2;
 const JOURNAL_HEADER_SIZE: u64 = 16;
 
 #[repr(C)]
@@ -23,12 +24,43 @@ struct JournalEntryHeader {
     checksum: u32,
     committed: u32,
     slot_id: u32,
+    backend_id: u32,
 }
 
 impl JournalEntryHeader {
     fn size() -> usize {
         std::mem::size_of::<Self>()
     }
+}
+
+const CRC32_TABLE: [u32; 256] = generate_crc32_table();
+
+const fn generate_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB88320;
+            } else {
+                crc >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFFFFFF;
+    for &byte in data {
+        crc = CRC32_TABLE[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFFFFFF
 }
 
 #[derive(Debug, Clone)]
@@ -40,11 +72,17 @@ pub struct JournalEntryMeta {
     pub slot_id: u32,
 }
 
+struct JournalState {
+    file: Option<File>,
+    /// Maps sequence number -> byte offset of `JournalEntryHeader` for O(1) commits.
+    offsets: HashMap<u64, u64>,
+}
+
 pub struct Journal {
-    file: Mutex<File>,
+    state: Mutex<JournalState>,
     path: PathBuf,
     l2_pool: Arc<parking_lot::RwLock<nova_cache_core::l2_pool::L2Pool>>,
-    block_size: usize,
+    max_entry_len: u32,
     next_sequence: AtomicU64,
     uncommitted_count: AtomicU64,
 }
@@ -67,7 +105,6 @@ impl Journal {
             let mut hdr = [0u8; 16];
             hdr[0..4].copy_from_slice(&JOURNAL_MAGIC.to_le_bytes());
             hdr[4..8].copy_from_slice(&JOURNAL_VERSION.to_le_bytes());
-            // hdr[8..16] stays zero (reserved)
             f.write_all(&hdr)?;
             f.sync_all()?;
             info!("Created new journal at {}", path.display());
@@ -75,10 +112,13 @@ impl Journal {
         };
 
         let journal = Self {
-            file: Mutex::new(file),
+            state: Mutex::new(JournalState {
+                file: Some(file),
+                offsets: HashMap::new(),
+            }),
             path,
             l2_pool,
-            block_size,
+            max_entry_len: block_size.max(65536) as u32,
             next_sequence: AtomicU64::new(1),
             uncommitted_count: AtomicU64::new(0),
         };
@@ -87,12 +127,58 @@ impl Journal {
         Ok(journal)
     }
 
+    /// Release the underlying journal file handle (used on USB eject / L2 offline fallback).
+    pub fn close_handle(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.file = None;
+            st.offsets.clear();
+        }
+        self.uncommitted_count.store(0, Ordering::Relaxed);
+    }
+
+    /// Reopen the journal file and replay any uncommitted CRC32-valid entries after L2 reconnect.
+    pub fn reopen(&self) -> Result<()> {
+        let file = if self.path.exists() {
+            OpenOptions::new().read(true).write(true).open(&self.path)?
+        } else {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(&self.path)?;
+            let mut hdr = [0u8; 16];
+            hdr[0..4].copy_from_slice(&JOURNAL_MAGIC.to_le_bytes());
+            hdr[4..8].copy_from_slice(&JOURNAL_VERSION.to_le_bytes());
+            f.write_all(&hdr)?;
+            f.sync_all()?;
+            f
+        };
+        {
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|e| anyhow!("Lock poisoned: {}", e))?;
+            st.file = Some(file);
+            st.offsets.clear();
+        }
+        self.scan_and_replay()
+    }
+
     fn scan_and_replay(&self) -> Result<()> {
-        let mut file = self
-            .file
+        let mut st = self
+            .state
             .lock()
             .map_err(|e| anyhow!("Lock poisoned: {}", e))?;
 
+        let JournalState {
+            file: ref mut file_opt,
+            ref mut offsets,
+        } = *st;
+        offsets.clear();
+        let file = match file_opt.as_mut() {
+            Some(f) => f,
+            None => return Ok(()),
+        };
         file.seek(SeekFrom::Start(0))?;
         let mut hdr_buf = [0u8; 16];
         if file.read(&mut hdr_buf)? < 16 {
@@ -101,11 +187,13 @@ impl Journal {
         }
 
         let magic = u32::from_le_bytes([hdr_buf[0], hdr_buf[1], hdr_buf[2], hdr_buf[3]]);
-        if magic != JOURNAL_MAGIC {
+        let file_version = u32::from_le_bytes([hdr_buf[4], hdr_buf[5], hdr_buf[6], hdr_buf[7]]);
+        if magic != JOURNAL_MAGIC || (file_version != 1 && file_version != JOURNAL_VERSION) {
             warn!(
-                "Journal magic mismatch: 0x{:08X} != 0x{:08X}, reinitializing",
-                magic, JOURNAL_MAGIC
+                "Journal header mismatch (magic=0x{:08X}, ver={}), reinitializing as v{}",
+                magic, file_version, JOURNAL_VERSION
             );
+            file.set_len(0)?;
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&JOURNAL_MAGIC.to_le_bytes())?;
             file.write_all(&JOURNAL_VERSION.to_le_bytes())?;
@@ -114,12 +202,18 @@ impl Journal {
             return Ok(());
         }
 
+        let hdr_read_size = if file_version == 1 {
+            56usize
+        } else {
+            std::mem::size_of::<JournalEntryHeader>()
+        };
         let mut max_seq: u64 = 0;
         let mut uncommitted: Vec<(JournalEntryHeader, Vec<u8>)> = Vec::new();
 
         loop {
+            let pos = file.stream_position()?;
             let mut entry_hdr_buf = [0u8; std::mem::size_of::<JournalEntryHeader>()];
-            match file.read_exact(&mut entry_hdr_buf) {
+            match file.read_exact(&mut entry_hdr_buf[..hdr_read_size]) {
                 Ok(_) => {}
                 Err(_) => break,
             }
@@ -135,13 +229,18 @@ impl Journal {
                 max_seq = entry_hdr.sequence;
             }
 
-            if entry_hdr.length > 0 && entry_hdr.length <= 65536 {
-                let mut data = vec![0u8; entry_hdr.length as usize];
-                if file.read_exact(&mut data).is_err() {
-                    break;
-                }
+            if entry_hdr.length > 0 && entry_hdr.length <= self.max_entry_len {
+                offsets.insert(entry_hdr.sequence, pos);
                 if entry_hdr.committed == 0 {
+                    let mut data = vec![0u8; entry_hdr.length as usize];
+                    if file.read_exact(&mut data).is_err() {
+                        break;
+                    }
                     uncommitted.push((entry_hdr, data));
+                } else {
+                    if file.seek(SeekFrom::Current(entry_hdr.length as i64)).is_err() {
+                        break;
+                    }
                 }
             } else {
                 break;
@@ -155,41 +254,68 @@ impl Journal {
                 "Journal: {} uncommitted entries found, replaying...",
                 uncommitted.len()
             );
-            for (hdr, _data) in &uncommitted {
-                info!(
-                    "Journal replay: block_id=0x{:016X} vol={} offset=0x{:X} len={}",
-                    hdr.block_id, hdr.volume_id, hdr.offset, hdr.length
-                );
-            }
-
             for (hdr, data) in &uncommitted {
-                let actual_crc = crc32c_simple(data);
+                let actual_crc = crc32_ieee(data);
                 if actual_crc != hdr.checksum {
-                    warn!("Journal replay: CRC32 mismatch for block_id=0x{:016X} (expected 0x{:08X}, got 0x{:08X}). Skipping.", hdr.block_id, hdr.checksum, actual_crc);
-                    self.mark_committed_raw(&mut file, hdr.sequence)?;
+                    warn!(
+                        "Journal replay: CRC32 mismatch for block_id=0x{:016X} (expected 0x{:08X}, got 0x{:08X}). Skipping.",
+                        hdr.block_id, hdr.checksum, actual_crc
+                    );
+                    Self::mark_committed_o1(&mut st, hdr.sequence, self.max_entry_len)?;
                     continue;
                 }
-                if let Err(e) = self.replay_entry_to_disk(&hdr, &data) {
-                    warn!("Journal replay failed for block_id=0x{:016X}: {:?}. Marking committed anyway.", hdr.block_id, e);
+                if let Err(e) = self.replay_entry_to_disk(hdr, data) {
+                    warn!(
+                        "Journal replay failed for block_id=0x{:016X}: {:?}. Marking committed anyway.",
+                        hdr.block_id, e
+                    );
                 } else {
                     info!(
                         "Journal replay: block_id=0x{:016X} written to disk",
                         hdr.block_id
                     );
                 }
-                self.mark_committed_raw(&mut file, hdr.sequence)?;
+                Self::mark_committed_o1(&mut st, hdr.sequence, self.max_entry_len)?;
+            }
+            if let Some(f) = st.file.as_mut() {
+                f.sync_all()?;
             }
             info!("Journal replay complete");
-            self.uncommitted_count.store(0, Ordering::Relaxed);
         } else {
             info!("Journal: all entries committed");
-            self.uncommitted_count.store(0, Ordering::Relaxed);
         }
 
+        if file_version == 1 {
+            // Upgrade legacy v1 journal file header in-place after replay (all entries committed).
+            if let Some(f) = st.file.as_mut() {
+                f.set_len(0)?;
+                f.seek(SeekFrom::Start(0))?;
+                f.write_all(&JOURNAL_MAGIC.to_le_bytes())?;
+                f.write_all(&JOURNAL_VERSION.to_le_bytes())?;
+                f.write_all(&[0u8; 8])?;
+                f.sync_all()?;
+            }
+            st.offsets.clear();
+            info!("Journal upgraded from v1 to v{}", JOURNAL_VERSION);
+        }
+
+        self.uncommitted_count.store(0, Ordering::Relaxed);
         Ok(())
     }
 
-    fn mark_committed_raw(&self, file: &mut File, sequence: u64) -> Result<()> {
+    fn mark_committed_o1(st: &mut JournalState, sequence: u64, max_entry_len: u32) -> Result<()> {
+        let file = match st.file.as_mut() {
+            Some(f) => f,
+            None => return Ok(()),
+        };
+        if let Some(&pos) = st.offsets.get(&sequence) {
+            let committed_offset = pos + std::mem::offset_of!(JournalEntryHeader, committed) as u64;
+            file.seek(SeekFrom::Start(committed_offset))?;
+            file.write_all(&1u32.to_le_bytes())?;
+            return Ok(());
+        }
+
+        // Fallback scan only if sequence was not indexed
         file.seek(SeekFrom::Start(JOURNAL_HEADER_SIZE))?;
         loop {
             let pos = file.stream_position()?;
@@ -199,7 +325,7 @@ impl Journal {
                 Err(_) => break,
             }
 
-            let mut entry_hdr =
+            let entry_hdr =
                 unsafe { std::ptr::read(entry_hdr_buf.as_ptr() as *const JournalEntryHeader) };
 
             if entry_hdr.magic != JOURNAL_MAGIC {
@@ -207,21 +333,16 @@ impl Journal {
             }
 
             if entry_hdr.sequence == sequence {
-                entry_hdr.committed = 1;
-                file.seek(SeekFrom::Start(pos))?;
-                let updated_buf = unsafe {
-                    std::slice::from_raw_parts(
-                        &entry_hdr as *const JournalEntryHeader as *const u8,
-                        std::mem::size_of::<JournalEntryHeader>(),
-                    )
-                };
-                file.write_all(updated_buf)?;
+                st.offsets.insert(sequence, pos);
+                let committed_offset =
+                    pos + std::mem::offset_of!(JournalEntryHeader, committed) as u64;
+                file.seek(SeekFrom::Start(committed_offset))?;
+                file.write_all(&1u32.to_le_bytes())?;
                 return Ok(());
             }
 
-            if entry_hdr.length > 0 && entry_hdr.length <= 65536 {
-                let mut skip = vec![0u8; entry_hdr.length as usize];
-                if file.read_exact(&mut skip).is_err() {
+            if entry_hdr.length > 0 && entry_hdr.length <= max_entry_len {
+                if file.seek(SeekFrom::Current(entry_hdr.length as i64)).is_err() {
                     break;
                 }
             } else {
@@ -233,10 +354,7 @@ impl Journal {
 
     fn replay_entry_to_disk(&self, hdr: &JournalEntryHeader, data: &[u8]) -> Result<()> {
         let pool = self.l2_pool.read();
-        let slot = nova_cache_core::l2_pool::L2Slot {
-            backend: 0,
-            slot: hdr.slot_id,
-        };
+        let slot = nova_cache_core::l2_pool::L2Slot::raw(hdr.backend_id, hdr.slot_id);
         pool.write(&slot, data).map_err(|e| anyhow!(e))
     }
 
@@ -248,14 +366,25 @@ impl Journal {
         slot_id: u32,
         data: &[u8],
     ) -> Result<u64> {
-        let mut file = self
-            .file
+        self.append_on(block_id, volume_id, offset, 0, slot_id, data)
+    }
+
+    pub fn append_on(
+        &self,
+        block_id: u64,
+        volume_id: u32,
+        offset: u64,
+        backend_id: u32,
+        slot_id: u32,
+        data: &[u8],
+    ) -> Result<u64> {
+        let mut st = self
+            .state
             .lock()
             .map_err(|e| anyhow!("Lock poisoned: {}", e))?;
 
         let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
-
-        let checksum = crc32c_simple(data);
+        let checksum = crc32_ieee(data);
 
         let entry = JournalEntryHeader {
             magic: JOURNAL_MAGIC,
@@ -267,9 +396,14 @@ impl Journal {
             checksum,
             committed: 0,
             slot_id,
+            backend_id,
         };
 
-        file.seek(SeekFrom::End(0))?;
+        let file = st
+            .file
+            .as_mut()
+            .ok_or_else(|| anyhow!("Journal handle is offline (L1-only mode)"))?;
+        let pos = file.seek(SeekFrom::End(0))?;
 
         let hdr_bytes = unsafe {
             std::slice::from_raw_parts(
@@ -279,6 +413,7 @@ impl Journal {
         };
         file.write_all(hdr_bytes)?;
         file.write_all(data)?;
+        st.offsets.insert(sequence, pos);
 
         self.uncommitted_count.fetch_add(1, Ordering::Relaxed);
 
@@ -290,16 +425,21 @@ impl Journal {
             return Ok(());
         }
 
-        let mut file = self
-            .file
+        let mut st = self
+            .state
             .lock()
             .map_err(|e| anyhow!("Lock poisoned: {}", e))?;
-
-        for &seq in sequences {
-            self.mark_committed_raw(&mut file, seq)?;
+        if st.file.is_none() {
+            return Ok(());
         }
 
-        file.sync_all()?;
+        for &seq in sequences {
+            Self::mark_committed_o1(&mut st, seq, self.max_entry_len)?;
+        }
+
+        if let Some(f) = st.file.as_mut() {
+            f.sync_all()?;
+        }
         self.uncommitted_count
             .fetch_sub(sequences.len() as u64, Ordering::Relaxed);
 
@@ -307,12 +447,17 @@ impl Journal {
     }
 
     pub fn commit(&self, sequence: u64) -> Result<()> {
-        let mut file = self
-            .file
+        let mut st = self
+            .state
             .lock()
             .map_err(|e| anyhow!("Lock poisoned: {}", e))?;
-        self.mark_committed_raw(&mut file, sequence)?;
-        file.sync_all()?;
+        if st.file.is_none() {
+            return Ok(());
+        }
+        Self::mark_committed_o1(&mut st, sequence, self.max_entry_len)?;
+        if let Some(f) = st.file.as_mut() {
+            f.sync_all()?;
+        }
         self.uncommitted_count.fetch_sub(1, Ordering::Relaxed);
         Ok(())
     }
@@ -330,11 +475,15 @@ impl Journal {
     }
 
     pub fn scan_committed_entries(&self) -> Result<Vec<JournalEntryMeta>> {
-        let mut file = self
-            .file
+        let mut st = self
+            .state
             .lock()
             .map_err(|e| anyhow!("Lock poisoned: {}", e))?;
 
+        let file = match st.file.as_mut() {
+            Some(f) => f,
+            None => return Ok(Vec::new()),
+        };
         file.seek(SeekFrom::Start(0))?;
         let mut hdr_buf = [0u8; 16];
         if file.read(&mut hdr_buf)? < 16 {
@@ -362,9 +511,8 @@ impl Journal {
                 break;
             }
 
-            if entry_hdr.length > 0 && entry_hdr.length <= 65536 {
-                let mut skip = vec![0u8; entry_hdr.length as usize];
-                if file.read_exact(&mut skip).is_err() {
+            if entry_hdr.length > 0 && entry_hdr.length <= self.max_entry_len {
+                if file.seek(SeekFrom::Current(entry_hdr.length as i64)).is_err() {
                     break;
                 }
                 if entry_hdr.committed != 0 {
@@ -385,11 +533,19 @@ impl Journal {
     }
 
     pub fn truncate(&self) -> Result<()> {
-        let mut file = self
-            .file
+        let mut st = self
+            .state
             .lock()
             .map_err(|e| anyhow!("Lock poisoned: {}", e))?;
 
+        let JournalState {
+            file: ref mut file_opt,
+            ref mut offsets,
+        } = *st;
+        let file = match file_opt.as_mut() {
+            Some(f) => f,
+            None => return Ok(()),
+        };
         file.seek(SeekFrom::Start(JOURNAL_HEADER_SIZE))?;
         let mut entries: Vec<(JournalEntryHeader, Vec<u8>)> = Vec::new();
 
@@ -407,25 +563,31 @@ impl Journal {
                 break;
             }
 
-            let mut data = vec![0u8; entry_hdr.length as usize];
-            if file.read_exact(&mut data).is_err() {
+            if entry_hdr.length == 0 || entry_hdr.length > self.max_entry_len {
                 break;
             }
 
             if entry_hdr.committed == 0 {
+                let mut data = vec![0u8; entry_hdr.length as usize];
+                if file.read_exact(&mut data).is_err() {
+                    break;
+                }
                 entries.push((entry_hdr, data));
+            } else if file.seek(SeekFrom::Current(entry_hdr.length as i64)).is_err() {
+                break;
             }
         }
 
-        // Rewrite in-place and truncate
         file.seek(SeekFrom::Start(0))?;
         file.set_len(0)?;
+        offsets.clear();
 
         file.write_all(&JOURNAL_MAGIC.to_le_bytes())?;
         file.write_all(&JOURNAL_VERSION.to_le_bytes())?;
         file.write_all(&[0u8; 8])?;
 
         for (hdr, data) in &entries {
+            let pos = file.stream_position()?;
             let hdr_bytes = unsafe {
                 std::slice::from_raw_parts(
                     hdr as *const JournalEntryHeader as *const u8,
@@ -434,6 +596,7 @@ impl Journal {
             };
             file.write_all(hdr_bytes)?;
             file.write_all(data)?;
+            offsets.insert(hdr.sequence, pos);
         }
 
         file.sync_all()?;
@@ -448,17 +611,77 @@ impl Journal {
     }
 }
 
-fn crc32c_simple(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFFFFFF;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB88320
-            } else {
-                crc >> 1
-            };
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nova_cache_core::l2_pool::L2Pool;
+
+    fn crc32_bit_by_bit(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFFFFFF;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB88320
+                } else {
+                    crc >> 1
+                };
+            }
         }
+        crc ^ 0xFFFFFFFF
     }
-    crc ^ 0xFFFFFFFF
+
+    #[test]
+    fn test_crc32_table_matches_reference() {
+        for sample in [b"".as_slice(), b"NovaCache", b"123456789", &[0xAB; 4096]] {
+            assert_eq!(crc32_ieee(sample), crc32_bit_by_bit(sample));
+        }
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF43926);
+    }
+
+    #[test]
+    fn test_journal_append_commit_o1_truncate_and_replay() -> Result<()> {
+        let dir = std::env::temp_dir().join("novacache_journal_o1_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+
+        let l2_path = dir.join("l2.dat");
+        let j_path = dir.join("journal.bin");
+        let pool = Arc::new(parking_lot::RwLock::new(L2Pool::new(
+            &[l2_path],
+            64 * 1024 * 4,
+            64 * 1024,
+        )?));
+
+        let journal = Journal::open(j_path.clone(), pool.clone(), 64 * 1024)?;
+        let data1 = vec![0x11u8; 64 * 1024];
+        let data2 = vec![0x22u8; 64 * 1024];
+
+        let s1 = journal.append(100, 4, 0, 0, &data1)?;
+        let _s2 = journal.append(200, 4, 65536, 1, &data2)?;
+        assert_eq!(journal.uncommitted_count(), 2);
+
+        journal.commit_batch(&[s1])?;
+        assert_eq!(journal.uncommitted_count(), 1);
+        drop(journal);
+
+        // Reopen: s2 should replay to slot 1
+        let journal2 = Journal::open(j_path.clone(), pool.clone(), 64 * 1024)?;
+        assert_eq!(journal2.uncommitted_count(), 0);
+        let mut read_back = vec![0u8; 64 * 1024];
+        pool.read()
+            .read(
+                &nova_cache_core::l2_pool::L2Slot::raw(0, 1),
+                &mut read_back,
+            )
+            .map_err(|e| anyhow!(e))?;
+        assert_eq!(read_back, data2);
+
+        // Truncate leaves only the 16-byte header
+        journal2.truncate()?;
+        assert_eq!(journal2.file_size(), JOURNAL_HEADER_SIZE);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

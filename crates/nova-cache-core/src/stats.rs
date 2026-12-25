@@ -63,6 +63,18 @@ pub struct StatsSnapshot {
     pub sequential_detections: u64,
     /// Number of prefetch operations initiated.
     pub prefetch_ops: u64,
+    /// Number of prefetched blocks that were subsequently read.
+    #[serde(default)]
+    pub prefetch_useful: u64,
+    /// Number of prefetched blocks evicted before being read.
+    #[serde(default)]
+    pub prefetch_wasted: u64,
+    /// Number of L2 blocks stored with LZ4 compression.
+    #[serde(default)]
+    pub l2_compressed_blocks: u64,
+    /// Estimated SSD bytes saved by 4 KB-trimmed LZ4 L2 storage.
+    #[serde(default)]
+    pub l2_bytes_saved: u64,
     /// Uptime in seconds since cache was started.
     pub uptime_secs: f64,
 }
@@ -161,6 +173,8 @@ pub struct CacheStats {
     pub prefetch_ops: AtomicU64,
     pub prefetch_useful: AtomicU64,
     pub prefetch_wasted: AtomicU64,
+    pub l2_compressed_blocks: AtomicU64,
+    pub l2_bytes_saved: AtomicU64,
     start_time: RwLock<Instant>,
 }
 
@@ -191,6 +205,8 @@ impl CacheStats {
             prefetch_ops: AtomicU64::new(0),
             prefetch_useful: AtomicU64::new(0),
             prefetch_wasted: AtomicU64::new(0),
+            l2_compressed_blocks: AtomicU64::new(0),
+            l2_bytes_saved: AtomicU64::new(0),
             start_time: RwLock::new(Instant::now()),
         }
     }
@@ -282,6 +298,10 @@ impl CacheStats {
             game_reads: self.game_reads.load(ORD),
             sequential_detections: self.sequential_detections.load(ORD),
             prefetch_ops: self.prefetch_ops.load(ORD),
+            prefetch_useful: self.prefetch_useful.load(ORD),
+            prefetch_wasted: self.prefetch_wasted.load(ORD),
+            l2_compressed_blocks: self.l2_compressed_blocks.load(ORD),
+            l2_bytes_saved: self.l2_bytes_saved.load(ORD),
             uptime_secs: uptime,
         }
     }
@@ -305,6 +325,10 @@ impl CacheStats {
         self.game_reads.store(0, ORD);
         self.sequential_detections.store(0, ORD);
         self.prefetch_ops.store(0, ORD);
+        self.prefetch_useful.store(0, ORD);
+        self.prefetch_wasted.store(0, ORD);
+        self.l2_compressed_blocks.store(0, ORD);
+        self.l2_bytes_saved.store(0, ORD);
         *self.start_time.write() = Instant::now();
     }
 }
@@ -375,11 +399,19 @@ mod tests {
         let stats = CacheStats::new();
         stats.record_read();
         stats.record_l1_hit(100);
+        stats.prefetch_useful.fetch_add(3, Ordering::Relaxed);
+        stats.prefetch_wasted.fetch_add(2, Ordering::Relaxed);
+        let snap = stats.snapshot();
+        assert_eq!(snap.prefetch_useful, 3);
+        assert_eq!(snap.prefetch_wasted, 2);
+
         stats.reset();
 
         let snap = stats.snapshot();
         assert_eq!(snap.total_reads, 0);
         assert_eq!(snap.l1_hits, 0);
+        assert_eq!(snap.prefetch_useful, 0);
+        assert_eq!(snap.prefetch_wasted, 0);
     }
 
     #[test]

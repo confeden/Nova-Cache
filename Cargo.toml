@@ -2,7 +2,6 @@
 members = [
     "crates/nova-cache-core",
     "crates/nova-cache-driver-comm",
-    "crates/nova-cache-kdu",
     "crates/nova-cache-monitor",
     "crates/nova-cache-service",
     "crates/nova-cache-gui",
@@ -40,7 +39,7 @@ parking_lot = "0.12"
 dashmap = "6"
 crossbeam = "0.8"
 bytemuck = { version = "1", features = ["derive"] }
-memmap2 = "0.9"
 anyhow = "1"
 thiserror = "2"
 rand = "0.9"
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "checked-decode", "std"] }
