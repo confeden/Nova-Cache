@@ -10,7 +10,8 @@
 //! across game ↔ browser workload transitions.
 
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet, VecDeque};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::VecDeque;
 use std::hash::Hash;
 
 use crate::arc::ArcStats;
@@ -44,8 +45,9 @@ struct Inner<K: Clone, V> {
     small: VecDeque<K>,
     main: VecDeque<K>,
     ghost: VecDeque<K>,
-    ghost_set: HashSet<K>,
-    entries: HashMap<K, S3Entry<V>>,
+    ghost_set: FxHashSet<K>,
+    entries: FxHashMap<K, S3Entry<V>>,
+    small_len: usize,
     stats: ArcStats,
 }
 
@@ -71,8 +73,9 @@ impl<K: Hash + Eq + Clone, V: Clone> Inner<K, V> {
             small: VecDeque::new(),
             main: VecDeque::new(),
             ghost: VecDeque::new(),
-            ghost_set: HashSet::new(),
-            entries: HashMap::new(),
+            ghost_set: FxHashSet::default(),
+            entries: FxHashMap::default(),
+            small_len: 0,
             stats: ArcStats::default(),
         }
     }
@@ -81,10 +84,11 @@ impl<K: Hash + Eq + Clone, V: Clone> Inner<K, V> {
         if self.capacity == 0 || self.ghost_set.contains(&key) {
             return;
         }
-        while self.ghost.len() >= self.capacity {
-            if let Some(old) = self.ghost.pop_front() {
-                self.ghost_set.remove(&old);
-            }
+        while self.ghost_set.len() >= self.capacity {
+            let Some(old) = self.ghost.pop_front() else {
+                break;
+            };
+            self.ghost_set.remove(&old);
         }
         self.ghost_set.insert(key.clone());
         self.ghost.push_back(key);
@@ -112,18 +116,11 @@ impl<K: Hash + Eq + Clone, V: Clone> Inner<K, V> {
         }
     }
 
-    fn small_len_live(&self) -> usize {
-        self.entries
-            .values()
-            .filter(|e| e.queue == QueueLoc::Small)
-            .count()
-    }
-
     fn evict_one(&mut self) -> Option<(K, V)> {
         if self.entries.is_empty() {
             return None;
         }
-        let use_small = self.small_len_live() > self.small_cap;
+        let use_small = self.small_len > self.small_cap;
         let evicted = if use_small {
             self.evict_s().or_else(|| self.evict_m())
         } else {
@@ -137,17 +134,23 @@ impl<K: Hash + Eq + Clone, V: Clone> Inner<K, V> {
 
     fn evict_s(&mut self) -> Option<(K, V)> {
         while let Some(key) = self.small.pop_front() {
-            let state = match self.entries.get(&key) {
-                Some(e) if e.queue == QueueLoc::Small => e.freq,
-                _ => continue, // stale tombstone or already promoted
-            };
-            if state > 0 {
-                if let Some(entry) = self.entries.get_mut(&key) {
-                    entry.queue = QueueLoc::Main;
-                    entry.freq = entry.freq.saturating_sub(1);
+            let promote = match self.entries.get_mut(&key) {
+                Some(entry) if entry.queue == QueueLoc::Small => {
+                    if entry.freq > 0 {
+                        entry.queue = QueueLoc::Main;
+                        entry.freq -= 1;
+                        self.small_len = self.small_len.saturating_sub(1);
+                        true
+                    } else {
+                        false
+                    }
                 }
+                _ => continue,
+            };
+            if promote {
                 self.main.push_back(key);
             } else if let Some(entry) = self.entries.remove(&key) {
+                self.small_len = self.small_len.saturating_sub(1);
                 self.push_ghost(key.clone());
                 return Some((key, entry.value));
             }
@@ -157,14 +160,18 @@ impl<K: Hash + Eq + Clone, V: Clone> Inner<K, V> {
 
     fn evict_m(&mut self) -> Option<(K, V)> {
         while let Some(key) = self.main.pop_front() {
-            let freq = match self.entries.get(&key) {
-                Some(e) if e.queue == QueueLoc::Main => e.freq,
+            let keep = match self.entries.get_mut(&key) {
+                Some(entry) if entry.queue == QueueLoc::Main => {
+                    if entry.freq > 0 {
+                        entry.freq -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                }
                 _ => continue,
             };
-            if freq > 0 {
-                if let Some(entry) = self.entries.get_mut(&key) {
-                    entry.freq -= 1;
-                }
+            if keep {
                 self.main.push_back(key);
             } else if let Some(entry) = self.entries.remove(&key) {
                 return Some((key, entry.value));
@@ -223,7 +230,10 @@ impl<K: Hash + Eq + Clone, V: Clone> Inner<K, V> {
             },
         );
         match queue {
-            QueueLoc::Small => self.small.push_back(key),
+            QueueLoc::Small => {
+                self.small.push_back(key);
+                self.small_len += 1;
+            }
             QueueLoc::Main => self.main.push_back(key),
         }
         self.compact_queues_if_needed();
@@ -239,6 +249,7 @@ impl<K: Hash + Eq + Clone, V: Clone> Inner<K, V> {
             entry.freq = (entry.freq + 1).max(1).min(MAX_FREQ);
             if entry.queue == QueueLoc::Small {
                 entry.queue = QueueLoc::Main;
+                self.small_len = self.small_len.saturating_sub(1);
                 self.main.push_back(key);
             }
             return None;
@@ -268,7 +279,12 @@ impl<K: Hash + Eq + Clone, V: Clone> Inner<K, V> {
 
     fn remove(&mut self, key: &K) -> Option<V> {
         self.ghost_set.remove(key);
-        self.entries.remove(key).map(|e| e.value)
+        self.entries.remove(key).map(|e| {
+            if e.queue == QueueLoc::Small {
+                self.small_len = self.small_len.saturating_sub(1);
+            }
+            e.value
+        })
     }
 
     fn clear(&mut self) {
@@ -277,6 +293,7 @@ impl<K: Hash + Eq + Clone, V: Clone> Inner<K, V> {
         self.ghost.clear();
         self.ghost_set.clear();
         self.entries.clear();
+        self.small_len = 0;
     }
 
     fn resize(&mut self, new_capacity: usize) {
@@ -296,6 +313,9 @@ impl<K: Hash + Eq + Clone, V: Clone> Inner<K, V> {
     }
 
     fn hill_climb_step(&mut self, hit_rate: f64) -> f64 {
+        if !hit_rate.is_finite() {
+            return self.small_ratio;
+        }
         if let Some(prev) = self.last_hit_rate {
             let delta = hit_rate - prev;
             if delta < -0.005 {
@@ -305,8 +325,16 @@ impl<K: Hash + Eq + Clone, V: Clone> Inner<K, V> {
                 self.hc_step = (self.hc_step * 1.1).min(0.05);
             }
         }
-        self.small_ratio = (self.small_ratio + self.hc_direction * self.hc_step)
-            .clamp(MIN_SMALL_RATIO, MAX_SMALL_RATIO);
+        let next = self.small_ratio + self.hc_direction * self.hc_step;
+        if next <= MIN_SMALL_RATIO {
+            self.small_ratio = MIN_SMALL_RATIO;
+            self.hc_direction = 1.0;
+        } else if next >= MAX_SMALL_RATIO {
+            self.small_ratio = MAX_SMALL_RATIO;
+            self.hc_direction = -1.0;
+        } else {
+            self.small_ratio = next;
+        }
         self.small_cap = Self::compute_small_cap(self.capacity, self.small_ratio);
         self.last_hit_rate = Some(hit_rate);
         self.small_ratio
@@ -635,5 +663,27 @@ mod tests {
         assert_eq!(cache.get(&1), Some(100));
         assert_eq!(cache.evict_one(), Some((1, 100)));
         assert_eq!(cache.evict_one(), None);
+    }
+
+    #[test]
+    fn small_len_tracks_live_count_and_nan_hill_climb_is_noop() {
+        let cache = S3FifoCache::new(16);
+        for k in 0..8 {
+            cache.insert(k, k);
+        }
+        cache.get(&0);
+        cache.insert_t2(1, 100);
+        cache.remove(&2);
+        cache.evict_one();
+        let inner = cache.inner.lock();
+        let live = inner
+            .entries
+            .values()
+            .filter(|e| e.queue == QueueLoc::Small)
+            .count();
+        assert_eq!(inner.small_len, live);
+        let ratio_before = inner.small_ratio;
+        drop(inner);
+        assert_eq!(cache.hill_climb_step(f64::NAN), ratio_before);
     }
 }

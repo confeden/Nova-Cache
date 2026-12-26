@@ -506,17 +506,6 @@ impl NovaCacheConfig {
         Ok(())
     }
 
-    /// Load from default config path, or create default if not exists.
-    pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
-        if path.exists() {
-            Self::load(path)
-        } else {
-            let config = Self::default();
-            config.save(path)?;
-            Ok(config)
-        }
-    }
-
     /// Validate configuration values.
     pub fn validate(&self) -> Result<(), ConfigError> {
         // Block size must be 64 KB (matches driver's hardcoded CACHE_BLOCK_SIZE)

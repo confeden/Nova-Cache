@@ -13,7 +13,8 @@ const PREDICTOR_MASK: usize = PREDICTOR_ENTRIES_PER_SHARD - 1;
 #[derive(Clone, Copy)]
 struct PredictorEntry {
     block_a: u64,
-    targets: [(u64, u8); 2],
+    target_blocks: [u64; 2],
+    target_confs: [u8; 2],
 }
 
 pub struct MarkovPredictor {
@@ -27,7 +28,8 @@ impl MarkovPredictor {
             shards.push(RwLock::new(vec![
                 PredictorEntry {
                     block_a: u64::MAX,
-                    targets: [(u64::MAX, 0), (u64::MAX, 0)],
+                    target_blocks: [u64::MAX, u64::MAX],
+                    target_confs: [0, 0],
                 };
                 PREDICTOR_ENTRIES_PER_SHARD
             ]));
@@ -60,38 +62,47 @@ impl MarkovPredictor {
         let entry = &mut shard[entry_idx];
 
         if entry.block_a == block_a {
-            if entry.targets[0].0 == block_b {
-                entry.targets[0].1 = entry.targets[0].1.saturating_add(1).min(10);
-            } else if entry.targets[1].0 == block_b {
-                entry.targets[1].1 = entry.targets[1].1.saturating_add(1).min(10);
-            } else if entry.targets[0].0 == u64::MAX || entry.targets[0].1 == 0 {
-                entry.targets[0] = (block_b, 1);
-            } else if entry.targets[1].0 == u64::MAX || entry.targets[1].1 == 0 {
-                entry.targets[1] = (block_b, 1);
+            if entry.target_blocks[0] == block_b {
+                entry.target_confs[0] = entry.target_confs[0].saturating_add(1).min(10);
+            } else if entry.target_blocks[1] == block_b {
+                entry.target_confs[1] = entry.target_confs[1].saturating_add(1).min(10);
+            } else if entry.target_blocks[0] == u64::MAX || entry.target_confs[0] == 0 {
+                entry.target_blocks[0] = block_b;
+                entry.target_confs[0] = 1;
+            } else if entry.target_blocks[1] == u64::MAX || entry.target_confs[1] == 0 {
+                entry.target_blocks[1] = block_b;
+                entry.target_confs[1] = 1;
             } else {
-                // Both slots occupied — decay the weaker successor and replace once it hits 0
-                let victim = if entry.targets[0].1 <= entry.targets[1].1 {
+                let victim = if entry.target_confs[0] <= entry.target_confs[1] {
                     0
                 } else {
                     1
                 };
-                if entry.targets[victim].1 > 0 {
-                    entry.targets[victim].1 -= 1;
-                    if entry.targets[victim].1 == 0 {
-                        entry.targets[victim] = (block_b, 1);
-                    }
+                if entry.target_confs[victim] > 1 {
+                    entry.target_confs[victim] -= 1;
                 } else {
-                    entry.targets[victim] = (block_b, 1);
+                    entry.target_blocks[victim] = block_b;
+                    entry.target_confs[victim] = 1;
                 }
             }
         } else {
-            // Replace entry with fresh 2-way state
-            entry.block_a = block_a;
-            entry.targets = [(block_b, 1), (u64::MAX, 0)];
+            let max_conf = entry.target_confs[0].max(entry.target_confs[1]);
+            if entry.block_a == u64::MAX || max_conf == 0 {
+                entry.block_a = block_a;
+                entry.target_blocks = [block_b, u64::MAX];
+                entry.target_confs = [1, 0];
+            } else {
+                entry.target_confs[0] = entry.target_confs[0].saturating_sub(1);
+                entry.target_confs[1] = entry.target_confs[1].saturating_sub(1);
+                if entry.target_confs[0] == 0 && entry.target_confs[1] == 0 {
+                    entry.block_a = block_a;
+                    entry.target_blocks = [block_b, u64::MAX];
+                    entry.target_confs = [1, 0];
+                }
+            }
         }
     }
 
-    /// Predict the highest-confidence next block given block_a (requires confidence >= 2)
     pub fn predict(&self, block_a: u64) -> Option<u64> {
         let h = Self::hash(block_a);
         let shard_idx = h & SHARD_MASK;
@@ -104,7 +115,9 @@ impl MarkovPredictor {
             return None;
         }
         let mut best: Option<(u64, u8)> = None;
-        for &(b, conf) in &entry.targets {
+        for i in 0..2 {
+            let b = entry.target_blocks[i];
+            let conf = entry.target_confs[i];
             if b != u64::MAX && b != block_a && conf >= 2 {
                 if best.map(|(_, bc)| conf > bc).unwrap_or(true) {
                     best = Some((b, conf));
@@ -114,24 +127,30 @@ impl MarkovPredictor {
         best.map(|(b, _)| b)
     }
 
-    /// Follow predicted transitions up to `max_depth` steps with cycle protection.
-    pub fn predict_chain(&self, block_a: u64, max_depth: usize) -> Vec<u64> {
-        let mut out = Vec::with_capacity(max_depth);
+    pub fn predict_chain_into(&self, block_a: u64, out: &mut [u64]) -> usize {
+        let mut count = 0;
         let mut cur = block_a;
-        for _ in 0..max_depth {
+        while count < out.len() {
             let Some(next) = self.predict(cur) else {
                 break;
             };
-            if next == block_a || out.contains(&next) {
+            if next == block_a || out[..count].contains(&next) {
                 break;
             }
-            out.push(next);
+            out[count] = next;
+            count += 1;
             cur = next;
         }
+        count
+    }
+
+    pub fn predict_chain(&self, block_a: u64, max_depth: usize) -> Vec<u64> {
+        let mut out = vec![0u64; max_depth];
+        let n = self.predict_chain_into(block_a, &mut out);
+        out.truncate(n);
         out
     }
 
-    /// Export all transitions with `confidence >= min_confidence` for persistence.
     pub fn export_entries(&self, min_confidence: u8) -> Vec<(u64, u64, u8)> {
         let mut out = Vec::new();
         for shard_lock in &self.shards {
@@ -140,7 +159,9 @@ impl MarkovPredictor {
                 if entry.block_a == u64::MAX {
                     continue;
                 }
-                for &(b, conf) in &entry.targets {
+                for i in 0..2 {
+                    let b = entry.target_blocks[i];
+                    let conf = entry.target_confs[i];
                     if b != u64::MAX && entry.block_a != b && conf >= min_confidence {
                         out.push((entry.block_a, b, conf));
                     }
@@ -150,7 +171,6 @@ impl MarkovPredictor {
         out
     }
 
-    /// Restore persisted transitions into the 2-way predictor shards.
     pub fn import_entries(&self, entries: &[(u64, u64, u8)]) {
         for &(block_a, block_b, confidence) in entries {
             if block_a == u64::MAX || block_a == block_b || confidence == 0 {
@@ -165,31 +185,36 @@ impl MarkovPredictor {
             let entry = &mut shard[entry_idx];
             if entry.block_a == u64::MAX {
                 entry.block_a = block_a;
-                entry.targets = [(block_b, clamped), (u64::MAX, 0)];
+                entry.target_blocks = [block_b, u64::MAX];
+                entry.target_confs = [clamped, 0];
             } else if entry.block_a == block_a {
-                if entry.targets[0].0 == block_b {
-                    entry.targets[0].1 = entry.targets[0].1.max(clamped);
-                } else if entry.targets[1].0 == block_b {
-                    entry.targets[1].1 = entry.targets[1].1.max(clamped);
-                } else if entry.targets[0].0 == u64::MAX || entry.targets[0].1 == 0 {
-                    entry.targets[0] = (block_b, clamped);
-                } else if entry.targets[1].0 == u64::MAX || entry.targets[1].1 == 0 {
-                    entry.targets[1] = (block_b, clamped);
+                if entry.target_blocks[0] == block_b {
+                    entry.target_confs[0] = entry.target_confs[0].max(clamped);
+                } else if entry.target_blocks[1] == block_b {
+                    entry.target_confs[1] = entry.target_confs[1].max(clamped);
+                } else if entry.target_blocks[0] == u64::MAX || entry.target_confs[0] == 0 {
+                    entry.target_blocks[0] = block_b;
+                    entry.target_confs[0] = clamped;
+                } else if entry.target_blocks[1] == u64::MAX || entry.target_confs[1] == 0 {
+                    entry.target_blocks[1] = block_b;
+                    entry.target_confs[1] = clamped;
                 } else {
-                    let victim = if entry.targets[0].1 <= entry.targets[1].1 {
+                    let victim = if entry.target_confs[0] <= entry.target_confs[1] {
                         0
                     } else {
                         1
                     };
-                    if clamped > entry.targets[victim].1 {
-                        entry.targets[victim] = (block_b, clamped);
+                    if clamped > entry.target_confs[victim] {
+                        entry.target_blocks[victim] = block_b;
+                        entry.target_confs[victim] = clamped;
                     }
                 }
             } else {
-                let existing_max = entry.targets[0].1.max(entry.targets[1].1);
+                let existing_max = entry.target_confs[0].max(entry.target_confs[1]);
                 if clamped > existing_max {
                     entry.block_a = block_a;
-                    entry.targets = [(block_b, clamped), (u64::MAX, 0)];
+                    entry.target_blocks = [block_b, u64::MAX];
+                    entry.target_confs = [clamped, 0];
                 }
             }
         }

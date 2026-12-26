@@ -23,32 +23,8 @@ pub const WAL_OP_PUT: u8 = 1;
 pub const WAL_OP_DELETE: u8 = 2;
 const WAL_RECORD_SIZE: usize = 48;
 
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-            j += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
 pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &byte in data {
-        crc = CRC32_TABLE[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    crc ^ 0xFFFF_FFFF
+    crc32fast::hash(data)
 }
 
 #[derive(Debug, Clone)]
@@ -230,7 +206,7 @@ impl WalRecord {
 /// checkpoints preserve exact L2 slot mappings without losing warm cache data.
 pub struct L2MetaWal {
     path: PathBuf,
-    file: Mutex<Option<File>>,
+    file: Mutex<Option<BufWriter<File>>>,
 }
 
 impl L2MetaWal {
@@ -242,7 +218,22 @@ impl L2MetaWal {
             .open(&path)
             .context("Failed to open L2 metadata WAL")?;
         let len = f.metadata()?.len();
-        if len < 16 {
+        let mut needs_reset = len < 16;
+        if !needs_reset {
+            let mut hdr = [0u8; 16];
+            f.seek(SeekFrom::Start(0))?;
+            if f.read_exact(&mut hdr).is_err() {
+                needs_reset = true;
+            } else {
+                let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+                let ver = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                let saved_gen = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+                if magic != WAL_MAGIC || ver != WAL_VERSION || saved_gen != cache_generation {
+                    needs_reset = true;
+                }
+            }
+        }
+        if needs_reset {
             f.set_len(0)?;
             f.seek(SeekFrom::Start(0))?;
             f.write_all(&WAL_MAGIC.to_le_bytes())?;
@@ -254,7 +245,7 @@ impl L2MetaWal {
         }
         Ok(Self {
             path,
-            file: Mutex::new(Some(f)),
+            file: Mutex::new(Some(BufWriter::with_capacity(64 * 1024, f))),
         })
     }
 
@@ -262,7 +253,7 @@ impl L2MetaWal {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let mut f = File::open(path)?;
+        let mut f = BufReader::with_capacity(64 * 1024, File::open(path)?);
         let mut hdr = [0u8; 16];
         if f.read_exact(&mut hdr).is_err() {
             return Ok(Vec::new());
@@ -278,7 +269,7 @@ impl L2MetaWal {
         while f.read_exact(&mut rec_buf).is_ok() {
             match WalRecord::decode(&rec_buf) {
                 Some(rec) => out.push(rec),
-                None => break, // torn tail stops replay cleanly
+                None => break,
             }
         }
         Ok(out)
@@ -334,17 +325,20 @@ impl L2MetaWal {
 
     pub fn flush(&self) -> Result<()> {
         let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(f) = guard.as_mut() {
-            f.sync_data()?;
+        if let Some(w) = guard.as_mut() {
+            w.flush()?;
+            w.get_ref().sync_data()?;
         }
         Ok(())
     }
 
     pub fn truncate(&self, cache_generation: u64) -> Result<()> {
         let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(f) = guard.as_mut() else {
+        let Some(w) = guard.as_mut() else {
             return Ok(());
         };
+        w.flush()?;
+        let f = w.get_mut();
         f.set_len(0)?;
         f.seek(SeekFrom::Start(0))?;
         f.write_all(&WAL_MAGIC.to_le_bytes())?;
@@ -409,7 +403,7 @@ pub fn save_cache_index(
     let tmp_path = path.with_extension("tmp");
     let bak_path = path.with_extension("bak");
 
-    let mut payload = Vec::with_capacity(28 + entries.len() * 43);
+    let mut payload = Vec::with_capacity(28 + entries.len() * 47 + 4);
     payload.extend_from_slice(MAGIC);
     payload.extend_from_slice(&VERSION.to_le_bytes());
     payload.extend_from_slice(&cache_generation.to_le_bytes());
@@ -534,6 +528,24 @@ fn load_cache_index_single(path: &Path) -> Result<Option<(u32, u64, Vec<CachedEn
 
     let block_size = read_u32(&mut reader)?;
     let num_entries = read_u32(&mut reader)?;
+    let min_entry_bytes: usize = match version {
+        1 => 13,
+        2 | 3 => 17,
+        4 => 37,
+        5 => 39,
+        6 => 43,
+        _ => 47,
+    };
+    let remaining = body.len().saturating_sub(reader.position() as usize);
+    if (num_entries as usize) > remaining / min_entry_bytes {
+        tracing::warn!(
+            "Cache index v{} num_entries={} exceeds remaining {} bytes",
+            version,
+            num_entries,
+            remaining
+        );
+        return Ok(None);
+    }
 
     let mut entries = Vec::with_capacity((num_entries as usize).min(16_777_216));
     for _ in 0..num_entries {
@@ -709,6 +721,18 @@ pub fn load_l1_snapshot(path: &Path) -> Result<Option<(u64, u32, Vec<L1SnapshotE
         return Ok(None);
     }
     let num_entries = read_u32(&mut reader)?;
+    let file_len = reader.get_ref().metadata().map(|m| m.len()).unwrap_or(0);
+    let header_len = if version >= 2 { 28u64 } else { 28u64 };
+    let per_entry = (if version >= 2 { 32u64 } else { 12u64 }) + block_size as u64;
+    let remaining = file_len.saturating_sub(header_len);
+    if (num_entries as u64) > remaining / per_entry.max(1) {
+        tracing::warn!(
+            "L1 snapshot num_entries={} exceeds remaining {} bytes",
+            num_entries,
+            remaining
+        );
+        return Ok(None);
+    }
 
     let mut entries = Vec::with_capacity(num_entries as usize);
     for _ in 0..num_entries {
@@ -1311,6 +1335,29 @@ mod tests {
         assert!(legacy.written_files.is_empty());
         assert!(legacy.paused_volume_usn.is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wal_open_resets_mismatched_generation() {
+        let dir = std::env::temp_dir().join("nova_wal_gen_mismatch_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal_path = dir.join("nova_l2_wal.bin");
+
+        let wal1 = L2MetaWal::open(wal_path.clone(), 0x1111).unwrap();
+        wal1.append_put(1, 0, 3, 100, 0, 10, 0xABCD, 65_536).unwrap();
+        wal1.flush().unwrap();
+        drop(wal1);
+
+        let wal2 = L2MetaWal::open(wal_path.clone(), 0x2222).unwrap();
+        wal2.append_put(2, 0, 3, 200, 0, 20, 0x1234, 65_536).unwrap();
+        wal2.flush().unwrap();
+        drop(wal2);
+
+        let records = L2MetaWal::replay(&wal_path, 0x2222).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].block_id, 200);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

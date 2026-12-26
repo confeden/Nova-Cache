@@ -80,67 +80,12 @@ pub struct StatsSnapshot {
 }
 
 impl StatsSnapshot {
-    /// Overall cache hit rate as a percentage (0.0–100.0).
     pub fn hit_rate(&self) -> f64 {
         if self.total_reads == 0 {
             return 0.0;
         }
         let hits = self.l1_hits + self.l2_hits;
         (hits as f64 / self.total_reads as f64) * 100.0
-    }
-
-    /// L1-only hit rate as a percentage.
-    pub fn l1_hit_rate(&self) -> f64 {
-        if self.total_reads == 0 {
-            return 0.0;
-        }
-        (self.l1_hits as f64 / self.total_reads as f64) * 100.0
-    }
-
-    /// L2-only hit rate as a percentage.
-    pub fn l2_hit_rate(&self) -> f64 {
-        if self.total_reads == 0 {
-            return 0.0;
-        }
-        (self.l2_hits as f64 / self.total_reads as f64) * 100.0
-    }
-
-    /// L1 cache fill percentage.
-    pub fn l1_fill_percent(&self) -> f64 {
-        if self.l1_capacity == 0 {
-            return 0.0;
-        }
-        (self.l1_block_count as f64 / self.l1_capacity as f64) * 100.0
-    }
-
-    /// L2 cache fill percentage.
-    pub fn l2_fill_percent(&self) -> f64 {
-        if self.l2_capacity == 0 {
-            return 0.0;
-        }
-        (self.l2_block_count as f64 / self.l2_capacity as f64) * 100.0
-    }
-
-    /// Estimated time saved by cache hits.
-    ///
-    /// Assumes HDD random read latency of ~10ms and SSD of ~0.1ms.
-    pub fn estimated_time_saved_secs(&self) -> f64 {
-        let hdd_latency_ms = 10.0;
-        let ssd_latency_ms = 0.1;
-        let ram_latency_ms = 0.001;
-
-        let l1_saved = self.l1_hits as f64 * (hdd_latency_ms - ram_latency_ms) / 1000.0;
-        let l2_saved = self.l2_hits as f64 * (hdd_latency_ms - ssd_latency_ms) / 1000.0;
-
-        l1_saved + l2_saved
-    }
-
-    /// Throughput in bytes/second from cache (L1 + L2).
-    pub fn cached_throughput_bps(&self) -> f64 {
-        if self.uptime_secs <= 0.0 {
-            return 0.0;
-        }
-        (self.bytes_from_l1 + self.bytes_from_l2) as f64 / self.uptime_secs
     }
 }
 
@@ -238,26 +183,12 @@ impl CacheStats {
         self.bytes_from_l2.fetch_add(bytes, ORD);
     }
 
-    /// Record a cache miss.
     #[inline]
     pub fn record_miss(&self, bytes_from_disk: u64) {
         self.misses.fetch_add(1, ORD);
         self.bytes_from_disk.fetch_add(bytes_from_disk, ORD);
     }
 
-    /// Record a game-priority read.
-    #[inline]
-    pub fn record_game_read(&self) {
-        self.game_reads.fetch_add(1, ORD);
-    }
-
-    /// Record a sequential stream detection.
-    #[inline]
-    pub fn record_sequential_detection(&self) {
-        self.sequential_detections.fetch_add(1, ORD);
-    }
-
-    /// Record a prefetch operation.
     #[inline]
     pub fn record_prefetch(&self) {
         self.prefetch_ops.fetch_add(1, ORD);
@@ -369,29 +300,6 @@ mod tests {
         assert_eq!(snap.l2_hits, 1);
         assert_eq!(snap.misses, 1);
         assert!((snap.hit_rate() - 66.666).abs() < 0.01);
-        assert!((snap.l1_hit_rate() - 33.333).abs() < 0.01);
-    }
-
-    #[test]
-    fn test_time_saved_estimation() {
-        let stats = CacheStats::new();
-        // 1000 L1 hits
-        for _ in 0..1000 {
-            stats.record_l1_hit(65536);
-        }
-        let snap = stats.snapshot();
-        // 1000 * (10ms - 0.001ms) / 1000 = ~9.999 seconds saved
-        assert!(snap.estimated_time_saved_secs() > 9.0);
-    }
-
-    #[test]
-    fn test_fill_percent() {
-        let stats = CacheStats::new();
-        stats.set_l1_capacity(1000);
-        stats.l1_block_count.store(500, Ordering::Relaxed);
-
-        let snap = stats.snapshot();
-        assert!((snap.l1_fill_percent() - 50.0).abs() < 0.01);
     }
 
     #[test]

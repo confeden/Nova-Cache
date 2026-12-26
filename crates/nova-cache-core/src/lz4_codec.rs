@@ -1,49 +1,66 @@
-//! Selective LZ4 block compression for L2 SSD slots.
-//!
-//! Uses a fast 4 KB probe to reject incompressible media/archives in microseconds,
-//! and only accepts compressed output when it saves at least 25% (>= 16 KB on 64 KB
-//! blocks) so SSD I/O actually transfers fewer 4 KB sectors.
+use std::cell::RefCell;
 
 use anyhow::{bail, Result};
 
-/// Maximum accepted compressed payload length for a 64 KB L2 block (75% of 64 KB).
 pub const L2_COMPRESS_MAX_ACCEPTED: usize = 49_152;
 
 const PROBE_LEN: usize = 4096;
 const PROBE_MAX_OUT: usize = 3400;
 
-/// Attempt to compress a raw L2 block (4 KB ..= 64 KB).
-/// Returns `Some(compressed)` only when compression saves at least 25% of the block.
-pub fn try_compress_l2_block(raw: &[u8]) -> Option<Vec<u8>> {
+thread_local! {
+    static PROBE_BUF: RefCell<[u8; 4608]> = const { RefCell::new([0u8; 4608]) };
+}
+
+pub fn try_compress_l2_into(raw: &[u8], out: &mut Vec<u8>) -> Option<usize> {
     if raw.len() < PROBE_LEN || raw.len() > 65_536 {
         return None;
     }
 
-    // Fast incompressible probe on the first 4 KB
-    let probe = lz4_flex::block::compress(&raw[..PROBE_LEN]);
-    if probe.len() > PROBE_MAX_OUT {
+    let probe_ok = PROBE_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        match lz4_flex::block::compress_into(&raw[..PROBE_LEN], &mut buf[..]) {
+            Ok(len) => len <= PROBE_MAX_OUT,
+            Err(_) => false,
+        }
+    });
+    if !probe_ok {
         return None;
     }
 
-    let comp = lz4_flex::block::compress(raw);
-    if comp.is_empty() || comp.len() > L2_COMPRESS_MAX_ACCEPTED || comp.len() >= raw.len() {
+    let max_out = lz4_flex::block::get_maximum_output_size(raw.len());
+    if out.len() < max_out {
+        out.resize(max_out, 0);
+    }
+    let comp_len = lz4_flex::block::compress_into(raw, &mut out[..]).ok()?;
+    if comp_len == 0 || comp_len > L2_COMPRESS_MAX_ACCEPTED || comp_len >= raw.len() {
         return None;
     }
-
-    Some(comp)
+    Some(comp_len)
 }
 
-/// Decompress an LZ4 block payload previously produced by `try_compress_l2_block`.
-pub fn decompress_l2_block(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    let out = lz4_flex::block::decompress(compressed, expected_len)
+pub fn try_compress_l2_block(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let len = try_compress_l2_into(raw, &mut out)?;
+    out.truncate(len);
+    Some(out)
+}
+
+pub fn decompress_l2_into(compressed: &[u8], dst: &mut [u8]) -> Result<usize> {
+    let written = lz4_flex::block::decompress_into(compressed, dst)
         .map_err(|e| anyhow::anyhow!("LZ4 decompress failed: {}", e))?;
-    if out.len() != expected_len {
+    if written != dst.len() {
         bail!(
             "LZ4 decompress length mismatch: expected {}, got {}",
-            expected_len,
-            out.len()
+            dst.len(),
+            written
         );
     }
+    Ok(written)
+}
+
+pub fn decompress_l2_block(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>> {
+    let mut out = vec![0u8; expected_len];
+    decompress_l2_into(compressed, &mut out)?;
     Ok(out)
 }
 

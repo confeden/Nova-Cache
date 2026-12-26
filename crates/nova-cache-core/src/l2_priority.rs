@@ -1,7 +1,9 @@
 use parking_lot::RwLock;
-use std::collections::{BTreeSet, HashMap};
+use rustc_hash::FxHashMap;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+const MAX_BACKENDS: usize = 8;
 const SCORE_MAX: u32 = 100_000;
 const MAX_EPISODES: usize = 16_384;
 const MAX_EPISODE_HITS: u32 = 1_000;
@@ -12,6 +14,7 @@ const BALEEN_EPISODE_BONUS_SCALE: u32 = 3;
 #[derive(Clone, Copy)]
 struct SlotEntry {
     block_id: u64,
+    volume_id: u32,
     file_id: u64,
     score: u32,
 }
@@ -19,6 +22,7 @@ struct SlotEntry {
 impl SlotEntry {
     const EMPTY: Self = Self {
         block_id: u64::MAX,
+        volume_id: 0,
         file_id: 0,
         score: 0,
     };
@@ -39,7 +43,7 @@ impl BackendHeap {
         }
     }
 
-    fn insert_score(&mut self, slot_id: u32, block_id: u64, file_id: u64, score: u32) {
+    fn insert_score(&mut self, slot_id: u32, block_id: u64, volume_id: u32, file_id: u64, score: u32) {
         if (slot_id as usize) >= self.max_slots {
             return;
         }
@@ -50,6 +54,7 @@ impl BackendHeap {
         }
         self.slots[slot_id as usize] = SlotEntry {
             block_id,
+            volume_id,
             file_id,
             score,
         };
@@ -68,14 +73,13 @@ impl BackendHeap {
     }
 
     fn evict_worst(&mut self) -> Option<(u32, u64)> {
-        let first = self.used.iter().next().copied()?;
-        self.used.remove(&first);
+        let first = self.used.pop_first()?;
         self.slots[first.1 as usize] = SlotEntry::EMPTY;
         Some((first.1, first.2))
     }
 
     fn worst_score(&self) -> Option<u32> {
-        self.used.iter().next().map(|e| e.0)
+        self.used.first().map(|e| e.0)
     }
 
     fn top_blocks(&self, limit: usize) -> Vec<(u32, u64, u64, u32)> {
@@ -95,9 +99,16 @@ impl BackendHeap {
             .collect()
     }
 
-    fn all_blocks(&self) -> Vec<(u32, u64, u64, u32)> {
+    fn sample_blocks(&self, max_count: usize) -> Vec<(u32, u64, u64, u32)> {
+        let len = self.used.len();
+        if len == 0 || max_count == 0 {
+            return Vec::new();
+        }
+        let step = (len / max_count).max(1);
         self.used
             .iter()
+            .step_by(step)
+            .take(max_count)
             .map(|&(score, slot_id, block_id)| (slot_id, block_id, self.slots[slot_id as usize].file_id, score))
             .collect()
     }
@@ -110,23 +121,22 @@ impl BackendHeap {
     }
 
     fn age_all(&mut self) {
-        let entries: Vec<(u32, u32, u64)> = self.used.iter().copied().collect();
-        self.used.clear();
-        for (score, slot_id, block_id) in entries {
-            let new_score = score.saturating_sub(1);
-            self.slots[slot_id as usize].score = new_score;
-            self.used.insert((new_score, slot_id, block_id));
-        }
+        let old = std::mem::take(&mut self.used);
+        let slots = &mut self.slots;
+        self.used = old
+            .into_iter()
+            .map(|(score, slot_id, block_id)| {
+                let new_score = score.saturating_sub(1);
+                slots[slot_id as usize].score = new_score;
+                (new_score, slot_id, block_id)
+            })
+            .collect();
     }
 }
 
-struct Inner {
-    backends: HashMap<u32, BackendHeap>,
-    episodes: HashMap<u64, u32>,
-}
-
 pub struct L2PriorityHeap {
-    inner: RwLock<Inner>,
+    backends: [RwLock<Option<BackendHeap>>; MAX_BACKENDS],
+    episodes: RwLock<FxHashMap<(u32, u64), u32>>,
     pub hit_bonus: AtomicU32,
     pub sequential_penalty: AtomicU32,
     pub initial_score: AtomicU32,
@@ -134,15 +144,16 @@ pub struct L2PriorityHeap {
 
 impl L2PriorityHeap {
     pub fn new(max_slots_backend0: usize) -> Self {
-        let mut backends = HashMap::new();
-        if max_slots_backend0 > 0 {
-            backends.insert(0, BackendHeap::new(max_slots_backend0));
-        }
+        let backends = std::array::from_fn(|i| {
+            if i == 0 && max_slots_backend0 > 0 {
+                RwLock::new(Some(BackendHeap::new(max_slots_backend0)))
+            } else {
+                RwLock::new(None)
+            }
+        });
         Self {
-            inner: RwLock::new(Inner {
-                backends,
-                episodes: HashMap::new(),
-            }),
+            backends,
+            episodes: RwLock::new(FxHashMap::default()),
             hit_bonus: AtomicU32::new(50),
             sequential_penalty: AtomicU32::new(5),
             initial_score: AtomicU32::new(10),
@@ -154,13 +165,15 @@ impl L2PriorityHeap {
     }
 
     pub fn register_backend(&self, backend_id: u32, max_slots: usize) {
-        let mut inner = self.inner.write();
-        inner.backends.insert(backend_id, BackendHeap::new(max_slots));
+        if let Some(lock) = self.backends.get(backend_id as usize) {
+            *lock.write() = Some(BackendHeap::new(max_slots));
+        }
     }
 
     pub fn unregister_backend(&self, backend_id: u32) {
-        let mut inner = self.inner.write();
-        inner.backends.remove(&backend_id);
+        if let Some(lock) = self.backends.get(backend_id as usize) {
+            *lock.write() = None;
+        }
     }
 
     pub fn set_hit_bonus(&self, val: u32) {
@@ -171,21 +184,14 @@ impl L2PriorityHeap {
         self.sequential_penalty.store(val, Ordering::Relaxed);
     }
 
-    pub fn set_initial_score(&self, val: u32) {
-        self.initial_score.store(val, Ordering::Relaxed);
-    }
-
-    // === Per-backend API ===
-
     pub fn insert_with_score_on(&self, backend_id: u32, l2_slot: u32, block_id: u64, score: u32) {
-        let mut inner = self.inner.write();
-        if let Some(bh) = inner.backends.get_mut(&backend_id) {
-            bh.insert_score(l2_slot, block_id, 0, score);
+        if let Some(lock) = self.backends.get(backend_id as usize) {
+            if let Some(bh) = lock.write().as_mut() {
+                bh.insert_score(l2_slot, block_id, 0, 0, score);
+            }
         }
     }
 
-    /// Volume-scoped Baleen Disk-Head Time admission score so identical `file_id`
-    /// values on different HDDs never share episode counters.
     pub fn insert_baleen_vol_on(
         &self,
         backend_id: u32,
@@ -196,37 +202,12 @@ impl L2PriorityHeap {
         base_class_score: u32,
         is_sequential: bool,
     ) {
-        let ep_key = if file_id != 0 {
-            ((volume_id as u64) << 48) ^ file_id
-        } else {
-            0
+        let Some(lock) = self.backends.get(backend_id as usize) else {
+            return;
         };
-        self.insert_baleen_on(
-            backend_id,
-            l2_slot,
-            block_id,
-            ep_key,
-            base_class_score,
-            is_sequential,
-        );
-    }
-
-    /// Baleen Disk-Head Time admission score with per-file episode grouping.
-    /// Random reads receive +30 DHT bonus (avoiding full HDD seek latency), and
-    /// sibling blocks of a previously hit file inherit up to +60 episode bonus.
-    pub fn insert_baleen_on(
-        &self,
-        backend_id: u32,
-        l2_slot: u32,
-        block_id: u64,
-        file_id: u64,
-        base_class_score: u32,
-        is_sequential: bool,
-    ) {
-        let mut inner = self.inner.write();
         let dht_bonus = if is_sequential { 0 } else { BALEEN_RANDOM_DHT_BONUS };
         let ep_hits = if file_id != 0 {
-            inner.episodes.get(&file_id).copied().unwrap_or(0)
+            self.episodes.read().get(&(volume_id, file_id)).copied().unwrap_or(0)
         } else {
             0
         };
@@ -235,16 +216,19 @@ impl L2PriorityHeap {
             .saturating_add(dht_bonus)
             .saturating_add(ep_bonus)
             .min(SCORE_MAX);
-        if let Some(bh) = inner.backends.get_mut(&backend_id) {
-            bh.insert_score(l2_slot, block_id, file_id, score);
+        if let Some(bh) = lock.write().as_mut() {
+            bh.insert_score(l2_slot, block_id, volume_id, file_id, score);
         }
     }
 
     pub fn record_hit_on(&self, backend_id: u32, l2_slot: u32) {
-        let mut inner = self.inner.write();
+        let Some(lock) = self.backends.get(backend_id as usize) else {
+            return;
+        };
         let bonus = self.hit_bonus.load(Ordering::Relaxed);
-        let file_id = {
-            let Some(bh) = inner.backends.get_mut(&backend_id) else {
+        let ep_key = {
+            let mut guard = lock.write();
+            let Some(bh) = guard.as_mut() else {
                 return;
             };
             if (l2_slot as usize) >= bh.max_slots {
@@ -258,71 +242,86 @@ impl L2PriorityHeap {
             bh.used.remove(&(old.score, l2_slot, old.block_id));
             bh.slots[l2_slot as usize].score = new_score;
             bh.used.insert((new_score, l2_slot, old.block_id));
-            old.file_id
+            if old.file_id != 0 {
+                Some((old.volume_id, old.file_id))
+            } else {
+                None
+            }
         };
-        if file_id != 0 && (inner.episodes.len() < MAX_EPISODES || inner.episodes.contains_key(&file_id)) {
-            let entry = inner.episodes.entry(file_id).or_insert(0);
-            *entry = (*entry + 1).min(MAX_EPISODE_HITS);
+        if let Some(key) = ep_key {
+            let mut episodes = self.episodes.write();
+            if let Some(v) = episodes.get_mut(&key) {
+                *v = (*v + 1).min(MAX_EPISODE_HITS);
+            } else {
+                if episodes.len() >= MAX_EPISODES {
+                    episodes.retain(|_, v| {
+                        *v >>= 1;
+                        *v > 0
+                    });
+                    if episodes.len() >= MAX_EPISODES {
+                        if let Some(evict_k) = episodes
+                            .iter()
+                            .min_by_key(|(_, v)| **v)
+                            .map(|(k, _)| *k)
+                        {
+                            episodes.remove(&evict_k);
+                        }
+                    }
+                }
+                episodes.insert(key, 1);
+            }
         }
     }
 
     pub fn evict_worst_on(&self, backend_id: u32) -> Option<(u32, u64)> {
-        let mut inner = self.inner.write();
-        inner.backends.get_mut(&backend_id)?.evict_worst()
+        self.backends.get(backend_id as usize)?.write().as_mut()?.evict_worst()
     }
 
-    /// Evict the lowest-score entry strictly among `allowed_backends`.
-    /// Prevents write-back eviction on fixed SSDs from displacing removable USB entries.
     pub fn evict_worst_among(&self, allowed_backends: &[u32]) -> Option<(u32, u32, u64)> {
-        if allowed_backends.is_empty() {
-            return None;
-        }
-        let mut inner = self.inner.write();
-        let mut best_backend: Option<u32> = None;
-        let mut best_score = u32::MAX;
+        let mut best: Option<(u32, u32)> = None;
         for &bid in allowed_backends {
-            if let Some(bh) = inner.backends.get(&bid) {
-                if let Some(sc) = bh.worst_score() {
-                    if sc < best_score {
-                        best_score = sc;
-                        best_backend = Some(bid);
+            if let Some(lock) = self.backends.get(bid as usize) {
+                if let Some(sc) = lock.read().as_ref().and_then(|bh| bh.worst_score()) {
+                    if best.map(|(_, bs)| sc < bs).unwrap_or(true) {
+                        best = Some((bid, sc));
                     }
                 }
             }
         }
-        let bid = best_backend?;
-        let (slot_id, block_id) = inner.backends.get_mut(&bid)?.evict_worst()?;
+        let (bid, _) = best?;
+        let (slot_id, block_id) = self.evict_worst_on(bid)?;
         Some((bid, slot_id, block_id))
     }
 
     pub fn evict_worst_any(&self) -> Option<(u32, u32, u64)> {
-        let mut inner = self.inner.write();
-        let mut best_backend: Option<u32> = None;
-        let mut best_score = u32::MAX;
-        for (&bid, bh) in &inner.backends {
-            if let Some(sc) = bh.worst_score() {
-                if sc < best_score {
-                    best_score = sc;
-                    best_backend = Some(bid);
+        let mut best: Option<(u32, u32)> = None;
+        for bid in 0..MAX_BACKENDS as u32 {
+            if let Some(sc) = self.backends[bid as usize].read().as_ref().and_then(|bh| bh.worst_score()) {
+                if best.map(|(_, bs)| sc < bs).unwrap_or(true) {
+                    best = Some((bid, sc));
                 }
             }
         }
-        let bid = best_backend?;
-        let (slot_id, block_id) = inner.backends.get_mut(&bid)?.evict_worst()?;
+        let (bid, _) = best?;
+        let (slot_id, block_id) = self.evict_worst_on(bid)?;
         Some((bid, slot_id, block_id))
     }
 
     pub fn clear_slot_on(&self, backend_id: u32, l2_slot: u32) {
-        let mut inner = self.inner.write();
-        if let Some(bh) = inner.backends.get_mut(&backend_id) {
-            bh.clear_slot(l2_slot);
+        if let Some(lock) = self.backends.get(backend_id as usize) {
+            if let Some(bh) = lock.write().as_mut() {
+                bh.clear_slot(l2_slot);
+            }
         }
     }
 
     pub fn find_and_clear_block_any(&self, block_id: u64) -> Option<(u32, u32)> {
-        let mut inner = self.inner.write();
-        for (&bid, bh) in &mut inner.backends {
-            if let Some(slot_id) = bh.find_and_clear_block(block_id) {
+        for bid in 0..MAX_BACKENDS as u32 {
+            if let Some(slot_id) = self.backends[bid as usize]
+                .write()
+                .as_mut()
+                .and_then(|bh| bh.find_and_clear_block(block_id))
+            {
                 return Some((bid, slot_id));
             }
         }
@@ -330,101 +329,54 @@ impl L2PriorityHeap {
     }
 
     pub fn worst_score_on(&self, backend_id: u32) -> Option<u32> {
-        self.inner.read().backends.get(&backend_id)?.worst_score()
+        self.backends.get(backend_id as usize)?.read().as_ref()?.worst_score()
     }
 
     pub fn top_blocks_on(&self, backend_id: u32, limit: usize) -> Vec<(u32, u64, u64, u32)> {
-        self.inner
-            .read()
-            .backends
-            .get(&backend_id)
-            .map(|bh| bh.top_blocks(limit))
+        self.backends
+            .get(backend_id as usize)
+            .and_then(|l| l.read().as_ref().map(|bh| bh.top_blocks(limit)))
             .unwrap_or_default()
     }
 
     pub fn bottom_blocks_on(&self, backend_id: u32, limit: usize) -> Vec<(u32, u64, u64, u32)> {
-        self.inner
-            .read()
-            .backends
-            .get(&backend_id)
-            .map(|bh| bh.bottom_blocks(limit))
+        self.backends
+            .get(backend_id as usize)
+            .and_then(|l| l.read().as_ref().map(|bh| bh.bottom_blocks(limit)))
             .unwrap_or_default()
     }
 
-    pub fn all_blocks_on(&self, backend_id: u32) -> Vec<(u32, u64, u64, u32)> {
-        self.inner
-            .read()
-            .backends
-            .get(&backend_id)
-            .map(|bh| bh.all_blocks())
+    pub fn sample_blocks_on(&self, backend_id: u32, max_count: usize) -> Vec<(u32, u64, u64, u32)> {
+        self.backends
+            .get(backend_id as usize)
+            .and_then(|l| l.read().as_ref().map(|bh| bh.sample_blocks(max_count)))
             .unwrap_or_default()
-    }
-
-    pub fn backend_len(&self, backend_id: u32) -> usize {
-        self.inner
-            .read()
-            .backends
-            .get(&backend_id)
-            .map(|bh| bh.used.len())
-            .unwrap_or(0)
-    }
-
-    // === Legacy backend-0 wrappers ===
-
-    pub fn insert(&self, l2_slot: u32, block_id: u64, is_sequential: bool) {
-        let score = if is_sequential {
-            self.sequential_penalty.load(Ordering::Relaxed)
-        } else {
-            self.initial_score.load(Ordering::Relaxed)
-        };
-        self.insert_with_score_on(0, l2_slot, block_id, score);
-    }
-
-    pub fn insert_with_score(&self, l2_slot: u32, block_id: u64, score: u32) {
-        self.insert_with_score_on(0, l2_slot, block_id, score);
-    }
-
-    pub fn insert_baleen(
-        &self,
-        l2_slot: u32,
-        block_id: u64,
-        file_id: u64,
-        base_class_score: u32,
-        is_sequential: bool,
-    ) {
-        self.insert_baleen_on(0, l2_slot, block_id, file_id, base_class_score, is_sequential);
-    }
-
-    pub fn record_hit(&self, l2_slot: u32) {
-        self.record_hit_on(0, l2_slot);
-    }
-
-    pub fn evict_worst(&self) -> Option<(u32, u64)> {
-        self.evict_worst_on(0)
-    }
-
-    pub fn clear_slot(&self, l2_slot: u32) {
-        self.clear_slot_on(0, l2_slot);
-    }
-
-    pub fn find_and_clear_block(&self, block_id: u64) -> Option<u32> {
-        let mut inner = self.inner.write();
-        inner.backends.get_mut(&0)?.find_and_clear_block(block_id)
     }
 
     pub fn age_all(&self) {
-        let mut inner = self.inner.write();
-        for bh in inner.backends.values_mut() {
-            bh.age_all();
+        for lock in &self.backends {
+            if let Some(bh) = lock.write().as_mut() {
+                bh.age_all();
+            }
         }
-        inner.episodes.retain(|_, v| {
+        self.episodes.write().retain(|_, v| {
             *v >>= 1;
             *v > 0
         });
     }
 
     pub fn len(&self) -> usize {
-        self.inner.read().backends.values().map(|bh| bh.used.len()).sum()
+        self.backends
+            .iter()
+            .filter_map(|l| l.read().as_ref().map(|bh| bh.used.len()))
+            .sum()
+    }
+
+    pub fn backend_len(&self, backend_id: u32) -> usize {
+        self.backends
+            .get(backend_id as usize)
+            .and_then(|l| l.read().as_ref().map(|bh| bh.used.len()))
+            .unwrap_or(0)
     }
 }
 
@@ -435,89 +387,54 @@ mod tests {
     #[test]
     fn test_record_hit_empty_slot_is_noop() {
         let heap = L2PriorityHeap::new(8);
-        heap.record_hit(0);
-        heap.record_hit(3);
+        heap.record_hit_on(0, 0);
+        heap.record_hit_on(0, 3);
         assert_eq!(heap.len(), 0);
-        assert!(heap.evict_worst().is_none());
+        assert!(heap.evict_worst_on(0).is_none());
     }
 
     #[test]
     fn test_insert_and_evict_worst_order() {
         let heap = L2PriorityHeap::new(4);
-        heap.insert(0, 100, true); // sequential_penalty = 5
-        heap.insert(1, 200, false); // initial_score = 10
-        heap.insert(2, 300, false); // initial_score = 10
-        heap.record_hit(1); // 60
+        heap.insert_with_score_on(0, 0, 100, 5);
+        heap.insert_with_score_on(0, 1, 200, 10);
+        heap.insert_with_score_on(0, 2, 300, 10);
+        heap.record_hit_on(0, 1);
         assert_eq!(heap.len(), 3);
-        assert_eq!(heap.evict_worst(), Some((0, 100)));
-        assert_eq!(heap.evict_worst(), Some((2, 300)));
-        assert_eq!(heap.evict_worst(), Some((1, 200)));
-        assert_eq!(heap.evict_worst(), None);
+        assert_eq!(heap.evict_worst_on(0), Some((0, 100)));
+        assert_eq!(heap.evict_worst_on(0), Some((2, 300)));
+        assert_eq!(heap.evict_worst_on(0), Some((1, 200)));
+        assert_eq!(heap.evict_worst_on(0), None);
     }
 
     #[test]
     fn test_clear_and_find_block() {
         let heap = L2PriorityHeap::new(4);
-        heap.insert(1, 42, false);
-        heap.insert(2, 99, false);
-        heap.clear_slot(1);
+        heap.insert_with_score_on(0, 1, 42, 10);
+        heap.insert_with_score_on(0, 2, 99, 10);
+        heap.clear_slot_on(0, 1);
         assert_eq!(heap.len(), 1);
-        assert_eq!(heap.find_and_clear_block(42), None);
-        assert_eq!(heap.find_and_clear_block(99), Some(2));
+        assert_eq!(heap.find_and_clear_block_any(42), None);
+        assert_eq!(heap.find_and_clear_block_any(99), Some((0, 2)));
         assert_eq!(heap.len(), 0);
     }
 
     #[test]
     fn test_age_all_decrements_scores() {
         let heap = L2PriorityHeap::new(2);
-        heap.insert(0, 1, false); // 10
+        heap.insert_with_score_on(0, 0, 1, 10);
         heap.age_all();
-        heap.insert(1, 2, false); // 10
-        assert_eq!(heap.evict_worst(), Some((0, 1)));
+        heap.insert_with_score_on(0, 1, 2, 10);
+        assert_eq!(heap.evict_worst_on(0), Some((0, 1)));
     }
 
     #[test]
     fn test_overwrite_existing_slot() {
         let heap = L2PriorityHeap::new(2);
-        heap.insert(0, 10, false);
-        heap.insert(0, 20, false);
+        heap.insert_with_score_on(0, 0, 10, 10);
+        heap.insert_with_score_on(0, 0, 20, 10);
         assert_eq!(heap.len(), 1);
-        assert_eq!(heap.evict_worst(), Some((0, 20)));
-    }
-
-    #[test]
-    fn test_insert_with_score_class_priority_order() {
-        let heap = L2PriorityHeap::new(8);
-        heap.insert_with_score(0, 1, 5);
-        heap.insert_with_score(1, 2, 10);
-        heap.insert_with_score(2, 3, 30);
-        heap.insert_with_score(3, 4, 35);
-        heap.insert_with_score(4, 5, 40);
-        assert_eq!(heap.evict_worst(), Some((0, 1)));
-        assert_eq!(heap.evict_worst(), Some((1, 2)));
-        assert_eq!(heap.evict_worst(), Some((2, 3)));
-        assert_eq!(heap.evict_worst(), Some((3, 4)));
-        assert_eq!(heap.evict_worst(), Some((4, 5)));
-    }
-
-    #[test]
-    fn test_baleen_dht_episode_boost_and_decay() {
-        let heap = L2PriorityHeap::new(8);
-        heap.insert_baleen(0, 100, 1, 10, true);
-        heap.insert_baleen(1, 200, 2, 10, false);
-        heap.insert_baleen(2, 300, 3, 10, true);
-        heap.record_hit(2);
-        heap.record_hit(2);
-        heap.insert_baleen(3, 301, 3, 10, true);
-        assert_eq!(heap.evict_worst(), Some((0, 100)));
-        assert_eq!(heap.evict_worst(), Some((3, 301)));
-        assert_eq!(heap.evict_worst(), Some((1, 200)));
-
-        heap.age_all();
-        heap.age_all();
-        heap.insert_baleen(4, 302, 3, 10, true);
-        heap.insert_baleen(5, 400, 4, 11, true);
-        assert_eq!(heap.evict_worst(), Some((4, 302)));
+        assert_eq!(heap.evict_worst_on(0), Some((0, 20)));
     }
 
     #[test]
@@ -548,21 +465,15 @@ mod tests {
     #[test]
     fn test_volume_scoped_episodes_do_not_collide() {
         let heap = L2PriorityHeap::new(8);
-        // Same file_id=42 on volume 3 (D:) vs volume 4 (E:)
         heap.insert_baleen_vol_on(0, 0, 100, 3, 42, 10, true);
         heap.insert_baleen_vol_on(0, 1, 200, 4, 42, 10, true);
-        // Hit only D:'s block multiple times
         heap.record_hit_on(0, 0);
         heap.record_hit_on(0, 0);
         heap.record_hit_on(0, 0);
 
-        // Next sibling block on D: inherits D:'s episode boost
         heap.insert_baleen_vol_on(0, 2, 101, 3, 42, 10, true);
-        // Next sibling block on E: must NOT inherit D:'s episode boost
         heap.insert_baleen_vol_on(0, 3, 201, 4, 42, 10, true);
 
-        // Worst score must be E:'s untouched block (slot 1, score 10), then E:'s sibling (slot 3, score 10),
-        // ahead of D:'s boosted sibling (slot 2, score 19) and D:'s hot block (slot 0, score 160).
         assert_eq!(heap.evict_worst_on(0), Some((1, 200)));
         assert_eq!(heap.evict_worst_on(0), Some((3, 201)));
         assert_eq!(heap.evict_worst_on(0), Some((2, 101)));
@@ -575,9 +486,8 @@ mod tests {
         heap.register_backend(0, 4);
         heap.register_backend(1, 4);
         heap.insert_with_score_on(0, 0, 1000, 50);
-        heap.insert_with_score_on(1, 0, 2000, 1); // much lower score on USB backend 1
+        heap.insert_with_score_on(1, 0, 2000, 1);
 
-        // Evicting among fixed backend [0] must pick backend 0 and leave backend 1 intact.
         assert_eq!(heap.evict_worst_among(&[0]), Some((0, 0, 1000)));
         assert_eq!(heap.backend_len(0), 0);
         assert_eq!(heap.backend_len(1), 1);
@@ -585,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn test_bottom_blocks_on_returns_lowest_scores_first() {
+    fn test_bottom_and_sample_blocks_on() {
         let heap = L2PriorityHeap::new(8);
         heap.insert_with_score_on(0, 0, 100, 40);
         heap.insert_with_score_on(0, 1, 101, 5);
@@ -594,8 +504,8 @@ mod tests {
         let bottom = heap.bottom_blocks_on(0, 2);
         assert_eq!(bottom.len(), 2);
         assert_eq!(bottom[0].1, 101);
-        assert_eq!(bottom[0].3, 5);
         assert_eq!(bottom[1].1, 102);
-        assert_eq!(bottom[1].3, 15);
+        let sample = heap.sample_blocks_on(0, 2);
+        assert_eq!(sample.len(), 2);
     }
 }

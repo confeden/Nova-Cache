@@ -75,11 +75,6 @@ pub struct L2Backend {
 
 impl L2Backend {
     #[inline]
-    pub fn speed_mbps(&self) -> f64 {
-        self.seq_read_mbps
-    }
-
-    #[inline]
     pub fn live_latency_us(&self) -> f64 {
         self.live_read_latency_us.load(Ordering::Relaxed) as f64
     }
@@ -296,23 +291,6 @@ impl L2Pool {
         }
     }
 
-    pub fn empty() -> Self {
-        Self::empty_with_block_size(65_536)
-    }
-
-    /// Initialize a multi-device pool from explicit `(id, uuid, path, size_bytes)` specs.
-    pub fn new_from_specs(
-        specs: &[(u8, u64, PathBuf, u64)],
-        block_size: usize,
-    ) -> Result<Self> {
-        let with_bench: Vec<(u8, u64, PathBuf, u64, Option<DeviceBench>)> = specs
-            .iter()
-            .map(|(id, uuid, path, size_bytes)| (*id, *uuid, path.clone(), *size_bytes, None))
-            .collect();
-        Self::new_from_specs_with_bench(&with_bench, block_size)
-    }
-
-    /// Initialize a multi-device pool from explicit specs with optional cached device benchmarks.
     pub fn new_from_specs_with_bench(
         specs: &[(u8, u64, PathBuf, u64, Option<DeviceBench>)],
         block_size: usize,
@@ -329,13 +307,12 @@ impl L2Pool {
         Ok(pool)
     }
 
-    /// Legacy constructor: assigns backend IDs `0..N` in input order, then computes placement plan.
     pub fn new(paths: &[PathBuf], size_per_backend: u64, block_size: usize) -> Result<Self> {
         let mut specs = Vec::new();
         for (idx, path) in paths.iter().take(MAX_L2_BACKENDS).enumerate() {
-            specs.push((idx as u8, generate_backend_uuid(), path.clone(), size_per_backend));
+            specs.push((idx as u8, generate_backend_uuid(), path.clone(), size_per_backend, None));
         }
-        Self::new_from_specs(&specs, block_size)
+        Self::new_from_specs_with_bench(&specs, block_size)
     }
 
     pub fn block_size(&self) -> usize {
@@ -570,21 +547,29 @@ impl L2Pool {
         })
     }
 
-    /// Latency- and bandwidth-aware weighted allocation.
     pub fn allocate_placed(
         &self,
         file_object: u64,
         chunk_idx: u64,
         class: PlacementClass,
     ) -> Option<L2Slot> {
-        let chosen = self.plan.choose_target_backend(file_object, chunk_idx, class, |bid| {
-            self.backends
-                .get(bid as usize)
-                .and_then(|o| o.as_ref())
-                .map(|b| b.tier.is_healthy() && !b.is_draining() && b.tier.free_slots() > 0)
-                .unwrap_or(false)
-        })?;
-        self.allocate_on(chosen)
+        let mut excluded = 0u8;
+        loop {
+            let chosen = self.plan.choose_target_backend(file_object, chunk_idx, class, |bid| {
+                if (excluded & (1u8 << bid)) != 0 {
+                    return false;
+                }
+                self.backends
+                    .get(bid as usize)
+                    .and_then(|o| o.as_ref())
+                    .map(|b| b.tier.is_healthy() && !b.is_draining() && b.tier.free_slots() > 0)
+                    .unwrap_or(false)
+            })?;
+            if let Some(slot) = self.allocate_on(chosen) {
+                return Some(slot);
+            }
+            excluded |= 1u8 << chosen;
+        }
     }
 
     /// Allocate strictly from backends listed in `allowed_ids` (used to guarantee
@@ -658,14 +643,11 @@ impl L2Pool {
         let t0 = Instant::now();
         let res = if slot.comp_len > 0 {
             let comp_len = slot.comp_len as usize;
-            let mut comp_buf = vec![0u8; comp_len];
-            backend
-                .tier
-                .read_trimmed(slot.slot as usize, comp_len, &mut comp_buf)?;
-            let restored = crate::lz4_codec::decompress_l2_block(&comp_buf, dst.len())
-                .map_err(|e| format!("L2 LZ4 decompress failed: {}", e))?;
-            dst.copy_from_slice(&restored);
-            Ok(())
+            backend.tier.read_trimmed_with(slot.slot as usize, comp_len, |comp| {
+                crate::lz4_codec::decompress_l2_into(comp, dst)
+                    .map(|_| ())
+                    .map_err(|e| format!("L2 LZ4 decompress failed: {}", e))
+            })
         } else if slot.valid_len > 0 && (slot.valid_len as usize) < dst.len() {
             let vlen = slot.valid_len as usize;
             backend
@@ -714,25 +696,32 @@ impl L2Pool {
         backend.tier.write(slot.slot as usize, src)
     }
 
-    /// Write a block with optional selective LZ4 compression when it saves >= 25% of the slot.
-    /// Updates `slot.comp_len` / `slot.valid_len` and returns `Ok((did_compress, data_crc32))`.
     pub fn write_with_crc(
         &self,
         slot: &mut L2Slot,
         raw: &[u8],
         allow_compress: bool,
     ) -> Result<(bool, u32), String> {
+        thread_local! {
+            static COMP_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         let backend = self
             .backends
             .get(slot.backend as usize)
             .and_then(|o| o.as_ref())
             .ok_or_else(|| format!("Invalid or offline backend ID {}", slot.backend))?;
-        if raw.len() == 65_536 {
+        if raw.len() == self.block_size && raw.len() == 65_536 {
             if allow_compress {
-                if let Some(comp) = crate::lz4_codec::try_compress_l2_block(raw) {
-                    let crc = crate::persistence::crc32_ieee(&comp);
-                    backend.tier.write_trimmed(slot.slot as usize, &comp)?;
-                    slot.comp_len = comp.len() as u16;
+                let comp_res = COMP_SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    let comp_len = crate::lz4_codec::try_compress_l2_into(raw, &mut scratch)?;
+                    let slice = &scratch[..comp_len];
+                    let crc = crate::persistence::crc32_ieee(slice);
+                    Some((backend.tier.write_trimmed(slot.slot as usize, slice), comp_len, crc))
+                });
+                if let Some((write_res, comp_len, crc)) = comp_res {
+                    write_res?;
+                    slot.comp_len = comp_len as u16;
                     slot.valid_len = 65_536;
                     return Ok((true, crc));
                 }
@@ -757,13 +746,6 @@ impl L2Pool {
         Ok((false, crc))
     }
 
-    /// Write a block with selective LZ4 compression when it saves >= 25% of the slot.
-    /// Updates `slot.comp_len` and returns `Ok(data_crc32)` for WAL/index verification.
-    pub fn write_compressed_crc(&self, slot: &mut L2Slot, raw: &[u8]) -> Result<(bool, u32), String> {
-        self.write_with_crc(slot, raw, true)
-    }
-
-    /// Write an already-compressed or raw payload verbatim (used by zero-recompress rebalancer moves).
     pub fn write_raw_payload(&self, slot: &L2Slot, payload: &[u8]) -> Result<(), String> {
         let backend = self
             .backends
@@ -775,10 +757,6 @@ impl L2Pool {
         } else {
             backend.tier.write(slot.slot as usize, payload)
         }
-    }
-
-    pub fn write_compressed(&self, slot: &mut L2Slot, raw: &[u8]) -> Result<bool, String> {
-        self.write_compressed_crc(slot, raw).map(|(c, _)| c)
     }
 
     pub fn free(&self, slot: &L2Slot) {
@@ -868,13 +846,6 @@ impl L2Pool {
         }
     }
 
-    pub fn mark_unhealthy(&self) {
-        for backend in self.backends.iter().flatten() {
-            backend.tier.mark_unhealthy();
-        }
-    }
-
-    /// Close all L2 backend file handles immediately.
     pub fn close_all(&mut self) {
         for slot in &mut self.backends {
             *slot = None;
@@ -993,7 +964,7 @@ mod tests {
         }
         text_block.resize(65_536, b' ');
 
-        let (did_comp, crc) = pool.write_compressed_crc(&mut comp_slot, &text_block).unwrap();
+        let (did_comp, crc) = pool.write_with_crc(&mut comp_slot, &text_block, true).unwrap();
         assert!(did_comp);
         assert_ne!(crc, 0);
         assert!(comp_slot.comp_len > 0 && comp_slot.comp_len <= 49_152);
@@ -1012,7 +983,7 @@ mod tests {
             *b = (s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
         }
 
-        let (did_comp2, _) = pool.write_compressed_crc(&mut raw_slot, &rnd_block).unwrap();
+        let (did_comp2, _) = pool.write_with_crc(&mut raw_slot, &rnd_block, true).unwrap();
         assert!(!did_comp2);
         assert_eq!(raw_slot.comp_len, 0);
 
@@ -1197,7 +1168,7 @@ mod tests {
 
         let payload: Vec<u8> = (0..12_345).map(|i| (i * 37 % 251) as u8).collect();
         let mut slot = pool.allocate_on(0).unwrap();
-        let (did_comp, _crc) = pool.write_compressed_crc(&mut slot, &payload).unwrap();
+        let (did_comp, _crc) = pool.write_with_crc(&mut slot, &payload, true).unwrap();
         assert!(!did_comp);
         assert_eq!(slot.comp_len, 0);
         assert_eq!(slot.valid_len, 12_345);

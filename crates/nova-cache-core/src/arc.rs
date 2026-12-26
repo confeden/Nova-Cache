@@ -35,17 +35,16 @@
 //! # Examples
 //!
 //! ```
-//! use nova_cache_core::ArcCache;
+//! use nova_cache_core::arc::ArcCache;
 //!
 //! let cache = ArcCache::new(100);
 //! cache.insert("key", "value");
 //! assert_eq!(cache.get(&"key"), Some("value"));
 //! ```
 
-use std::collections::HashMap;
-use std::hash::Hash;
-
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
+use std::hash::Hash;
 
 // ---------------------------------------------------------------------------
 // Intrusive doubly-linked list
@@ -141,7 +140,14 @@ impl<K: Clone> LinkedList<K> {
         self.free.clear();
     }
 
-    /// Iterate over all keys in LRU order (MRU to LRU).
+    fn back_key(&self) -> Option<&K> {
+        if self.tail == NONE {
+            None
+        } else {
+            Some(&self.nodes[self.tail].key)
+        }
+    }
+
     fn keys(&self) -> impl Iterator<Item = &K> {
         let mut keys = Vec::new();
         let mut idx = self.head;
@@ -293,20 +299,9 @@ struct Inner<K: Clone, V> {
     // -- ghost lists (metadata only, no values) --
     b1_list: LinkedList<K>,
     b2_list: LinkedList<K>,
-
-    /// Maps every key present in any of the four lists to its
-    /// [`Location`].
-    directory: HashMap<K, Location>,
-
-    /// Values for keys in T1 and T2.  Ghost entries (B1/B2) have no
-    /// value stored here.
-    values: HashMap<K, V>,
-
-    /// Timestamp (monotonic tick) when each ghost entry was inserted.
-    /// Used for TTL-based eviction of stale ghost entries.
-    ghost_inserted_at: HashMap<K, u64>,
-
-    /// Cumulative statistics.
+    directory: FxHashMap<K, Location>,
+    values: FxHashMap<K, V>,
+    ghost_inserted_at: FxHashMap<K, u64>,
     stats: ArcStats,
 }
 
@@ -320,9 +315,12 @@ impl<K: Hash + Eq + Clone, V> Inner<K, V> {
             t2_list: LinkedList::new(),
             b1_list: LinkedList::new(),
             b2_list: LinkedList::new(),
-            directory: HashMap::with_capacity(capacity.saturating_mul(2)),
-            values: HashMap::with_capacity(capacity),
-            ghost_inserted_at: HashMap::new(),
+            directory: FxHashMap::with_capacity_and_hasher(
+                capacity.saturating_mul(2),
+                Default::default(),
+            ),
+            values: FxHashMap::with_capacity_and_hasher(capacity, Default::default()),
+            ghost_inserted_at: FxHashMap::default(),
             stats: ArcStats::default(),
         }
     }
@@ -453,10 +451,8 @@ impl<K: Hash + Eq + Clone, V> Inner<K, V> {
                     return None;
                 }
                 Location::B1(idx) => {
-                    // -- Case 2: ghost hit in B1 --
                     self.stats.ghost_hits_b1 += 1;
 
-                    // Adapt p upward (favor recency).
                     let b1_len = self.b1_list.len();
                     let b2_len = self.b2_list.len();
                     let delta = std::cmp::max(1, b2_len.checked_div(b1_len).unwrap_or(1));
@@ -464,10 +460,9 @@ impl<K: Hash + Eq + Clone, V> Inner<K, V> {
 
                     let evicted = self.replace(false);
 
-                    // Remove ghost from B1.
                     self.b1_list.remove(idx);
+                    self.ghost_inserted_at.remove(&key);
 
-                    // Insert at MRU of T2 with new value.
                     let t2_idx = self.t2_list.push_front(key.clone());
                     self.directory.insert(key.clone(), Location::T2(t2_idx));
                     self.values.insert(key, value);
@@ -475,10 +470,8 @@ impl<K: Hash + Eq + Clone, V> Inner<K, V> {
                     return evicted;
                 }
                 Location::B2(idx) => {
-                    // -- Case 3: ghost hit in B2 --
                     self.stats.ghost_hits_b2 += 1;
 
-                    // Adapt p downward (favor frequency).
                     let b1_len = self.b1_list.len();
                     let b2_len = self.b2_list.len();
                     let delta = std::cmp::max(1, b1_len.checked_div(b2_len).unwrap_or(1));
@@ -486,10 +479,9 @@ impl<K: Hash + Eq + Clone, V> Inner<K, V> {
 
                     let evicted = self.replace(true);
 
-                    // Remove ghost from B2.
                     self.b2_list.remove(idx);
+                    self.ghost_inserted_at.remove(&key);
 
-                    // Insert at MRU of T2 with new value.
                     let t2_idx = self.t2_list.push_front(key.clone());
                     self.directory.insert(key.clone(), Location::T2(t2_idx));
                     self.values.insert(key, value);
@@ -562,7 +554,6 @@ impl<K: Hash + Eq + Clone, V> Inner<K, V> {
             return None;
         }
 
-        // If already cached, just update the value.
         if let Some(loc) = self.directory.get(&key).cloned() {
             match loc {
                 Location::T1(idx) => {
@@ -577,55 +568,80 @@ impl<K: Hash + Eq + Clone, V> Inner<K, V> {
                     self.values.insert(key, value);
                     return None;
                 }
-                _ => {}
+                Location::B1(idx) => {
+                    self.stats.ghost_hits_b1 += 1;
+                    let b1_len = self.b1_list.len();
+                    let b2_len = self.b2_list.len();
+                    let delta = std::cmp::max(1, b2_len.checked_div(b1_len).unwrap_or(1));
+                    self.p = std::cmp::min(self.capacity, self.p.saturating_add(delta));
+                    let evicted = self.replace(false);
+                    self.b1_list.remove(idx);
+                    self.ghost_inserted_at.remove(&key);
+                    let t2_idx = self.t2_list.push_front(key.clone());
+                    self.directory.insert(key.clone(), Location::T2(t2_idx));
+                    self.values.insert(key, value);
+                    return evicted;
+                }
+                Location::B2(idx) => {
+                    self.stats.ghost_hits_b2 += 1;
+                    let b1_len = self.b1_list.len();
+                    let b2_len = self.b2_list.len();
+                    let delta = std::cmp::max(1, b1_len.checked_div(b2_len).unwrap_or(1));
+                    self.p = self.p.saturating_sub(delta);
+                    let evicted = self.replace(true);
+                    self.b2_list.remove(idx);
+                    self.ghost_inserted_at.remove(&key);
+                    let t2_idx = self.t2_list.push_front(key.clone());
+                    self.directory.insert(key.clone(), Location::T2(t2_idx));
+                    self.values.insert(key, value);
+                    return evicted;
+                }
             }
         }
 
-        // Ghost hit in B2 → adapt p upward.
-        if let Some(Location::B2(idx)) = self.directory.get(&key).cloned() {
-            self.b2_list.remove(idx);
-            self.directory.remove(&key);
-            self.ghost_inserted_at.remove(&key);
-
-            let b1_len = self.b1_list.len();
-            let b2_len = self.b2_list.len();
-            let delta = std::cmp::max(1, b2_len.checked_div(b1_len).unwrap_or(1));
-            self.p = std::cmp::min(self.capacity, self.p + delta);
-
-            let evicted = self.replace(true);
-            let t2_idx = self.t2_list.push_front(key.clone());
-            self.directory.insert(key.clone(), Location::T2(t2_idx));
-            self.values.insert(key, value);
-            return evicted;
-        }
-
-        // Ghost hit in B1 → adapt p upward.
-        if let Some(Location::B1(idx)) = self.directory.get(&key).cloned() {
-            self.b1_list.remove(idx);
-            self.directory.remove(&key);
-            self.ghost_inserted_at.remove(&key);
-
-            let b1_len = self.b1_list.len();
-            let b2_len = self.b2_list.len();
-            let delta = std::cmp::max(1, b1_len.checked_div(b2_len).unwrap_or(1));
-            self.p = std::cmp::min(self.capacity, self.p + delta);
-
-            let evicted = self.replace(true);
-            let t2_idx = self.t2_list.push_front(key.clone());
-            self.directory.insert(key.clone(), Location::T2(t2_idx));
-            self.values.insert(key, value);
-            return evicted;
-        }
-
-        // Complete miss — insert directly into T2 (priority boost).
         self.stats.misses += 1;
 
-        // Ensure |T2| <= capacity.
-        let total = self.t1_list.len() + self.t2_list.len();
-        let evicted = if total >= self.capacity {
+        let t1b1 = self.t1_list.len() + self.b1_list.len();
+        let evicted = if t1b1 >= self.capacity {
+            if self.t1_list.len() < self.capacity {
+                if let Some(ghost_key) = self.b1_list.pop_back() {
+                    self.directory.remove(&ghost_key);
+                    self.ghost_inserted_at.remove(&ghost_key);
+                }
+                self.replace(false)
+            } else if let Some(lru_key) = self.t1_list.pop_back() {
+                let lru_val = self
+                    .values
+                    .remove(&lru_key)
+                    .expect("T1 entry must have value");
+                self.directory.remove(&lru_key);
+                self.stats.evictions += 1;
+                Some((lru_key, lru_val))
+            } else {
+                None
+            }
+        } else {
+            let total =
+                self.t1_list.len() + self.t2_list.len() + self.b1_list.len() + self.b2_list.len();
+            if total >= self.capacity {
+                if total >= 2 * self.capacity {
+                    if let Some(ghost_key) = self.b2_list.pop_back() {
+                        self.directory.remove(&ghost_key);
+                        self.ghost_inserted_at.remove(&ghost_key);
+                    }
+                }
+                self.replace(false)
+            } else {
+                None
+            }
+        };
+
+        let t1_len = self.t1_list.len();
+        let t2_len = self.t2_list.len();
+        let evicted = if evicted.is_none() && t1_len + t2_len >= self.capacity {
             self.replace(false)
         } else {
-            None
+            evicted
         };
 
         let t2_idx = self.t2_list.push_front(key.clone());
@@ -717,8 +733,6 @@ impl<K: Hash + Eq + Clone, V> Inner<K, V> {
 // ---------------------------------------------------------------------------
 
 impl<K: Hash + Eq + Clone, V> Inner<K, V> {
-    /// Purge ghost entries older than `ttl_ticks` ticks from B1 and B2.
-    /// Returns the number of entries purged.
     fn purge_expired_ghosts(&mut self, ttl_ticks: u64) -> u64 {
         if ttl_ticks == 0 {
             return 0;
@@ -726,43 +740,27 @@ impl<K: Hash + Eq + Clone, V> Inner<K, V> {
         let cutoff = self.tick.saturating_sub(ttl_ticks);
         let mut purged = 0u64;
 
-        // Collect expired B1 keys (iterate LRU to MRU)
-        let expired_b1: Vec<K> = self
-            .b1_list
-            .keys()
-            .filter(|k| self.ghost_inserted_at.get(*k).copied().unwrap_or(0) < cutoff)
-            .cloned()
-            .collect();
-        for key in expired_b1 {
-            if let Some(idx) = self.directory.remove(&key) {
-                match idx {
-                    Location::B1(node_idx) => {
-                        self.b1_list.remove(node_idx);
-                        self.ghost_inserted_at.remove(&key);
-                        purged += 1;
-                    }
-                    _ => {}
-                }
+        while let Some(key) = self.b1_list.back_key() {
+            let ts = self.ghost_inserted_at.get(key).copied().unwrap_or(0);
+            if ts >= cutoff {
+                break;
+            }
+            if let Some(removed) = self.b1_list.pop_back() {
+                self.directory.remove(&removed);
+                self.ghost_inserted_at.remove(&removed);
+                purged += 1;
             }
         }
 
-        // Collect expired B2 keys
-        let expired_b2: Vec<K> = self
-            .b2_list
-            .keys()
-            .filter(|k| self.ghost_inserted_at.get(*k).copied().unwrap_or(0) < cutoff)
-            .cloned()
-            .collect();
-        for key in expired_b2 {
-            if let Some(idx) = self.directory.remove(&key) {
-                match idx {
-                    Location::B2(node_idx) => {
-                        self.b2_list.remove(node_idx);
-                        self.ghost_inserted_at.remove(&key);
-                        purged += 1;
-                    }
-                    _ => {}
-                }
+        while let Some(key) = self.b2_list.back_key() {
+            let ts = self.ghost_inserted_at.get(key).copied().unwrap_or(0);
+            if ts >= cutoff {
+                break;
+            }
+            if let Some(removed) = self.b2_list.pop_back() {
+                self.directory.remove(&removed);
+                self.ghost_inserted_at.remove(&removed);
+                purged += 1;
             }
         }
 
@@ -792,7 +790,7 @@ impl<K: Hash + Eq + Clone, V> Inner<K, V> {
 /// # Examples
 ///
 /// ```
-/// use nova_cache_core::ArcCache;
+/// use nova_cache_core::arc::ArcCache;
 ///
 /// let cache = ArcCache::new(2);
 /// cache.insert(1, "one");
@@ -1026,10 +1024,12 @@ where
         let mut inner = self.inner.lock();
         inner.clear();
         for (key, value) in entries {
-            if inner.capacity == 0 {
+            if inner.len() >= inner.capacity {
                 break;
             }
-            // Insert at MRU of T1
+            if inner.directory.contains_key(&key) {
+                continue;
+            }
             let t1_idx = inner.t1_list.push_front(key.clone());
             inner.directory.insert(key.clone(), Location::T1(t1_idx));
             inner.values.insert(key, value);
@@ -1607,5 +1607,35 @@ mod tests {
         assert_eq!(cache.get(&1), Some(100));
         assert_eq!(cache.evict_one(), Some((1, 100)));
         assert_eq!(cache.evict_one(), None);
+    }
+
+    #[test]
+    fn insert_t2_adapts_p_and_caps_ghosts() {
+        let cache = ArcCache::new(4);
+        for k in 0..4 {
+            cache.insert(k, k);
+        }
+        // Promote key 3 into T2 so |T1| < c; subsequent insert triggers REPLACE -> B1 ghost
+        cache.get(&3);
+        cache.insert(4, 4);
+        assert_eq!(cache.stats().ghost_hits_b1, 0);
+        // Ghost hit in B1 via insert_t2 must increase p and record stat
+        cache.insert_t2(0, 100);
+        assert_eq!(cache.stats().ghost_hits_b1, 1);
+        assert!(cache.p() >= 1);
+        let p_after_b1 = cache.p();
+        // Promote key 10 into T2, evict into B2, then hit via insert_t2
+        cache.insert_t2(10, 10);
+        for k in 20..40 {
+            cache.insert_t2(k, k);
+        }
+        let inner = cache.inner.lock();
+        assert!(inner.t1_list.len() + inner.t2_list.len() <= 4);
+        assert!(
+            inner.t1_list.len() + inner.t2_list.len() + inner.b1_list.len() + inner.b2_list.len()
+                <= 8
+        );
+        drop(inner);
+        let _ = p_after_b1;
     }
 }
