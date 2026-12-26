@@ -97,13 +97,34 @@ jobs:
           "kit_inc=$kitIncRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "kit_lib=$kitLibRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-          # Detect available MSVC PlatformToolset
-          $toolset = "v143"
+          # Detect newest installed Windows SDK version for MSBuild WindowsTargetPlatformVersion
+          $installedSdk = Get-ChildItem "$kitsRoot\Include" -Directory -ErrorAction SilentlyContinue |
+            Where-Object { Test-Path (Join-Path $_.FullName "um\Windows.h") } |
+            Sort-Object { [Version]$_.Name } -Descending | Select-Object -First 1
+          $sdkVer = if ($installedSdk) { $installedSdk.Name } else { $kitVer }
+          Write-Host "Using installed SDK version for MSBuild: $sdkVer"
+          "sdk_ver=$sdkVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          # Also pass NuGet SDK cpp shared/um include dir if km headers came from NuGet
+          $sdkCppInc = ""
+          if ($wdkDir) {
+            $sdkCppDir = Get-ChildItem "$wdkDir\Microsoft.Windows.SDK.cpp*\c\Include" -Directory -ErrorAction SilentlyContinue |
+              Sort-Object { [Version]$_.Name } -Descending | Select-Object -First 1
+            if ($sdkCppDir) { $sdkCppInc = $sdkCppDir.FullName }
+          }
+          if (-not $sdkCppInc -and $installedSdk) { $sdkCppInc = $installedSdk.FullName }
+          "sdk_cpp_inc=$sdkCppInc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          # Detect available MSVC PlatformToolset (under VC\v*\Platforms\x64\PlatformToolsets\v14*)
+          $toolset = "v145"
           $vsInst = & $vswhere -latest -products * -property installationPath | Select-Object -First 1
           if ($vsInst -and (Test-Path "$vsInst\MSBuild\Microsoft\VC")) {
-            $vcDir = Get-ChildItem "$vsInst\MSBuild\Microsoft\VC" -Directory | Sort-Object Name -Descending | Select-Object -First 1
-            if ($vcDir -and $vcDir.Name -match '^v(\d+)') {
-              $toolset = "v$($Matches[1])"
+            $tsDirs = Get-ChildItem "$vsInst\MSBuild\Microsoft\VC\*\Platforms\x64\PlatformToolsets" -Directory -ErrorAction SilentlyContinue |
+              ForEach-Object { Get-ChildItem $_.FullName -Directory -ErrorAction SilentlyContinue } |
+              Where-Object { $_.Name -match '^v14\d+$' } |
+              Sort-Object Name -Descending
+            if ($tsDirs) {
+              $toolset = $tsDirs[0].Name
             }
           }
           Write-Host "Using PlatformToolset: $toolset"
@@ -123,21 +144,26 @@ jobs:
         shell: pwsh
         run: |
           $msbuild = "${{ steps.toolchain.outputs.msbuild }}"
-          $kitVer = "${{ steps.toolchain.outputs.kit_ver }}"
+          $sdkVer = "${{ steps.toolchain.outputs.sdk_ver }}"
           $kitInc = "${{ steps.toolchain.outputs.kit_inc }}"
           $kitLib = "${{ steps.toolchain.outputs.kit_lib }}"
+          $sdkCppInc = "${{ steps.toolchain.outputs.sdk_cpp_inc }}"
           $toolset = "${{ steps.toolchain.outputs.toolset }}"
 
           # Patch include/lib paths dynamically on runner without committing changes
           $projPath = "driver/novacache/Novacache.vcxproj"
           $xml = Get-Content $projPath -Raw
-          $xml = $xml -replace 'C:\\Program Files \(x86\)\\Windows Kits\\10\\Include\\10\.0\.28000\.0', $kitInc
+          $sharedInc = if (Test-Path "$kitInc\shared") { "$kitInc\shared" } else { "$sdkCppInc\shared" }
+          $umInc = if (Test-Path "$kitInc\um") { "$kitInc\um" } else { "$sdkCppInc\um" }
+          $xml = $xml -replace 'C:\\Program Files \(x86\)\\Windows Kits\\10\\Include\\10\.0\.28000\.0\\km', "$kitInc\km"
+          $xml = $xml -replace 'C:\\Program Files \(x86\)\\Windows Kits\\10\\Include\\10\.0\.28000\.0\\shared', $sharedInc
+          $xml = $xml -replace 'C:\\Program Files \(x86\)\\Windows Kits\\10\\Include\\10\.0\.28000\.0\\um', $umInc
           $xml = $xml -replace 'C:\\Program Files \(x86\)\\Windows Kits\\10\\Lib\\10\.0\.28000\.0', $kitLib
-          $xml = $xml -replace '<WindowsTargetPlatformVersion>10\.0\.28000\.0</WindowsTargetPlatformVersion>', "<WindowsTargetPlatformVersion>$kitVer</WindowsTargetPlatformVersion>"
+          $xml = $xml -replace '<WindowsTargetPlatformVersion>10\.0\.28000\.0</WindowsTargetPlatformVersion>', "<WindowsTargetPlatformVersion>$sdkVer</WindowsTargetPlatformVersion>"
           $xml = $xml -replace '<PlatformToolset>v145</PlatformToolset>', "<PlatformToolset>$toolset</PlatformToolset>"
           Set-Content -Path $projPath -Value $xml -Encoding utf8
 
-          & $msbuild $projPath "/p:Configuration=Release" "/p:Platform=x64" "/t:Build" "/v:minimal" /m
+          & $msbuild $projPath "/p:Configuration=Release" "/p:Platform=x64" "/p:WindowsTargetPlatformVersion=$sdkVer" "/p:PlatformToolset=$toolset" "/t:Build" "/v:minimal" /m
           if ($LASTEXITCODE -ne 0) {
             throw "MSBuild driver build failed"
           }
