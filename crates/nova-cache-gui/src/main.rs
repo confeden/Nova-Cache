@@ -700,6 +700,118 @@ mod gui_layout_tests {
     }
 
     #[test]
+    fn dashboard_and_navigation_fit_at_windows_display_scales() {
+        for scale in [1.0, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            let mut app = fixture(&ctx, ThemeMode::Dark);
+            let p = Palette::dark();
+            theme::apply_visuals(&ctx, &p);
+            let mut snap = sample();
+            snap.flush_status.dirty_blocks = 123456;
+            snap.config.l2_path = format!(r"E:\{}\cache.bin", "Long folder name ".repeat(12));
+            snap.l2_topology.push(ipc_client::L2BackendTelemetry {
+                path: snap.config.l2_path.clone(),
+                state: "online".into(),
+                role: "hot_stripe".into(),
+                total_slots: 10000,
+                ..Default::default()
+            });
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 620.0));
+            let frame = |app: &mut NovaCacheApp, events| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                ctx.run(input, |ctx| views::render_app(app, ctx, &p, &snap))
+            };
+            let _ = frame(&mut app, vec![]);
+            let mut out = frame(&mut app, vec![]);
+            assert_eq!(out.pixels_per_point, scale);
+            for (label, tab, required) in [
+                ("Storage & Cache", NavTab::Storage, "Safe Eject"),
+                ("Volumes", NavTab::Volumes, "Active Cached Volumes"),
+                ("Diagnostics", NavTab::Diagnostics, "Benchmark L2 Speed"),
+                ("Settings", NavTab::Settings, "System & Driver Mode"),
+                ("Overview", NavTab::Overview, "Journal Uncommitted"),
+            ] {
+                let find = |output: &egui::FullOutput, name: &str| {
+                    output
+                        .shapes
+                        .iter()
+                        .find_map(|s| {
+                            let egui::Shape::Text(t) = &s.shape else {
+                                return None;
+                            };
+                            let bounds = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                            (t.galley.job.text == name
+                                && screen.intersect(s.clip_rect).expand(1.5).contains_rect(bounds))
+                            .then_some(bounds)
+                        })
+                        .unwrap_or_else(|| panic!("missing or clipped {name} at {scale}x"))
+                };
+                let pos = find(&out, label).center();
+                assert!(pos.y < 52.0);
+                let pointer = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let _ = frame(&mut app, vec![egui::Event::PointerMoved(pos), pointer(true)]);
+                let _ = frame(&mut app, vec![pointer(false)]);
+                out = frame(&mut app, vec![]);
+                assert!(app.active_tab == tab, "{label} at {scale}x");
+                find(&out, required);
+                find(&out, "Service Online");
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_can_activate_the_second_tab() {
+        let ctx = egui::Context::default();
+        let mut app = fixture(&ctx, ThemeMode::Light);
+        let p = Palette::light();
+        theme::apply_visuals(&ctx, &p);
+        let snap = sample();
+        for key in [
+            None,
+            Some(egui::Key::Tab),
+            Some(egui::Key::Tab),
+            Some(egui::Key::Enter),
+        ] {
+            let events = key
+                .into_iter()
+                .flat_map(|key| {
+                    [true, false].map(|pressed| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                })
+                .collect();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 672.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| views::render_app(&mut app, ctx, &p, &snap));
+        }
+        assert!(app.active_tab == NavTab::Storage);
+    }
+
+    #[test]
     fn overview_hit_rate_uses_driver_counters() {
         let ctx = egui::Context::default();
         let mut app = fixture(&ctx, ThemeMode::Dark);

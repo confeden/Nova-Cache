@@ -75,64 +75,64 @@ impl Palette {
     pub fn dark() -> Self {
         Self {
             is_dark: true,
-            bg_canvas: Color32::from_rgb(11, 15, 23),        // #0B0F17
-            bg_sidebar: Color32::from_rgb(16, 21, 32),       // #101520
-            bg_card: Color32::from_rgb(21, 28, 40),          // #151C28
-            bg_card_subtle: Color32::from_rgb(26, 35, 51),   // #1A2333
-            bg_input: Color32::from_rgb(13, 18, 27),         // #0D121B
-            bg_hover: Color32::from_rgb(33, 44, 64),         // #212C40
-            bg_active: Color32::from_rgb(40, 54, 78),        // #28364E
-            border_subtle: Color32::from_rgb(38, 50, 72),    // #263248
-            border_strong: Color32::from_rgb(56, 73, 102),   // #384966
-            text_primary: Color32::from_rgb(241, 245, 249),  // #F1F5F9
-            text_secondary: Color32::from_rgb(176, 192, 212),// #B0C0D4
-            text_muted: Color32::from_rgb(123, 143, 168),    // #7B8FA8
-            accent_cyan: Color32::from_rgb(56, 189, 248),    // #38BDF8
-            accent_blue: Color32::from_rgb(37, 99, 235),     // #2563EB
-            accent_blue_hover: Color32::from_rgb(59, 130, 246),
-            emerald: Color32::from_rgb(52, 211, 153),        // #34D399
-            violet: Color32::from_rgb(167, 139, 250),        // #A78BFA
-            amber: Color32::from_rgb(251, 191, 36),          // #FBBF24
-            coral: Color32::from_rgb(248, 113, 113),         // #F87171
-            tint_emerald: Color32::from_rgb(18, 50, 44),
-            tint_blue: Color32::from_rgb(20, 40, 72),
-            tint_cyan: Color32::from_rgb(16, 46, 68),
-            tint_violet: Color32::from_rgb(40, 30, 68),
-            tint_amber: Color32::from_rgb(58, 44, 18),
-            tint_coral: Color32::from_rgb(60, 24, 30),
-            tint_slate: Color32::from_rgb(32, 43, 62),
+            bg_canvas: Color32::from_rgb(24, 24, 35),
+            bg_sidebar: Color32::from_rgb(45, 41, 73),
+            bg_card: Color32::from_rgb(37, 37, 50),
+            bg_card_subtle: Color32::from_rgb(48, 48, 63),
+            bg_input: Color32::from_rgb(28, 28, 41),
+            bg_hover: Color32::from_rgb(61, 60, 84),
+            bg_active: Color32::from_rgb(72, 68, 96),
+            border_subtle: Color32::from_rgb(57, 57, 73),
+            border_strong: Color32::from_rgb(87, 87, 111),
+            text_primary: Color32::from_rgb(245, 245, 255),
+            text_secondary: Color32::from_rgb(200, 200, 222),
+            text_muted: Color32::from_rgb(167, 167, 194),
+            accent_cyan: Color32::from_rgb(145, 199, 255),
+            accent_blue: Color32::from_rgb(102, 80, 217),
+            accent_blue_hover: Color32::from_rgb(141, 128, 250),
+            emerald: Color32::from_rgb(95, 222, 192),
+            violet: Color32::from_rgb(189, 167, 255),
+            amber: Color32::from_rgb(255, 197, 121),
+            coral: Color32::from_rgb(255, 144, 159),
+            tint_emerald: Color32::from_rgb(28, 64, 62),
+            tint_blue: Color32::from_rgb(48, 53, 89),
+            tint_cyan: Color32::from_rgb(32, 57, 82),
+            tint_violet: Color32::from_rgb(61, 52, 95),
+            tint_amber: Color32::from_rgb(71, 55, 41),
+            tint_coral: Color32::from_rgb(80, 41, 54),
+            tint_slate: Color32::from_rgb(55, 55, 71),
         }
     }
 
     pub fn light() -> Self {
         Self {
             is_dark: false,
-            bg_canvas: Color32::from_rgb(242, 245, 249),     // #F2F5F9
-            bg_sidebar: Color32::from_rgb(248, 250, 252),    // #F8FAFC
-            bg_card: Color32::from_rgb(255, 255, 255),       // #FFFFFF
-            bg_card_subtle: Color32::from_rgb(241, 245, 249),// #F1F5F9
-            bg_input: Color32::from_rgb(248, 250, 252),      // #F8FAFC
-            bg_hover: Color32::from_rgb(226, 232, 240),      // #E2E8F0
-            bg_active: Color32::from_rgb(203, 213, 225),     // #CBD5E1
-            border_subtle: Color32::from_rgb(220, 227, 238), // #DCE3EE
-            border_strong: Color32::from_rgb(184, 197, 216), // #B8C5D8
-            text_primary: Color32::from_rgb(15, 23, 42),     // #0F172A
-            text_secondary: Color32::from_rgb(30, 41, 59),   // #1E293B (crisper on white)
-            text_muted: Color32::from_rgb(71, 85, 105),      // #475569 (crisper on white)
-            accent_cyan: Color32::from_rgb(2, 132, 199),     // #0284C7
-            accent_blue: Color32::from_rgb(37, 99, 235),     // #2563EB
-            accent_blue_hover: Color32::from_rgb(29, 78, 216),
-            emerald: Color32::from_rgb(5, 150, 105),         // #059669
-            violet: Color32::from_rgb(124, 58, 237),         // #7C3AED
-            amber: Color32::from_rgb(217, 119, 6),           // #D97706
-            coral: Color32::from_rgb(220, 38, 38),           // #DC2626
-            tint_emerald: Color32::from_rgb(209, 250, 229),
-            tint_blue: Color32::from_rgb(219, 234, 254),
-            tint_cyan: Color32::from_rgb(224, 242, 254),
-            tint_violet: Color32::from_rgb(237, 233, 254),
-            tint_amber: Color32::from_rgb(254, 243, 199),
-            tint_coral: Color32::from_rgb(254, 226, 226),
-            tint_slate: Color32::from_rgb(226, 232, 240),
+            bg_canvas: Color32::from_rgb(241, 242, 250),
+            bg_sidebar: Color32::from_rgb(226, 222, 255),
+            bg_card: Color32::from_rgb(255, 255, 255),
+            bg_card_subtle: Color32::from_rgb(245, 245, 251),
+            bg_input: Color32::from_rgb(250, 249, 255),
+            bg_hover: Color32::from_rgb(235, 233, 251),
+            bg_active: Color32::from_rgb(223, 217, 250),
+            border_subtle: Color32::from_rgb(227, 227, 239),
+            border_strong: Color32::from_rgb(199, 199, 218),
+            text_primary: Color32::from_rgb(32, 32, 53),
+            text_secondary: Color32::from_rgb(73, 73, 97),
+            text_muted: Color32::from_rgb(98, 98, 124),
+            accent_cyan: Color32::from_rgb(21, 95, 174),
+            accent_blue: Color32::from_rgb(96, 70, 213),
+            accent_blue_hover: Color32::from_rgb(80, 56, 190),
+            emerald: Color32::from_rgb(0, 116, 97),
+            violet: Color32::from_rgb(96, 64, 196),
+            amber: Color32::from_rgb(145, 80, 0),
+            coral: Color32::from_rgb(186, 37, 71),
+            tint_emerald: Color32::from_rgb(217, 247, 239),
+            tint_blue: Color32::from_rgb(230, 234, 255),
+            tint_cyan: Color32::from_rgb(225, 240, 255),
+            tint_violet: Color32::from_rgb(238, 232, 255),
+            tint_amber: Color32::from_rgb(255, 240, 215),
+            tint_coral: Color32::from_rgb(255, 230, 236),
+            tint_slate: Color32::from_rgb(237, 237, 246),
         }
     }
 }
@@ -155,7 +155,7 @@ fn heading_font(size: f32) -> FontId {
 }
 
 pub fn semibold_text(text: impl Into<String>, size: f32, color: Color32) -> egui::RichText {
-    egui::RichText::new(text).size(size.round()).color(color)
+    bold_text(text, size, color)
 }
 
 pub fn bold_text(text: impl Into<String>, size: f32, color: Color32) -> egui::RichText {
@@ -169,62 +169,33 @@ pub fn heading_text(text: impl Into<String>, size: f32, color: Color32) -> egui:
 pub fn init_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
-    // Native Segoe UI Semibold for consistent desktop labels; Regular is the fallback.
-    for path in [
-        r"C:\Windows\Fonts\seguisb.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-    ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("win_regular".into(), Arc::new(FontData::from_owned(bytes)));
-            if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
-                family.insert(0, "win_regular".into());
-            }
-            break;
-        }
-    }
-
-    let mut bold_chain = fonts
-        .families
-        .get(&FontFamily::Proportional)
-        .cloned()
-        .unwrap_or_default();
-    if !fonts.font_data.contains_key("win_regular") {
-        for path in [
-            r"C:\Windows\Fonts\seguisb.ttf",
+    // Keep Windows glyph coverage (including Cyrillic) at each weight.
+    let mut chain = fonts.families[&FontFamily::Proportional].clone();
+    for (name, path, family) in [
+        (
+            "regular",
             r"C:\Windows\Fonts\segoeui.ttf",
-        ] {
-            if let Ok(bytes) = std::fs::read(path) {
-                fonts
-                    .font_data
-                    .insert("win_sb".into(), Arc::new(FontData::from_owned(bytes)));
-                bold_chain.insert(0, "win_sb".into());
-                break;
-            }
-        }
-    }
-    fonts
-        .families
-        .insert(FontFamily::Name("bold".into()), bold_chain.clone());
-
-    // Heavy Bold reserved for large page headings and KPI numbers (>= 18px)
-    let mut heading_chain = bold_chain;
-    for path in [
-        r"C:\Windows\Fonts\segoeuib.ttf",
-        r"C:\Windows\Fonts\seguisb.ttf",
+            FontFamily::Proportional,
+        ),
+        (
+            "semibold",
+            r"C:\Windows\Fonts\seguisb.ttf",
+            FontFamily::Name("bold".into()),
+        ),
+        (
+            "bold",
+            r"C:\Windows\Fonts\segoeuib.ttf",
+            FontFamily::Name("heading".into()),
+        ),
     ] {
         if let Ok(bytes) = std::fs::read(path) {
             fonts
                 .font_data
-                .insert("win_bold".into(), Arc::new(FontData::from_owned(bytes)));
-            heading_chain.insert(0, "win_bold".into());
-            break;
+                .insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+            chain.insert(0, name.into());
         }
+        fonts.families.insert(family, chain.clone());
     }
-    fonts
-        .families
-        .insert(FontFamily::Name("heading".into()), heading_chain);
 
     // Regular Consolas for crisp numeric/terminal monospace
     for path in [
@@ -325,12 +296,13 @@ pub fn apply_visuals(ctx: &egui::Context, p: &Palette) {
     style.text_styles.insert(egui::TextStyle::Button, bold_font(13.0));
     style.text_styles.insert(egui::TextStyle::Monospace, FontId::monospace(13.0));
     style.text_styles.insert(egui::TextStyle::Heading, heading_font(20.0));
-    style.spacing.item_spacing = Vec2::new(8.0, 5.0);
-    style.spacing.button_padding = Vec2::new(10.0, 4.0);
+    style.spacing.item_spacing = Vec2::new(12.0, 6.0);
+    style.spacing.button_padding = Vec2::new(12.0, 5.0);
     style.spacing.interact_size = Vec2::new(30.0, 26.0);
     style.spacing.scroll.bar_width = 7.0;
     style.spacing.scroll.bar_inner_margin = 3.0;
     style.spacing.scroll.floating = true;
+    style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
 
     let egui_theme = if p.is_dark {
         egui::Theme::Dark
@@ -353,8 +325,14 @@ pub fn card_frame(p: &Palette) -> egui::Frame {
     egui::Frame::NONE
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0, p.border_subtle))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::symmetric(12, 9))
+        .corner_radius(CornerRadius::same(18))
+        .inner_margin(Margin::symmetric(16, 14))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 2],
+            blur: 6,
+            spread: 0,
+            color: Color32::from_black_alpha(if p.is_dark { 30 } else { 9 }),
+        })
 }
 
 pub fn subtle_card_frame(p: &Palette) -> egui::Frame {
@@ -362,7 +340,7 @@ pub fn subtle_card_frame(p: &Palette) -> egui::Frame {
         .fill(p.bg_card_subtle)
         .stroke(Stroke::new(1.0, p.border_subtle))
         .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(10, 8))
+        .inner_margin(Margin::symmetric(14, 11))
 }
 
 pub fn terminal_frame(p: &Palette) -> egui::Frame {
@@ -374,16 +352,16 @@ pub fn terminal_frame(p: &Palette) -> egui::Frame {
 }
 
 pub fn warning_card_frame(p: &Palette, accent: Color32) -> egui::Frame {
-    let alpha = if p.is_dark { 26 } else { 20 };
+    let alpha = if p.is_dark { 22 } else { 14 };
     let tint = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), alpha);
     egui::Frame::NONE
-        .fill(tint)
+        .fill(p.bg_card.blend(tint))
         .stroke(Stroke::new(
             1.2,
             Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 125),
         ))
         .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(12, 8))
+        .inner_margin(Margin::symmetric(16, 12))
 }
 
 /// Align actual glyph geometry instead of the font line box (which includes ascenders/descenders).
@@ -409,13 +387,6 @@ pub fn paint_pill_badge_galley(
     ui.painter().galley(snap_pos(ui, pos), galley, fg);
 }
 
-pub fn paint_pill_badge(ui: &egui::Ui, rect: Rect, text: &str, fg: Color32, bg: Color32) {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), bold_font(11.0), fg);
-    paint_pill_badge_galley(ui, rect, galley, fg, bg);
-}
-
 pub fn pill_badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
     let galley = ui
         .painter()
@@ -435,11 +406,6 @@ pub fn status_pill(ui: &mut egui::Ui, p: &Palette, text: &str, dot_color: Color3
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let radius = CornerRadius::same(13);
     ui.painter().rect_filled(rect, radius, bg);
-    ui.painter().rect_stroke(
-        rect, radius,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(dot_color.r(), dot_color.g(), dot_color.b(), 90)),
-        StrokeKind::Inside,
-    );
     let left = rect.center().x - content_w * 0.5;
     ui.painter().circle_filled(Pos2::new(left + dot_w * 0.5, rect.center().y), dot_w * 0.5, dot_color);
     let text_center = Pos2::new(left + dot_w + gap + ink_w * 0.5, rect.center().y);
@@ -476,41 +442,156 @@ fn paint_theme_icon(painter: &egui::Painter, center: Pos2, mode: ThemeMode, colo
 /// Icon-only segmented Light / System / Dark control with hover help.
 pub fn theme_switcher(ui: &mut egui::Ui, p: &Palette, mode: &mut ThemeMode) -> bool {
     let mut changed = false;
-    let outer = Vec2::new(90.0, 28.0);
+    let outer = Vec2::new(102.0, 34.0);
     let (rect, _) = ui.allocate_exact_size(outer, Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::same(14), p.bg_input);
-    ui.painter().rect_stroke(rect, CornerRadius::same(14), Stroke::new(1.0, p.border_subtle), StrokeKind::Inside);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(14),
+        Stroke::new(1.0, p.border_subtle),
+        StrokeKind::Inside,
+    );
     for (index, (item, tooltip)) in [
         (ThemeMode::Light, "Light theme"),
         (ThemeMode::System, "Follow Windows theme"),
         (ThemeMode::Dark, "Dark theme"),
-    ].into_iter().enumerate() {
-        let seg = Rect::from_min_size(rect.min + Vec2::new(3.0 + index as f32 * 28.0, 3.0), Vec2::new(28.0, 22.0));
-        let response = ui.interact(seg, ui.id().with(("theme_seg", item.as_str())), Sense::click())
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seg = Rect::from_min_size(
+            rect.min + Vec2::new(3.0 + index as f32 * 32.0, 3.0),
+            Vec2::new(32.0, 28.0),
+        );
+        let response = ui
+            .interact(seg, ui.id().with(("theme_seg", item.as_str())), Sense::click())
             .on_hover_text(tooltip);
         let active = *mode == item;
-        let fill = if active { if p.is_dark { p.accent_blue } else { p.bg_card } }
-                   else if response.hovered() { p.bg_hover } else { p.bg_input };
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, tooltip)
+        });
+        let fill = if active {
+            p.accent_blue
+        } else if response.hovered() {
+            p.bg_hover
+        } else {
+            p.bg_input
+        };
         if active || response.hovered() {
-            ui.painter().rect_filled(seg, CornerRadius::same(11), fill);
-            if active && !p.is_dark {
-                ui.painter().rect_stroke(seg, CornerRadius::same(11), Stroke::new(1.0, p.border_subtle), StrokeKind::Inside);
-            }
+            ui.painter().rect_filled(seg, CornerRadius::same(14), fill);
         }
-        if response.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-        let fg = if active && p.is_dark { Color32::WHITE } else if active { p.accent_cyan } else { p.text_secondary };
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                seg.expand(1.0),
+                15,
+                Stroke::new(1.5, p.violet),
+                StrokeKind::Outside,
+            );
+        }
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let fg = if active { Color32::WHITE } else { p.text_secondary };
         paint_theme_icon(ui.painter(), seg.center(), item, fg, fill);
-        if response.clicked() && !active { *mode = item; changed = true; }
+        if response.clicked() && !active {
+            *mode = item;
+            changed = true;
+        }
     }
     changed
 }
 
-/// One cell within the shared KPI card. Keep all data visible via hover for narrow layouts.
-pub fn kpi_cell(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, value_color: Color32, subtitle: &str) {
+pub enum MetricIcon {
+    HitRate(f32),
+    Boost,
+    Requests,
+    Compression,
+    Misses,
+}
+
+pub fn metric_icon(ui: &egui::Ui, p: &Palette, kind: MetricIcon, color: Color32) {
+    let center = ui.min_rect().right_center() - Vec2::new(20.0, 3.0);
+    let painter = ui.painter();
+    let stroke = Stroke::new(2.0, color);
+    let at = |x, y| center + Vec2::new(x, y);
+    let line = |points| painter.add(egui::Shape::line(points, stroke));
+    if !matches!(kind, MetricIcon::HitRate(_)) {
+        painter.circle_filled(center, 18.0, color.gamma_multiply(0.12));
+    }
+    match kind {
+        MetricIcon::HitRate(fraction) => {
+            painter.circle_stroke(center, 15.0, Stroke::new(5.0, p.tint_violet));
+            if fraction > 0.0 {
+                let arc = (0..=48)
+                    .map(|i| {
+                        let angle = TAU * (fraction * i as f32 / 48.0 - 0.25);
+                        center + Vec2::angled(angle) * 15.0
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(arc, Stroke::new(5.0, p.violet)));
+            }
+        }
+        MetricIcon::Boost => {
+            line(vec![
+                at(1., -10.),
+                at(-7., 1.),
+                at(0., 1.),
+                at(-1., 10.),
+                at(7., -1.),
+                at(0., -1.),
+                at(1., -10.),
+            ]);
+        }
+        MetricIcon::Requests => {
+            for sign in [-1., 1.] {
+                line(vec![at(-8. * sign, -4. * sign), at(8. * sign, -4. * sign)]);
+                line(vec![
+                    at(4. * sign, -8. * sign),
+                    at(8. * sign, -4. * sign),
+                    at(4. * sign, 0.),
+                ]);
+            }
+        }
+        MetricIcon::Compression => {
+            for sign in [-1., 1.] {
+                line(vec![at(-7., 9. * sign), at(7., 9. * sign)]);
+                line(vec![at(-5., 5. * sign), at(0., 1. * sign), at(5., 5. * sign)]);
+            }
+        }
+        MetricIcon::Misses => {
+            painter.circle_stroke(center, 9.0, stroke);
+            line(vec![at(-6., 6.), at(6., -6.)]);
+        }
+    }
+}
+
+pub fn kpi_cell(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label: &str,
+    value: &str,
+    value_color: Color32,
+    subtitle: &str,
+) {
     ui.spacing_mut().item_spacing.y = 1.0;
-    ui.add(egui::Label::new(bold_text(label, 11.0, p.text_muted)).truncate()).on_hover_text(label);
-    ui.add(egui::Label::new(heading_text(value, 24.0, value_color)).truncate()).on_hover_text(value);
-    ui.add(egui::Label::new(semibold_text(subtitle, 11.0, p.text_secondary)).truncate()).on_hover_text(subtitle);
+    ui.add(egui::Label::new(bold_text(label, 11.0, p.text_muted)).truncate())
+        .on_hover_text(label);
+    ui.scope(|ui| {
+        ui.set_min_height(ui.fonts(|f| f.row_height(&heading_font(28.0))));
+        ui.set_max_width(ui.available_width() - 43.0);
+        let width = ui
+            .painter()
+            .layout_no_wrap(value.into(), heading_font(28.0), value_color)
+            .size()
+            .x;
+        let size = (28.0 * ui.max_rect().width() / width.max(1.0))
+            .clamp(18.0, 28.0)
+            .floor();
+        ui.add(egui::Label::new(heading_text(value, size, value_color)).truncate())
+            .on_hover_text(value);
+    });
+    ui.add(egui::Label::new(egui::RichText::new(subtitle).size(12.0).color(p.text_secondary)).truncate())
+        .on_hover_text(subtitle);
 }
 
 pub fn progress_bar(ui: &mut egui::Ui, p: &Palette, fraction: f32, fill_color: Color32, height: f32) {
@@ -527,218 +608,118 @@ pub fn progress_bar(ui: &mut egui::Ui, p: &Palette, fraction: f32, fill_color: C
     }
 }
 
-pub fn sparkline_chart(
+/// A shared scale for both latency series. Keep axis text outside the data area.
+pub fn history_chart(
     ui: &mut egui::Ui,
     p: &Palette,
-    values: &VecDeque<f32>,
-    max_override: Option<f32>,
-    stroke_color: Color32,
+    primary: &VecDeque<f32>,
+    color: Color32,
+    comparison: Option<(&VecDeque<f32>, Color32)>,
     height: f32,
-    unit: &str,
 ) {
-    let width = ui.available_width().max(80.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
     let painter = ui.painter();
-
-    painter.rect_filled(rect, CornerRadius::same(12), p.bg_input);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(12),
-        Stroke::new(1.0, p.border_subtle),
-        StrokeKind::Inside,
-    );
-
-    let plot = Rect::from_min_max(
-        Pos2::new(rect.left() + 12.0, rect.top() + 14.0),
-        Pos2::new(rect.right() - 12.0, rect.bottom() - 14.0),
-    );
-
-    let grid_col = if p.is_dark {
-        Color32::from_rgba_unmultiplied(148, 163, 184, 28)
-    } else {
-        Color32::from_rgba_unmultiplied(100, 116, 139, 36)
-    };
-    for i in 0..=2 {
-        let t = i as f32 / 2.0;
-        let y = plot.top() + plot.height() * t;
-        painter.line_segment(
-            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
-            Stroke::new(1.0, grid_col),
-        );
-    }
-
-    if values.len() < 2 {
+    if primary.len() < 2 {
         painter.text(
-            plot.center(),
+            rect.center(),
             egui::Align2::CENTER_CENTER,
-            "Collecting telemetry...",
-            FontId::proportional(13.0),
+            "Collecting telemetry…",
+            bold_font(13.0),
             p.text_muted,
         );
         return;
     }
-
-    let max_val = max_override.unwrap_or_else(|| {
-        values.iter().copied().fold(1.0f32, f32::max).max(1.0) * 1.15
-    });
-
-    let n = values.len();
-    let pts: Vec<Pos2> = values
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            let x = plot.left() + plot.width() * (i as f32 / (n - 1) as f32);
-            let norm = (v / max_val).clamp(0.0, 1.0);
-            let y = plot.bottom() - plot.height() * norm;
-            Pos2::new(x, y)
-        })
-        .collect();
-
-    let fill_col = Color32::from_rgba_unmultiplied(
-        stroke_color.r(),
-        stroke_color.g(),
-        stroke_color.b(),
-        if p.is_dark { 34 } else { 28 },
-    );
-    let mut mesh = egui::Mesh::default();
-    for i in 0..pts.len() - 1 {
-        let p0 = pts[i];
-        let p1 = pts[i + 1];
-        let base_idx = mesh.vertices.len() as u32;
-        mesh.colored_vertex(p0, fill_col);
-        mesh.colored_vertex(p1, fill_col);
-        mesh.colored_vertex(
-            Pos2::new(p1.x, plot.bottom()),
-            Color32::from_rgba_unmultiplied(stroke_color.r(), stroke_color.g(), stroke_color.b(), 3),
-        );
-        mesh.colored_vertex(
-            Pos2::new(p0.x, plot.bottom()),
-            Color32::from_rgba_unmultiplied(stroke_color.r(), stroke_color.g(), stroke_color.b(), 3),
-        );
-        mesh.add_triangle(base_idx, base_idx + 1, base_idx + 2);
-        mesh.add_triangle(base_idx, base_idx + 2, base_idx + 3);
-    }
-    painter.add(egui::Shape::mesh(mesh));
-    let last_pt = pts.last().copied();
-    painter.add(egui::Shape::line(pts, Stroke::new(2.4, stroke_color)));
-
-    if let Some(last) = last_pt {
-        painter.circle_filled(last, 4.0, stroke_color);
-        painter.circle_stroke(
-            last,
-            6.5,
-            Stroke::new(
-                1.5,
-                Color32::from_rgba_unmultiplied(
-                    stroke_color.r(),
-                    stroke_color.g(),
-                    stroke_color.b(),
-                    90,
-                ),
-            ),
-        );
-    }
-
-    painter.text(
-        snap_pos(ui, Pos2::new(plot.left(), plot.top() - 4.0)),
-        egui::Align2::LEFT_TOP,
-        format!("{:.0}{}", max_val, unit),
-        bold_font(12.0),
-        p.text_muted,
-    );
-}
-
-pub fn dual_sparkline_chart(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    series_a: &VecDeque<f32>,
-    color_a: Color32,
-    series_b: &VecDeque<f32>,
-    color_b: Color32,
-    height: f32,
-    unit: &str,
-) {
-    let width = ui.available_width().max(80.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let painter = ui.painter();
-
-    painter.rect_filled(rect, CornerRadius::same(12), p.bg_input);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(12),
-        Stroke::new(1.0, p.border_subtle),
-        StrokeKind::Inside,
-    );
-
-    let plot = Rect::from_min_max(
-        Pos2::new(rect.left() + 12.0, rect.top() + 14.0),
-        Pos2::new(rect.right() - 12.0, rect.bottom() - 14.0),
-    );
-
-    let grid_col = if p.is_dark {
-        Color32::from_rgba_unmultiplied(148, 163, 184, 28)
+    let peak = if let Some((other, _)) = comparison {
+        let max = primary.iter().chain(other).copied().fold(1.0, f32::max);
+        let step = 10_f32.powf(max.log10().floor());
+        (max / step).ceil() * step
     } else {
-        Color32::from_rgba_unmultiplied(100, 116, 139, 36)
+        100.0
     };
-    for i in 0..=2 {
-        let t = i as f32 / 2.0;
-        let y = plot.top() + plot.height() * t;
-        painter.line_segment(
-            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
-            Stroke::new(1.0, grid_col),
-        );
-    }
-
-    if series_a.len() < 2 && series_b.len() < 2 {
-        painter.text(
-            plot.center(),
-            egui::Align2::CENTER_CENTER,
-            "Collecting telemetry...",
-            FontId::proportional(13.0),
-            p.text_muted,
-        );
-        return;
-    }
-
-    let max_val = series_a
-        .iter()
-        .chain(series_b.iter())
-        .copied()
-        .fold(10.0f32, f32::max)
-        * 1.2;
-
-    let draw_series = |vals: &VecDeque<f32>, col: Color32| {
-        if vals.len() < 2 {
-            return;
+    let format_value = |v: f32| {
+        if comparison.is_none() {
+            format!("{v:.1}%")
+        } else if v >= 1000.0 {
+            format!("{:.1} ms", v / 1000.0)
+        } else {
+            format!("{v:.0} µs")
         }
-        let n = vals.len();
-        let pts: Vec<Pos2> = vals
+    };
+    let plot = Rect::from_min_max(
+        rect.min + Vec2::new(4.0, 10.0),
+        rect.max - Vec2::new(if comparison.is_some() { 68.0 } else { 45.0 }, 9.0),
+    );
+    for i in 0..=2 {
+        let t = i as f32 * 0.5;
+        let y = plot.bottom() - t * plot.height();
+        painter.hline(plot.x_range(), y, Stroke::new(1.0, p.border_subtle));
+        let label = if comparison.is_none() {
+            format!("{:.0}%", t * peak)
+        } else {
+            format_value(t * peak)
+        };
+        painter.text(
+            Pos2::new(rect.right(), y),
+            egui::Align2::RIGHT_CENTER,
+            label,
+            bold_font(11.0),
+            p.text_muted,
+        );
+    }
+
+    let hover = response
+        .hover_pos()
+        .filter(|pos| plot.contains(*pos))
+        .map(|pos| (pos.x - plot.left()) / plot.width());
+    let draw = |values: &VecDeque<f32>, stroke: Color32, fill: bool| {
+        if values.len() < 2 {
+            return None;
+        }
+        let last = values.len() - 1;
+        let points: Vec<_> = values
             .iter()
             .enumerate()
-            .map(|(i, &v)| {
-                let x = plot.left() + plot.width() * (i as f32 / (n - 1) as f32);
-                let norm = (v / max_val).clamp(0.0, 1.0);
-                let y = plot.bottom() - plot.height() * norm;
-                Pos2::new(x, y)
+            .map(|(i, v)| {
+                Pos2::new(
+                    plot.left() + plot.width() * i as f32 / last as f32,
+                    plot.bottom() - plot.height() * (v / peak).clamp(0.0, 1.0),
+                )
             })
             .collect();
-        let last_pt = pts.last().copied();
-        painter.add(egui::Shape::line(pts, Stroke::new(2.4, col)));
-        if let Some(last) = last_pt {
-            painter.circle_filled(last, 3.5, col);
+        if fill {
+            let mut mesh = egui::Mesh::default();
+            for (i, &point) in points.iter().enumerate() {
+                mesh.colored_vertex(point, stroke.gamma_multiply(0.26));
+                mesh.colored_vertex(Pos2::new(point.x, plot.bottom()), Color32::TRANSPARENT);
+                if i > 0 {
+                    let k = 2 * i as u32;
+                    mesh.add_triangle(k - 2, k - 1, k);
+                    mesh.add_triangle(k, k - 1, k + 1);
+                }
+            }
+            painter.add(egui::Shape::mesh(mesh));
         }
+        let index = hover
+            .map_or(last, |t| (t * last as f32).round() as usize)
+            .min(last);
+        let point = points[index];
+        painter.add(egui::Shape::line(points, Stroke::new(2.2, stroke)));
+        if hover.is_some() && fill {
+            painter.vline(point.x, plot.y_range(), Stroke::new(1.0, p.text_muted));
+        }
+        painter.circle(point, 4.0, stroke, Stroke::new(1.5, p.bg_card));
+        hover.map(|_| format_value(values[index]))
     };
-
-    draw_series(series_a, color_a);
-    draw_series(series_b, color_b);
-
-    painter.text(
-        snap_pos(ui, Pos2::new(plot.left(), plot.top() - 4.0)),
-        egui::Align2::LEFT_TOP,
-        format!("{:.0} {}", max_val, unit),
-        bold_font(12.0),
-        p.text_muted,
-    );
+    let first = draw(primary, color, true);
+    let second = comparison.and_then(|(values, col)| draw(values, col, false));
+    if let (Some(_), Some(value)) = (hover, first) {
+        let text = match second {
+            Some(other) => format!("HDD  {value}    L1  {other}"),
+            None if comparison.is_some() => format!("HDD  {value}"),
+            None => format!("Hit rate  {value}"),
+        };
+        response.on_hover_text_at_pointer(text);
+    }
 }
 
 pub fn paint_spinner(ui: &mut egui::Ui, radius: f32, color: Color32) {
@@ -769,16 +750,16 @@ pub fn paint_spinner(ui: &mut egui::Ui, radius: f32, color: Color32) {
     painter.add(egui::Shape::line(pts, Stroke::new(3.5, color)));
 }
 
-pub fn paint_prism_icon(painter: &egui::Painter, rect: Rect, p: &Palette) {
+pub fn paint_prism_icon(painter: &egui::Painter, rect: Rect) {
     let cx = rect.center().x;
     let cy = rect.center().y;
     let w = rect.width() * 0.40;
     let h = rect.height() * 0.14;
 
     let layers = [
-        (cy + rect.height() * 0.19, p.text_muted),
-        (cy, p.accent_cyan),
-        (cy - rect.height() * 0.19, p.emerald),
+        (cy + rect.height() * 0.19, Color32::from_rgb(110, 213, 253)),
+        (cy, Color32::from_rgb(184, 175, 255)),
+        (cy - rect.height() * 0.19, Color32::WHITE),
     ];
 
     for (ly, color) in layers {
@@ -791,7 +772,7 @@ pub fn paint_prism_icon(painter: &egui::Painter, rect: Rect, p: &Palette) {
         painter.add(egui::Shape::convex_polygon(
             pts,
             color,
-            Stroke::new(0.8, p.bg_sidebar),
+            Stroke::new(0.8, Color32::from_rgb(93, 73, 210)),
         ));
     }
 }
@@ -810,8 +791,8 @@ pub fn paint_nav_icon(painter: &egui::Painter, rect: Rect, kind: NavIconKind, co
     let c = rect.center();
     match kind {
         NavIconKind::Overview => {
-            let s = 5.5;
-            let gap = 1.8;
+            let s = 6.6;
+            let gap = 2.0;
             for dx in [-1.0, 1.0] {
                 for dy in [-1.0, 1.0] {
                     let rx = c.x + dx * (s * 0.5 + gap * 0.5);
@@ -822,10 +803,10 @@ pub fn paint_nav_icon(painter: &egui::Painter, rect: Rect, kind: NavIconKind, co
             }
         }
         NavIconKind::Storage => {
-            for dy in [-5.0f32, 0.0, 5.0] {
-                let l = Pos2::new(c.x - 6.5, c.y + dy);
-                let r = Pos2::new(c.x + 6.5, c.y + dy);
-                painter.line_segment([l, r], Stroke::new(2.0, color));
+            for dy in [-4.0, 4.0] {
+                let body = Rect::from_center_size(c + Vec2::new(0.0, dy), Vec2::new(16.0, 6.5));
+                painter.rect_stroke(body, 2, Stroke::new(1.5, color), StrokeKind::Inside);
+                painter.circle_filled(body.center() + Vec2::new(4.0, 0.0), 1.0, color);
             }
         }
         NavIconKind::Volumes => {
@@ -875,13 +856,13 @@ pub fn primary_button_enabled<'a>(p: &Palette, text: &str, enabled: bool) -> egu
         egui::Button::new(bold_text(text, 14.0, Color32::WHITE))
             .fill(p.accent_blue)
             .stroke(Stroke::new(1.0, p.accent_blue_hover))
-            .corner_radius(CornerRadius::same(18))
+            .corner_radius(CornerRadius::same(16))
             .min_size(Vec2::new(0.0, 34.0))
     } else {
         egui::Button::new(bold_text(text, 14.0, p.text_muted))
             .fill(p.bg_card_subtle)
             .stroke(Stroke::new(1.0, p.border_subtle))
-            .corner_radius(CornerRadius::same(18))
+            .corner_radius(CornerRadius::same(16))
             .min_size(Vec2::new(0.0, 34.0))
     }
 }
@@ -895,13 +876,13 @@ pub fn secondary_button_enabled<'a>(p: &Palette, text: &str, enabled: bool) -> e
         egui::Button::new(bold_text(text, 14.0, p.text_primary))
             .fill(p.bg_card_subtle)
             .stroke(Stroke::new(1.0, p.border_strong))
-            .corner_radius(CornerRadius::same(18))
+            .corner_radius(CornerRadius::same(16))
             .min_size(Vec2::new(0.0, 34.0))
     } else {
         egui::Button::new(bold_text(text, 14.0, p.text_muted))
             .fill(p.bg_input)
             .stroke(Stroke::new(1.0, p.border_subtle))
-            .corner_radius(CornerRadius::same(18))
+            .corner_radius(CornerRadius::same(16))
             .min_size(Vec2::new(0.0, 34.0))
     }
 }
@@ -937,10 +918,10 @@ pub fn danger_outline_button_enabled<'a>(
     }
 }
 
-pub fn danger_button<'a>(p: &Palette, text: &str) -> egui::Button<'a> {
+pub fn danger_button<'a>(_p: &Palette, text: &str) -> egui::Button<'a> {
     egui::Button::new(bold_text(text, 14.0, Color32::WHITE))
-        .fill(p.coral)
-        .stroke(Stroke::new(1.0, p.coral))
+        .fill(Color32::from_rgb(183, 34, 65))
+        .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(18))
         .min_size(Vec2::new(0.0, 34.0))
 }
@@ -957,7 +938,10 @@ pub fn toggle_switch(ui: &mut egui::Ui, p: &Palette, on: &mut bool) -> egui::Res
     }
 
     let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
-    let bg = if *on { p.emerald } else { p.border_strong };
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect.expand(2.0), 15, Stroke::new(1.5, p.violet), StrokeKind::Outside);
+    }
+    let bg = if *on { p.accent_blue } else { p.text_muted };
     ui.painter().rect_filled(
         rect,
         CornerRadius::same(13),
@@ -970,7 +954,11 @@ pub fn toggle_switch(ui: &mut egui::Ui, p: &Palette, on: &mut bool) -> egui::Res
 }
 
 pub fn format_count(n: u64) -> String {
-    if n >= 1_000_000 {
+    if n >= 1_000_000_000_000 {
+        format!("{:.2}T", n as f64 / 1_000_000_000_000.0)
+    } else if n >= 1_000_000_000 {
+        format!("{:.2}B", n as f64 / 1_000_000_000.0)
+    } else if n >= 1_000_000 {
         format!("{:.2}M", n as f64 / 1_000_000.0)
     } else if n >= 10_000 {
         format!("{:.1}K", n as f64 / 1_000.0)
@@ -987,7 +975,7 @@ pub fn format_count(n: u64) -> String {
     }
 }
 
-/// Procedural 64x64 RGBA icon: rounded dark obsidian badge with 3-tier prism emblem.
+/// Procedural 64x64 RGBA icon: rounded indigo badge with 3-tier prism emblem.
 pub fn create_app_icon() -> egui::IconData {
     let size: usize = 64;
     let mut rgba = vec![0u8; size * size * 4];
@@ -1035,9 +1023,9 @@ pub fn create_app_icon() -> egui::IconData {
                 let grad = ((y as f32) / 63.0).clamp(0.0, 1.0);
                 blend(
                     pixel,
-                    14.0 + grad * 5.0,
-                    21.0 + grad * 7.0,
-                    37.0 + grad * 10.0,
+                    110.0 - grad * 42.0,
+                    86.0 - grad * 34.0,
+                    233.0 - grad * 50.0,
                     alpha,
                 );
 
@@ -1055,15 +1043,15 @@ pub fn create_app_icon() -> egui::IconData {
 
             let d_hdd = sd_diamond(px, py - 11.5, 20.0, 7.2);
             if d_hdd < 1.0 {
-                blend(pixel, 100.0, 116.0, 139.0, (0.5 - d_hdd).clamp(0.0, 1.0));
+                blend(pixel, 110.0, 213.0, 253.0, (0.5 - d_hdd).clamp(0.0, 1.0));
             }
             let d_l2 = sd_diamond(px, py, 20.0, 7.2);
             if d_l2 < 1.0 {
-                blend(pixel, 56.0, 189.0, 248.0, (0.5 - d_l2).clamp(0.0, 1.0));
+                blend(pixel, 184.0, 175.0, 255.0, (0.5 - d_l2).clamp(0.0, 1.0));
             }
             let d_l1 = sd_diamond(px, py + 11.5, 20.0, 7.2);
             if d_l1 < 1.0 {
-                blend(pixel, 52.0, 211.0, 153.0, (0.5 - d_l1).clamp(0.0, 1.0));
+                blend(pixel, 255.0, 255.0, 255.0, (0.5 - d_l1).clamp(0.0, 1.0));
             }
         }
     }
