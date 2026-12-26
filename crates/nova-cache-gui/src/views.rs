@@ -61,7 +61,10 @@ pub fn render_app(
                 ui.add_space(12.0);
             }
 
-            if !app.system_mode.test_mode {
+            let showing_full_setup = !snapshot.connected
+                && !app.system_mode.test_mode
+                && app.active_tab == NavTab::Overview;
+            if !app.system_mode.test_mode && !showing_full_setup {
                 render_test_mode_banner(app, ui, p);
                 ui.add_space(14.0);
             }
@@ -174,6 +177,8 @@ fn render_top_bar(app: &mut NovaCacheApp, ctx: &egui::Context, p: &Palette, snap
                         };
                         theme::status_pill(ui, p, &l2_label, l2_dot, l2_bg);
                         theme::status_pill(ui, p, "Service Online", p.emerald, p.tint_emerald);
+                    } else if !app.system_mode.test_mode {
+                        theme::status_pill(ui, p, "Setup Required", p.amber, p.tint_amber);
                     } else {
                         if ui.add(theme::primary_button(p, "Start Service")).clicked() {
                             let _ = app.command_tx.send(IpcCommand::RetryLaunchService);
@@ -343,6 +348,10 @@ fn render_overview(
     snap: &UiSnapshot,
 ) {
     if !snap.connected {
+        if !app.system_mode.test_mode {
+            render_startup_setup_screen(app, ui, p);
+            return;
+        }
         let top_pad = ((ui.available_height() - 340.0) * 0.38).max(28.0);
         ui.add_space(top_pad);
         ui.vertical_centered(|ui| {
@@ -1799,6 +1808,289 @@ fn render_diagnostics(
     }
 }
 
+fn render_startup_setup_screen(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette) {
+    ui.add_space(6.0);
+    ui.label(theme::heading_text(
+        "System Setup Required",
+        22.0,
+        p.text_primary,
+    ));
+    ui.label(theme::semibold_text(
+        "Nova Cache loads a self-signed kernel minifilter (Novacache.sys) and needs Windows Test Mode.",
+        13.5,
+        p.text_secondary,
+    ));
+    ui.add_space(10.0);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let (sb_txt, sb_col) = if app.system_mode.secure_boot {
+            ("Enabled (Change in BIOS)", p.coral)
+        } else {
+            ("Disabled (Ready)", p.emerald)
+        };
+        kv_chip(ui, p, "Step 1 · Secure Boot", sb_txt, sb_col);
+
+        let (tm_txt, tm_col) = if app.test_mode_pending_reboot {
+            ("Configured — Restart Pending", p.accent_cyan)
+        } else if app.system_mode.secure_boot {
+            ("Blocked by Secure Boot", p.text_muted)
+        } else {
+            ("Ready to Enable", p.amber)
+        };
+        kv_chip(ui, p, "Step 2 · Test Mode", tm_txt, tm_col);
+
+        if app.system_mode.hvci_enabled {
+            kv_chip(ui, p, "Memory Integrity (HVCI)", "Enabled (Advisory)", p.amber);
+        }
+    });
+
+    ui.add_space(12.0);
+
+    if app.system_mode.secure_boot {
+        theme::warning_card_frame(p, p.coral).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(theme::bold_text(
+                "Step 1: Disable UEFI Secure Boot in BIOS / UEFI",
+                17.0,
+                p.text_primary,
+            ));
+            ui.add_space(4.0);
+            ui.label(theme::semibold_text(
+                "Software cannot disable Secure Boot automatically. Follow these steps once in BIOS/UEFI, then return to Windows:",
+                13.0,
+                p.text_secondary,
+            ));
+            ui.add_space(8.0);
+            for step in [
+                "1. Restart into BIOS/UEFI firmware setup (use the button below, or restart manually and press Del, F2, F10, or F12 during boot).",
+                "2. Open Security or Boot → Secure Boot → set to Disabled (on some motherboards also set OS Type to Other OS).",
+                "3. Press F10 (Save & Exit) to boot back into Windows. Nova Cache will reopen automatically for Step 2.",
+            ] {
+                ui.label(theme::semibold_text(step, 13.0, p.text_primary));
+                ui.add_space(4.0);
+            }
+            ui.add_space(4.0);
+            ui.label(theme::semibold_text(
+                "Note: If BitLocker is enabled on your Windows drive, back up your recovery key before changing Secure Boot.",
+                12.5,
+                p.text_muted,
+            ));
+            ui.add_space(8.0);
+            ui.label(theme::bold_text(
+                "Clicking 'Reboot into BIOS / UEFI Setup' will automatically restart your PC into firmware settings in 5 seconds. Save all open work first.",
+                13.0,
+                p.amber,
+            ));
+            ui.add_space(10.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if ui
+                    .add_enabled(
+                        !app.sys_action_busy,
+                        theme::primary_button_enabled(
+                            p,
+                            "Reboot into BIOS / UEFI Setup",
+                            !app.sys_action_busy,
+                        ),
+                    )
+                    .clicked()
+                {
+                    app.confirm_test_mode_action = Some(TestModeAction::RebootToBios);
+                }
+                if ui.add(theme::secondary_button(p, "Re-check System")).clicked() {
+                    app.system_mode = crate::system_mode::query_system_driver_mode();
+                }
+            });
+
+            if app.confirm_test_mode_action == Some(TestModeAction::RebootToBios) {
+                ui.add_space(8.0);
+                theme::subtle_card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(theme::bold_text(
+                        "Your PC will automatically restart directly into BIOS/UEFI setup in 5 seconds. Save all open work first.",
+                        13.0,
+                        p.coral,
+                    ));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui
+                            .add_enabled(
+                                !app.sys_action_busy,
+                                theme::primary_button_enabled(
+                                    p,
+                                    "Confirm & Reboot to BIOS (5s)",
+                                    !app.sys_action_busy,
+                                ),
+                            )
+                            .clicked()
+                        {
+                            match crate::system_mode::request_reboot_to_bios(
+                                app.sys_action_tx.clone(),
+                            ) {
+                                Ok(()) => {
+                                    app.sys_action_busy = true;
+                                    app.show_toast(
+                                        "Requesting administrator approval (UAC)...",
+                                        false,
+                                    );
+                                }
+                                Err(e) => app.show_toast(e, true),
+                            }
+                            app.confirm_test_mode_action = None;
+                        }
+                        if ui.add(theme::secondary_button(p, "Cancel")).clicked() {
+                            app.confirm_test_mode_action = None;
+                        }
+                    });
+                });
+            }
+        });
+    } else {
+        theme::warning_card_frame(p, p.amber).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(theme::bold_text(
+                "Enable Windows Test Mode",
+                17.0,
+                p.text_primary,
+            ));
+            ui.add_space(4.0);
+            ui.label(theme::semibold_text(
+                "Secure Boot is disabled. Nova Cache can automatically trust its signing certificate, enable Windows Test Mode (bcdedit /set testsigning on), and reopen itself after restart.",
+                13.0,
+                p.text_secondary,
+            ));
+            ui.add_space(8.0);
+            ui.label(theme::bold_text(
+                "Automatic PC restart: Enabling Test Mode requires restarting Windows. After you confirm, your PC will restart automatically in 5 seconds — save all open work first.",
+                13.0,
+                p.amber,
+            ));
+
+            if app.test_mode_pending_reboot {
+                ui.add_space(6.0);
+                ui.label(theme::bold_text(
+                    "Test Mode has been written to BCD. Restart your PC now to finish activation.",
+                    13.0,
+                    p.accent_cyan,
+                ));
+            }
+            if app.system_mode.hvci_enabled {
+                ui.add_space(6.0);
+                ui.label(theme::semibold_text(
+                    "Advisory: Memory Integrity (HVCI) is enabled. If the driver still fails to load after entering Test Mode, turn off Memory Integrity in Windows Security → Device Security → Core Isolation.",
+                    12.5,
+                    p.amber,
+                ));
+            }
+            ui.add_space(10.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if ui
+                    .add_enabled(
+                        !app.sys_action_busy,
+                        theme::primary_button_enabled(
+                            p,
+                            "Enable Test Mode & Restart PC",
+                            !app.sys_action_busy,
+                        ),
+                    )
+                    .clicked()
+                {
+                    app.confirm_test_mode_action = Some(TestModeAction::EnableAndReboot);
+                }
+                if ui.add(theme::secondary_button(p, "Re-check System")).clicked() {
+                    app.system_mode = crate::system_mode::query_system_driver_mode();
+                }
+                if ui
+                    .add(theme::secondary_button(p, "Start Service Anyway"))
+                    .clicked()
+                {
+                    let _ = app.command_tx.send(IpcCommand::RetryLaunchService);
+                    app.show_toast("Launching elevated service...", false);
+                }
+            });
+
+            if app.confirm_test_mode_action == Some(TestModeAction::EnableAndReboot) {
+                ui.add_space(8.0);
+                theme::subtle_card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(theme::bold_text(
+                        "Your PC will restart automatically in 5 seconds to enter Windows Test Mode. Save all open work first.",
+                        13.0,
+                        p.amber,
+                    ));
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui
+                            .add_enabled(
+                                !app.sys_action_busy,
+                                theme::primary_button_enabled(
+                                    p,
+                                    "Confirm & Restart PC (5s)",
+                                    !app.sys_action_busy,
+                                ),
+                            )
+                            .clicked()
+                        {
+                            match crate::system_mode::request_enable_test_mode(
+                                true,
+                                app.sys_action_tx.clone(),
+                            ) {
+                                Ok(()) => {
+                                    app.sys_action_busy = true;
+                                    app.show_toast(
+                                        "Requesting administrator approval (UAC)...",
+                                        false,
+                                    );
+                                }
+                                Err(e) => app.show_toast(e, true),
+                            }
+                            app.confirm_test_mode_action = None;
+                        }
+                        if ui
+                            .add_enabled(
+                                !app.sys_action_busy,
+                                theme::secondary_button(p, "Enable Only (Restart Later)"),
+                            )
+                            .clicked()
+                        {
+                            match crate::system_mode::request_enable_test_mode(
+                                false,
+                                app.sys_action_tx.clone(),
+                            ) {
+                                Ok(()) => {
+                                    app.sys_action_busy = true;
+                                    app.show_toast(
+                                        "Requesting administrator approval (UAC)...",
+                                        false,
+                                    );
+                                }
+                                Err(e) => app.show_toast(e, true),
+                            }
+                            app.confirm_test_mode_action = None;
+                        }
+                        if ui.add(theme::secondary_button(p, "Cancel")).clicked() {
+                            app.confirm_test_mode_action = None;
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    ui.add_space(10.0);
+    ui.label(theme::semibold_text(
+        "Note: Kernel anti-cheats (Vanguard, FACEIT, EAAC, etc.) block Test Mode. You can turn Test Mode off anytime in Settings.",
+        12.0,
+        p.text_muted,
+    ));
+}
+
 fn render_test_mode_banner(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette) {
     let accent = if app.system_mode.secure_boot {
         p.coral
@@ -1815,28 +2107,42 @@ fn render_test_mode_banner(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palett
                     p.text_primary,
                 ));
                 ui.add_space(2.0);
-                ui.label(theme::semibold_text(
-                    "Restart Windows into Test Mode to load the Nova Cache kernel driver. Test Mode persists across reboots until you disable it here or uninstall Nova Cache.",
-                    13.0,
-                    p.text_secondary,
-                ));
                 if app.system_mode.secure_boot {
-                    ui.add_space(4.0);
                     ui.label(theme::bold_text(
-                        "UEFI Secure Boot is enabled — disable Secure Boot in BIOS/UEFI first, otherwise Windows blocks Test Mode.",
+                        "UEFI Secure Boot is enabled — disable Secure Boot in BIOS/UEFI first (Security/Boot → Secure Boot → Disabled), then return to Windows.",
                         12.5,
                         p.coral,
+                    ));
+                } else {
+                    ui.label(theme::semibold_text(
+                        "Nova Cache can enable Test Mode automatically. Your PC will restart automatically in 5 seconds after confirmation.",
+                        13.0,
+                        p.text_secondary,
                     ));
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
+                if app.system_mode.secure_boot {
+                    if ui
+                        .add_enabled(
+                            !app.sys_action_busy,
+                            theme::primary_button_enabled(
+                                p,
+                                "Reboot into BIOS / UEFI Setup",
+                                !app.sys_action_busy,
+                            ),
+                        )
+                        .clicked()
+                    {
+                        app.confirm_test_mode_action = Some(TestModeAction::RebootToBios);
+                    }
+                } else if ui
                     .add_enabled(
-                        !app.system_mode.secure_boot,
+                        !app.sys_action_busy,
                         theme::primary_button_enabled(
                             p,
-                            "Restart Windows in Test Mode",
-                            !app.system_mode.secure_boot,
+                            "Enable Test Mode & Restart PC",
+                            !app.sys_action_busy,
                         ),
                     )
                     .clicked()
@@ -1846,43 +2152,99 @@ fn render_test_mode_banner(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palett
             });
         });
 
-        if app.confirm_test_mode_action == Some(TestModeAction::EnableAndReboot) {
-            ui.add_space(5.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(theme::semibold_text(
-                    "Save your open work before restarting:",
-                    12.5,
-                    p.amber,
-                ));
-                if ui
-                    .add(theme::primary_button(p, "Confirm & Reboot (5s)"))
-                    .clicked()
-                {
-                    match crate::system_mode::request_enable_test_mode(true) {
-                        Ok(()) => {
-                            app.show_toast("Enabling Test Mode and restarting Windows in 5s...", false);
+        match app.confirm_test_mode_action {
+            Some(TestModeAction::RebootToBios) => {
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(theme::semibold_text(
+                        "Your PC will restart automatically into BIOS/UEFI setup in 5 seconds. Save open work:",
+                        12.5,
+                        p.coral,
+                    ));
+                    if ui
+                        .add_enabled(
+                            !app.sys_action_busy,
+                            theme::primary_button_enabled(
+                                p,
+                                "Confirm & Reboot to BIOS (5s)",
+                                !app.sys_action_busy,
+                            ),
+                        )
+                        .clicked()
+                    {
+                        match crate::system_mode::request_reboot_to_bios(app.sys_action_tx.clone())
+                        {
+                            Ok(()) => {
+                                app.sys_action_busy = true;
+                                app.show_toast("Requesting administrator approval (UAC)...", false);
+                            }
+                            Err(e) => app.show_toast(e, true),
                         }
-                        Err(e) => app.show_toast(e, true),
+                        app.confirm_test_mode_action = None;
                     }
-                    app.confirm_test_mode_action = None;
-                }
-                if ui
-                    .add(theme::secondary_button(p, "Enable Without Rebooting"))
-                    .clicked()
-                {
-                    match crate::system_mode::request_enable_test_mode(false) {
-                        Ok(()) => {
-                            app.show_toast("Test Mode enabled in BCD. Reboot when ready.", false);
+                    if ui.add(theme::secondary_button(p, "Cancel")).clicked() {
+                        app.confirm_test_mode_action = None;
+                    }
+                });
+            }
+            Some(TestModeAction::EnableAndReboot) => {
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(theme::semibold_text(
+                        "Your PC will restart automatically in 5 seconds. Save open work:",
+                        12.5,
+                        p.amber,
+                    ));
+                    if ui
+                        .add_enabled(
+                            !app.sys_action_busy,
+                            theme::primary_button_enabled(
+                                p,
+                                "Confirm & Restart PC (5s)",
+                                !app.sys_action_busy,
+                            ),
+                        )
+                        .clicked()
+                    {
+                        match crate::system_mode::request_enable_test_mode(
+                            true,
+                            app.sys_action_tx.clone(),
+                        ) {
+                            Ok(()) => {
+                                app.sys_action_busy = true;
+                                app.show_toast("Requesting administrator approval (UAC)...", false);
+                            }
+                            Err(e) => app.show_toast(e, true),
                         }
-                        Err(e) => app.show_toast(e, true),
+                        app.confirm_test_mode_action = None;
                     }
-                    app.confirm_test_mode_action = None;
-                }
-                if ui.add(theme::secondary_button(p, "Cancel")).clicked() {
-                    app.confirm_test_mode_action = None;
-                }
-            });
+                    if ui
+                        .add_enabled(
+                            !app.sys_action_busy,
+                            theme::secondary_button(p, "Enable Only (Restart Later)"),
+                        )
+                        .clicked()
+                    {
+                        match crate::system_mode::request_enable_test_mode(
+                            false,
+                            app.sys_action_tx.clone(),
+                        ) {
+                            Ok(()) => {
+                                app.sys_action_busy = true;
+                                app.show_toast("Requesting administrator approval (UAC)...", false);
+                            }
+                            Err(e) => app.show_toast(e, true),
+                        }
+                        app.confirm_test_mode_action = None;
+                    }
+                    if ui.add(theme::secondary_button(p, "Cancel")).clicked() {
+                        app.confirm_test_mode_action = None;
+                    }
+                });
+            }
+            _ => {}
         }
     });
 }
@@ -1938,6 +2300,10 @@ fn render_system_driver_mode_card(
                 "External / No"
             };
             kv_chip(ui, p, "Managed by Nova Cache", mg_txt, p.text_secondary);
+
+            if app.system_mode.hvci_enabled {
+                kv_chip(ui, p, "Memory Integrity (HVCI)", "Enabled (Advisory)", p.amber);
+            }
         });
 
         ui.add_space(6.0);
@@ -1946,6 +2312,14 @@ fn render_system_driver_mode_card(
             12.5,
             p.text_muted,
         ));
+        if !app.system_mode.test_mode && app.system_mode.secure_boot {
+            ui.add_space(4.0);
+            ui.label(theme::semibold_text(
+                "To enable Test Mode, first disable Secure Boot in BIOS/UEFI (Security or Boot → Secure Boot → Disabled; press Del, F2, F10, or F12 during startup).",
+                12.5,
+                p.coral,
+            ));
+        }
         ui.add_space(5.0);
 
         ui.horizontal_wrapped(|ui| {
@@ -1962,13 +2336,27 @@ fn render_system_driver_mode_card(
                 app.show_toast("Requesting service startup (UAC)...", false);
             }
             if !app.system_mode.test_mode {
-                if ui
+                if app.system_mode.secure_boot {
+                    if ui
+                        .add_enabled(
+                            !app.sys_action_busy,
+                            theme::primary_button_enabled(
+                                p,
+                                "Reboot into BIOS / UEFI Setup",
+                                !app.sys_action_busy,
+                            ),
+                        )
+                        .clicked()
+                    {
+                        app.confirm_test_mode_action = Some(TestModeAction::RebootToBios);
+                    }
+                } else if ui
                     .add_enabled(
-                        !app.system_mode.secure_boot,
+                        !app.sys_action_busy,
                         theme::primary_button_enabled(
                             p,
-                            "Enable Test Mode & Reboot",
-                            !app.system_mode.secure_boot,
+                            "Enable Test Mode & Restart PC",
+                            !app.sys_action_busy,
                         ),
                     )
                     .clicked()
@@ -1977,17 +2365,23 @@ fn render_system_driver_mode_card(
                 }
             } else {
                 if ui
-                    .add(theme::secondary_button(p, "Disable Test Mode & Reboot"))
+                    .add_enabled(
+                        !app.sys_action_busy,
+                        theme::secondary_button(p, "Disable Test Mode & Reboot"),
+                    )
                     .clicked()
                 {
                     app.confirm_test_mode_action = Some(TestModeAction::DisableAndReboot);
                 }
                 if ui
-                    .add(theme::danger_outline_button_enabled(
-                        p,
-                        "Uninstall Driver & Restore Normal Mode",
-                        true,
-                    ))
+                    .add_enabled(
+                        !app.sys_action_busy,
+                        theme::danger_outline_button_enabled(
+                            p,
+                            "Uninstall Driver & Restore Normal Mode",
+                            !app.sys_action_busy,
+                        ),
+                    )
                     .clicked()
                 {
                     app.confirm_test_mode_action = Some(TestModeAction::Uninstall);
@@ -2020,33 +2414,103 @@ fn render_system_driver_mode_card(
                     });
                 });
             }
-            Some(TestModeAction::DisableAndReboot) => {
+            Some(TestModeAction::RebootToBios) => {
                 ui.add_space(5.0);
-                theme::warning_card_frame(p, p.amber).show(ui, |ui| {
+                theme::warning_card_frame(p, p.coral).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(theme::semibold_text(
-                        "Disable Windows Test Mode and restart? The Nova Cache driver will stop loading until Test Mode is re-enabled.",
+                        "Your PC will restart automatically directly into BIOS/UEFI setup in 5 seconds. Save all open work first.",
                         13.0,
                         p.text_primary,
                     ));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .add(theme::primary_button(p, "Confirm & Reboot (5s)"))
+                            .add_enabled(
+                                !app.sys_action_busy,
+                                theme::primary_button_enabled(
+                                    p,
+                                    "Confirm & Reboot to BIOS (5s)",
+                                    !app.sys_action_busy,
+                                ),
+                            )
                             .clicked()
                         {
-                            match crate::system_mode::request_disable_test_mode(true) {
-                                Ok(()) => app.show_toast("Disabling Test Mode and restarting in 5s...", false),
+                            match crate::system_mode::request_reboot_to_bios(
+                                app.sys_action_tx.clone(),
+                            ) {
+                                Ok(()) => {
+                                    app.sys_action_busy = true;
+                                    app.show_toast(
+                                        "Requesting administrator approval (UAC)...",
+                                        false,
+                                    );
+                                }
+                                Err(e) => app.show_toast(e, true),
+                            }
+                            app.confirm_test_mode_action = None;
+                        }
+                        if ui.add(theme::secondary_button(p, "Cancel")).clicked() {
+                            app.confirm_test_mode_action = None;
+                        }
+                    });
+                });
+            }
+            Some(TestModeAction::DisableAndReboot) => {
+                ui.add_space(5.0);
+                theme::warning_card_frame(p, p.amber).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(theme::semibold_text(
+                        "Disable Windows Test Mode and restart automatically in 5 seconds? The Nova Cache driver will stop loading until Test Mode is re-enabled.",
+                        13.0,
+                        p.text_primary,
+                    ));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !app.sys_action_busy,
+                                theme::primary_button_enabled(
+                                    p,
+                                    "Confirm & Reboot (5s)",
+                                    !app.sys_action_busy,
+                                ),
+                            )
+                            .clicked()
+                        {
+                            match crate::system_mode::request_disable_test_mode(
+                                true,
+                                app.sys_action_tx.clone(),
+                            ) {
+                                Ok(()) => {
+                                    app.sys_action_busy = true;
+                                    app.show_toast(
+                                        "Requesting administrator approval (UAC)...",
+                                        false,
+                                    );
+                                }
                                 Err(e) => app.show_toast(e, true),
                             }
                             app.confirm_test_mode_action = None;
                         }
                         if ui
-                            .add(theme::secondary_button(p, "Disable Without Rebooting"))
+                            .add_enabled(
+                                !app.sys_action_busy,
+                                theme::secondary_button(p, "Disable Without Rebooting"),
+                            )
                             .clicked()
                         {
-                            match crate::system_mode::request_disable_test_mode(false) {
-                                Ok(()) => app.show_toast("Test Mode disabled in BCD.", false),
+                            match crate::system_mode::request_disable_test_mode(
+                                false,
+                                app.sys_action_tx.clone(),
+                            ) {
+                                Ok(()) => {
+                                    app.sys_action_busy = true;
+                                    app.show_toast(
+                                        "Requesting administrator approval (UAC)...",
+                                        false,
+                                    );
+                                }
                                 Err(e) => app.show_toast(e, true),
                             }
                             app.confirm_test_mode_action = None;
@@ -2068,9 +2532,21 @@ fn render_system_driver_mode_card(
                     ));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.add(theme::danger_button(p, "Confirm Uninstall")).clicked() {
-                            match crate::system_mode::request_uninstall() {
-                                Ok(()) => app.show_toast("Uninstalling Nova Cache driver...", false),
+                        if ui
+                            .add_enabled(
+                                !app.sys_action_busy,
+                                theme::danger_button(p, "Confirm Uninstall"),
+                            )
+                            .clicked()
+                        {
+                            match crate::system_mode::request_uninstall(app.sys_action_tx.clone()) {
+                                Ok(()) => {
+                                    app.sys_action_busy = true;
+                                    app.show_toast(
+                                        "Requesting administrator approval (UAC)...",
+                                        false,
+                                    );
+                                }
                                 Err(e) => app.show_toast(e, true),
                             }
                             app.confirm_test_mode_action = None;
@@ -2086,28 +2562,56 @@ fn render_system_driver_mode_card(
                 theme::warning_card_frame(p, p.amber).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(theme::semibold_text(
-                        "Enable persistent Test Mode in BCD and reboot Windows in 5 seconds?",
+                        "Enable persistent Test Mode in BCD and restart your PC automatically in 5 seconds? Save all open work first.",
                         13.0,
                         p.text_primary,
                     ));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .add(theme::primary_button(p, "Confirm & Reboot (5s)"))
+                            .add_enabled(
+                                !app.sys_action_busy,
+                                theme::primary_button_enabled(
+                                    p,
+                                    "Confirm & Restart PC (5s)",
+                                    !app.sys_action_busy,
+                                ),
+                            )
                             .clicked()
                         {
-                            match crate::system_mode::request_enable_test_mode(true) {
-                                Ok(()) => app.show_toast("Enabling Test Mode and restarting in 5s...", false),
+                            match crate::system_mode::request_enable_test_mode(
+                                true,
+                                app.sys_action_tx.clone(),
+                            ) {
+                                Ok(()) => {
+                                    app.sys_action_busy = true;
+                                    app.show_toast(
+                                        "Requesting administrator approval (UAC)...",
+                                        false,
+                                    );
+                                }
                                 Err(e) => app.show_toast(e, true),
                             }
                             app.confirm_test_mode_action = None;
                         }
                         if ui
-                            .add(theme::secondary_button(p, "Enable Without Rebooting"))
+                            .add_enabled(
+                                !app.sys_action_busy,
+                                theme::secondary_button(p, "Enable Only (Restart Later)"),
+                            )
                             .clicked()
                         {
-                            match crate::system_mode::request_enable_test_mode(false) {
-                                Ok(()) => app.show_toast("Test Mode enabled in BCD.", false),
+                            match crate::system_mode::request_enable_test_mode(
+                                false,
+                                app.sys_action_tx.clone(),
+                            ) {
+                                Ok(()) => {
+                                    app.sys_action_busy = true;
+                                    app.show_toast(
+                                        "Requesting administrator approval (UAC)...",
+                                        false,
+                                    );
+                                }
                                 Err(e) => app.show_toast(e, true),
                             }
                             app.confirm_test_mode_action = None;

@@ -49,6 +49,94 @@ fn open_service_log_file() -> std::fs::File {
         .expect("Failed to open log file in temp/ or ProgramData")
 }
 
+#[derive(Clone)]
+struct NonBlockingLogWriter {
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+
+struct LineLogBuffer {
+    buf: Vec<u8>,
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+
+impl std::io::Write for LineLogBuffer {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for LineLogBuffer {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() {
+            let chunk = std::mem::take(&mut self.buf);
+            let _ = self.tx.try_send(chunk);
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for NonBlockingLogWriter {
+    type Writer = LineLogBuffer;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LineLogBuffer {
+            buf: Vec::with_capacity(256),
+            tx: self.tx.clone(),
+        }
+    }
+}
+
+struct LogGuard {
+    tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for LogGuard {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn spawn_non_blocking_logger(file: std::fs::File, capacity: usize) -> (NonBlockingLogWriter, LogGuard) {
+    use std::io::Write;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(capacity);
+    let handle = std::thread::Builder::new()
+        .name("nova-logger".to_string())
+        .spawn(move || {
+            #[cfg(windows)]
+            unsafe {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+            while let Ok(chunk) = rx.recv() {
+                let _ = writer.write_all(&chunk);
+                while let Ok(more) = rx.try_recv() {
+                    let _ = writer.write_all(&more);
+                }
+                let _ = writer.flush();
+            }
+            let _ = writer.flush();
+        })
+        .ok();
+    (
+        NonBlockingLogWriter { tx: tx.clone() },
+        LogGuard {
+            tx: Some(tx),
+            handle,
+        },
+    )
+}
+
 fn load_configured_cached_volumes() -> Vec<char> {
     let config_path = std::env::current_dir()
         .map(|d| d.join("config").join("nova_cache.toml"))
@@ -62,6 +150,27 @@ fn load_configured_cached_volumes() -> Vec<char> {
             .collect();
     }
     Vec::new()
+}
+
+fn parse_arg_value(args: &[String], flag: &str) -> Option<std::path::PathBuf> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|pos| args.get(pos + 1))
+        .map(std::path::PathBuf::from)
+}
+
+fn write_cli_result(result_file: Option<&std::path::Path>, res: &Result<String>) {
+    let Some(path) = result_file else {
+        return;
+    };
+    let payload = match res {
+        Ok(msg) => format!("OK:{}", msg),
+        Err(e) => format!("ERR:{}", e),
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, payload);
 }
 
 #[tokio::main]
@@ -84,33 +193,97 @@ async fn main() -> Result<()> {
     // CLI utility: enable persistent Windows Test Mode in BCD and optionally reboot
     if args.iter().any(|a| a == "--enable-test-mode") {
         let reboot = args.iter().any(|a| a == "--reboot");
-        let resume_gui = args
-            .iter()
-            .position(|a| a == "--resume-gui")
-            .and_then(|pos| args.get(pos + 1))
-            .map(std::path::PathBuf::from);
-        driver_loader::enable_persistent_test_mode(None, resume_gui.as_deref(), reboot)?;
-        println!("Persistent Windows Test Mode enabled.");
-        return Ok(());
+        let resume_gui = parse_arg_value(&args, "--resume-gui");
+        let result_file = parse_arg_value(&args, "--result-file");
+        let res = driver_loader::enable_persistent_test_mode(None, resume_gui.as_deref(), reboot)
+            .map(|()| {
+                if reboot {
+                    "Test Mode enabled. Your PC will restart automatically in 5 seconds."
+                        .to_string()
+                } else {
+                    "Test Mode enabled in BCD. Restart your PC when ready to finish activation."
+                        .to_string()
+                }
+            });
+        write_cli_result(result_file.as_deref(), &res);
+        match res {
+            Ok(msg) => {
+                println!("{}", msg);
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // CLI utility: reboot directly into BIOS/UEFI firmware setup
+    if args.iter().any(|a| a == "--reboot-uefi") {
+        let resume_gui = parse_arg_value(&args, "--resume-gui");
+        let result_file = parse_arg_value(&args, "--result-file");
+        let res = driver_loader::reboot_to_uefi_firmware(resume_gui.as_deref()).map(|()| {
+            "Restarting into BIOS/UEFI setup in 5 seconds. Disable Secure Boot, then Save & Exit."
+                .to_string()
+        });
+        write_cli_result(result_file.as_deref(), &res);
+        match res {
+            Ok(msg) => {
+                println!("{}", msg);
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+        }
     }
 
     // CLI utility: disable Windows Test Mode in BCD and optionally reboot
     if args.iter().any(|a| a == "--disable-test-mode") {
         let reboot = args.iter().any(|a| a == "--reboot");
-        driver_loader::disable_persistent_test_mode(reboot)?;
-        println!("Windows Test Mode disabled.");
-        return Ok(());
+        let result_file = parse_arg_value(&args, "--result-file");
+        let res = driver_loader::disable_persistent_test_mode(reboot).map(|()| {
+            if reboot {
+                "Test Mode disabled. Your PC will restart automatically in 5 seconds.".to_string()
+            } else {
+                "Test Mode disabled in BCD. Restart your PC to return to normal mode.".to_string()
+            }
+        });
+        write_cli_result(result_file.as_deref(), &res);
+        match res {
+            Ok(msg) => {
+                println!("{}", msg);
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+        }
     }
 
     // CLI utility: uninstall minifilter, remove managed cert, and restore boot mode if managed
     if args.iter().any(|a| a == "--uninstall") {
         let reboot = args.iter().any(|a| a == "--reboot");
-        let turned_off = driver_loader::uninstall_nova_cache(reboot)?;
-        println!(
-            "Nova Cache uninstalled. Managed Test Mode disabled: {}",
-            turned_off
-        );
-        return Ok(());
+        let result_file = parse_arg_value(&args, "--result-file");
+        let res = driver_loader::uninstall_nova_cache(reboot).map(|turned_off| {
+            format!(
+                "Nova Cache uninstalled. Managed Test Mode disabled: {}",
+                turned_off
+            )
+        });
+        write_cli_result(result_file.as_deref(), &res);
+        match res {
+            Ok(msg) => {
+                println!("{}", msg);
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+        }
     }
 
     // CLI utility: inspect a drive's media type, filesystem, cluster size & L2 suitability
@@ -139,10 +312,11 @@ async fn main() -> Result<()> {
     }
 
     let log_file = open_service_log_file();
+    let (log_writer, _log_guard) = spawn_non_blocking_logger(log_file, 2048);
     let file_subscriber = FmtSubscriber::builder()
         .with_max_level(Level::INFO)
         .with_ansi(false)
-        .with_writer(std::sync::Mutex::new(log_file))
+        .with_writer(log_writer)
         .finish();
     tracing::subscriber::set_global_default(file_subscriber)
         .expect("setting default subscriber failed");
@@ -196,4 +370,84 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_arg_value_and_write_cli_result() {
+        let args = vec![
+            "nova-cache-service.exe".to_string(),
+            "--reboot-uefi".to_string(),
+            "--resume-gui".to_string(),
+            r"C:\Nova\nova-cache-gui.exe".to_string(),
+            "--result-file".to_string(),
+            r"C:\Temp\res.txt".to_string(),
+        ];
+        assert_eq!(
+            parse_arg_value(&args, "--resume-gui"),
+            Some(std::path::PathBuf::from(r"C:\Nova\nova-cache-gui.exe"))
+        );
+        assert_eq!(
+            parse_arg_value(&args, "--result-file"),
+            Some(std::path::PathBuf::from(r"C:\Temp\res.txt"))
+        );
+        assert_eq!(parse_arg_value(&args, "--missing"), None);
+
+        let dir = std::env::temp_dir().join("nova_svc_cli_result_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let ok_file = dir.join("ok.txt");
+        let err_file = dir.join("err.txt");
+
+        write_cli_result(Some(&ok_file), &Ok("done".to_string()));
+        assert_eq!(std::fs::read_to_string(&ok_file).unwrap(), "OK:done");
+
+        write_cli_result(Some(&err_file), &Err(anyhow::anyhow!("boom")));
+        assert_eq!(std::fs::read_to_string(&err_file).unwrap(), "ERR:boom");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_non_blocking_log_writer_writes_and_never_blocks() {
+        use std::io::Write;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        let dir = std::env::temp_dir().join("nova_nb_logger_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.log");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+
+        let (writer, guard) = spawn_non_blocking_logger(file, 64);
+        {
+            let mut w1 = writer.make_writer();
+            w1.write_all(b"line-one\n").unwrap();
+        }
+        {
+            let mut w2 = writer.make_writer();
+            w2.write_all(b"line-two\n").unwrap();
+        }
+        drop(writer);
+        drop(guard);
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(contents, "line-one\nline-two\n");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Full channel with no consumer must never block
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        let full_writer = NonBlockingLogWriter { tx };
+        for i in 0..32 {
+            let mut w = full_writer.make_writer();
+            writeln!(w, "msg-{}", i).unwrap();
+        }
+    }
 }

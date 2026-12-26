@@ -94,7 +94,7 @@ impl L2Backend {
     }
 
     fn record_read_latency(&self, elapsed_us: u64) {
-        let sample = elapsed_us.clamp(1, 100_000);
+        let sample = elapsed_us.clamp(1, 50_000);
         let prev = self.live_read_latency_us.load(Ordering::Relaxed);
         let next = if prev == 0 {
             sample

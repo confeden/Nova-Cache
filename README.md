@@ -77,14 +77,12 @@ Most disk caches treat a single SSD as a dumb block buffer. Nova Cache combines 
 
 ## Quick Start (Prebuilt Release)
 
-1. Download **`NovaCache-v1.0-Setup.exe`** (recommended zero-telemetry installer) or the portable **`NovaCache-v1.0-win64.zip`** from **[Releases](https://github.com/confeden/Nova-Cache/releases)**.
+1. Download **`NovaCache-v1.1.0-Setup.exe`** (recommended zero-telemetry installer) or the portable **`NovaCache-v1.1.0-win64.zip`** from **[Releases](https://github.com/confeden/Nova-Cache/releases)**.
 2. Run the installer (or extract the ZIP to a permanent folder such as `C:\Program Files\NovaCache`). You can optionally enable auto-start via the installer or later in **Settings → Launch Nova Cache on Windows startup**.
-3. Enable Windows Test Mode (if not already active) in an **Administrator Command Prompt**:
-   ```cmd
-   bcdedit /set testsigning on
-   ```
-   Then **reboot**. *(You can also toggle Test Mode from **Settings → System & Driver Mode**.)*
-4. Launch **`nova-cache-gui.exe`** (it starts `nova-cache-service.exe` and loads the driver automatically).
+3. Launch **`nova-cache-gui.exe`**. Nova Cache checks your boot configuration automatically:
+   - If **UEFI Secure Boot** is enabled, it displays step-by-step BIOS/UEFI instructions and a **Reboot into BIOS / UEFI Setup** button (software cannot turn off Secure Boot automatically).
+   - Once Secure Boot is disabled, click **Enable Test Mode & Restart PC** directly inside Nova Cache — after confirmation, it installs the signing certificate, enables Test Mode in BCD, **automatically restarts your PC in 5 seconds**, and reopens Nova Cache after boot. *(Optional manual alternative: run `bcdedit /set testsigning on` in an Administrator Command Prompt and reboot.)*
+4. Once Test Mode is active, Nova Cache starts `nova-cache-service.exe` and loads the driver automatically.
 5. In the GUI:
    - Open **Storage & Cache** to attach one or more SSDs (avoid placing the L2 cache file on the same HDD you are accelerating).
    - Open **Volumes** to enable caching on your HDD drive(s) — takes effect live with no reboot.

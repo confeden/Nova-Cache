@@ -1,6 +1,6 @@
 [package]
 name = "nova-cache-core"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Core caching engine for Nova Cache — ARC algorithm, block management, memory pool, and SSD tier"
 license-file = "../../LICENSE"

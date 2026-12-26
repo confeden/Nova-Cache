@@ -37,6 +37,7 @@ typedef struct _NOVACACHE_L2_BACKEND {
     volatile ULONG32 MaxInflight;     // Max concurrent kernel L2 reads on this backend (default 16; slow USB = 4)
     volatile ULONG32 EwmaReadUs;      // Live EWMA L2 read latency in microseconds
     volatile LONGLONG BypassUntilTick; // QPC deadline for temporary HDD fallback when backend stalls
+    volatile LONG ConsecutiveSpikes;  // Consecutive >25 ms read spikes before tripping fallback
 } NOVACACHE_L2_BACKEND, *PNOVACACHE_L2_BACKEND;
 
 static NOVACACHE_L2_BACKEND gL2Backends[NOVACACHE_MAX_L2_BACKENDS];
@@ -1281,10 +1282,17 @@ NovacacheRecordL2ReadLatency(
     ULONG32 newEwma = (oldEwma == 0) ? elapsedUs : (ULONG32)(((ULONG64)oldEwma * 7ULL + elapsedUs) / 8ULL);
     InterlockedExchange((volatile LONG *)&b->EwmaReadUs, (LONG)newEwma);
 
-    if (elapsedUs > 15000U || newEwma > 8000U) {
-        LONGLONG deadline = PostTick + (LONGLONG)(freq * 2ULL);
+    if (elapsedUs > 25000U) {
+        LONG spikes = InterlockedIncrement(&b->ConsecutiveSpikes);
+        if (spikes >= 3 || elapsedUs > 100000U || newEwma > 12000U) {
+            LONGLONG deadline = PostTick + (LONGLONG)freq; // 1s temporary HDD fallback
+            InterlockedExchange64(&b->BypassUntilTick, deadline);
+        }
+    } else if (newEwma > 12000U) {
+        LONGLONG deadline = PostTick + (LONGLONG)freq; // 1s temporary HDD fallback
         InterlockedExchange64(&b->BypassUntilTick, deadline);
-    } else if (elapsedUs < 4000U) {
+    } else if (elapsedUs < 8000U) {
+        InterlockedExchange(&b->ConsecutiveSpikes, 0);
         if (InterlockedCompareExchange64(&b->BypassUntilTick, 0, 0) != 0) {
             InterlockedExchange64(&b->BypassUntilTick, 0);
         }
@@ -1415,6 +1423,7 @@ NovacacheAttachL2Backend(
     b->MaxInflight = 16;
     InterlockedExchange((volatile LONG *)&b->EwmaReadUs, 0);
     InterlockedExchange64(&b->BypassUntilTick, 0);
+    InterlockedExchange(&b->ConsecutiveSpikes, 0);
     InterlockedExchange(&b->DetachedByDriver, 0);
     KeMemoryBarrier();
     InterlockedExchange(&b->RefAndState, 0x80000000);
@@ -3461,6 +3470,7 @@ NovacachePortMessage(
                     gL2Backends[bi].MaxBatchChunks = maxBatch;
                     gL2Backends[bi].MaxInflight = maxInflight;
                     InterlockedExchange64(&gL2Backends[bi].BypassUntilTick, 0);
+                    InterlockedExchange(&gL2Backends[bi].ConsecutiveSpikes, 0);
                     if (OutputBufferLength >= sizeof(NOVACACHE_STATS)) {
                         RtlZeroMemory(OutputBuffer, sizeof(NOVACACHE_STATS));
                         if (ReturnOutputBufferLength != NULL) *ReturnOutputBufferLength = sizeof(NOVACACHE_STATS);

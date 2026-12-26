@@ -1,21 +1,64 @@
-use std::ffi::OsStr;
+use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::thread;
 
-use windows::core::{w, PCWSTR};
+use windows::core::{s, w, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
     REG_SZ, REG_VALUE_TYPE,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use crate::ipc_client::{find_project_root, find_service_exe};
+
+#[allow(non_upper_case_globals)]
+const SystemCodeIntegrityInformation: i32 = 103;
+const CODEINTEGRITY_OPTION_TESTSIGN: u32 = 0x02;
+
+#[allow(non_snake_case)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct SYSTEM_CODEINTEGRITY_INFORMATION {
+    Length: u32,
+    CodeIntegrityOptions: u32,
+}
+
+type NtQuerySystemInformationFn = unsafe extern "system" fn(
+    system_information_class: i32,
+    system_information: *mut c_void,
+    system_information_length: u32,
+    return_length: *mut u32,
+) -> i32;
+
+static RESULT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemDriverMode {
     pub test_mode: bool,
     pub secure_boot: bool,
+    pub hvci_enabled: bool,
     pub managed_by_nova: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemActionKind {
+    EnableTestMode { reboot: bool },
+    DisableTestMode { reboot: bool },
+    RebootToBios,
+    Uninstall,
+}
+
+#[derive(Debug, Clone)]
+pub struct SystemActionOutcome {
+    pub kind: SystemActionKind,
+    pub ok: bool,
+    pub message: String,
 }
 
 fn read_hklm_dword(subkey: PCWSTR, value_name: PCWSTR) -> Option<u32> {
@@ -44,7 +87,34 @@ fn read_hklm_dword(subkey: PCWSTR, value_name: PCWSTR) -> Option<u32> {
     }
 }
 
-fn is_test_mode_active() -> bool {
+fn get_code_integrity_options() -> Option<u32> {
+    unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
+        let proc_ptr = GetProcAddress(ntdll, s!("NtQuerySystemInformation"))?;
+        let nt_query_sys_info: NtQuerySystemInformationFn = std::mem::transmute(proc_ptr);
+
+        let mut info = SYSTEM_CODEINTEGRITY_INFORMATION {
+            Length: std::mem::size_of::<SYSTEM_CODEINTEGRITY_INFORMATION>() as u32,
+            CodeIntegrityOptions: 0,
+        };
+        let mut ret_len = 0u32;
+
+        let status = nt_query_sys_info(
+            SystemCodeIntegrityInformation,
+            &mut info as *mut _ as *mut c_void,
+            info.Length,
+            &mut ret_len,
+        );
+
+        if status == 0 {
+            Some(info.CodeIntegrityOptions)
+        } else {
+            None
+        }
+    }
+}
+
+fn is_test_mode_registry() -> bool {
     let mut hkey = HKEY::default();
     unsafe {
         if RegOpenKeyExW(
@@ -92,24 +162,82 @@ fn is_test_mode_active() -> bool {
     }
 }
 
+fn is_test_mode_active() -> bool {
+    if let Some(options) = get_code_integrity_options() {
+        (options & CODEINTEGRITY_OPTION_TESTSIGN) != 0
+    } else {
+        is_test_mode_registry()
+    }
+}
+
 pub fn query_system_driver_mode() -> SystemDriverMode {
     let test_mode = is_test_mode_active();
     let secure_boot = read_hklm_dword(
         w!("SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State"),
         w!("UEFISecureBootEnabled"),
     ) == Some(1);
+    let hvci_enabled = read_hklm_dword(
+        w!("SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity"),
+        w!("Enabled"),
+    ) == Some(1);
     let managed_by_nova =
         read_hklm_dword(w!("SOFTWARE\\NovaCache"), w!("TestModeManaged")) == Some(1);
     SystemDriverMode {
         test_mode,
         secure_boot,
+        hvci_enabled,
         managed_by_nova,
     }
 }
 
-fn launch_service_admin_args(args: &str) -> Result<(), String> {
+fn parse_helper_result(raw: Option<&str>, exit_code: u32, default_ok: &str) -> (bool, String) {
+    if let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(msg) = text.strip_prefix("OK:") {
+            return (true, msg.trim().to_string());
+        }
+        if let Some(msg) = text.strip_prefix("ERR:") {
+            return (false, msg.trim().to_string());
+        }
+        return (exit_code == 0, text.to_string());
+    }
+    if exit_code == 0 {
+        (true, default_ok.to_string())
+    } else {
+        (
+            false,
+            format!("Elevated helper exited with code {}.", exit_code),
+        )
+    }
+}
+
+fn current_gui_exe_arg() -> Option<String> {
+    std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().replace("\\\\?\\", ""))
+}
+
+fn launch_service_admin_args(
+    args: &str,
+    kind: SystemActionKind,
+    default_ok: &str,
+    tx: Sender<SystemActionOutcome>,
+) -> Result<(), String> {
     let svc_path =
         find_service_exe().ok_or_else(|| "nova-cache-service.exe not found.".to_string())?;
+
+    let seq = RESULT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let result_path = std::env::temp_dir().join(format!(
+        "nova_sysmode_{}_{}.txt",
+        std::process::id(),
+        seq
+    ));
+    let result_path_str = result_path.to_string_lossy().replace("\\\\?\\", "");
+    let full_args = format!(
+        "--hidden {} --result-file \"{}\"",
+        args.trim(),
+        result_path_str
+    );
+
     let path_wide: Vec<u16> = OsStr::new(svc_path.to_string_lossy().as_ref())
         .encode_wide()
         .chain(std::iter::once(0))
@@ -118,7 +246,7 @@ fn launch_service_admin_args(args: &str) -> Result<(), String> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let args_wide: Vec<u16> = OsStr::new(args)
+    let args_wide: Vec<u16> = OsStr::new(&full_args)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
@@ -130,46 +258,135 @@ fn launch_service_admin_args(args: &str) -> Result<(), String> {
         .chain(std::iter::once(0))
         .collect();
 
-    unsafe {
-        let result = ShellExecuteW(
-            None,
-            PCWSTR(verb_wide.as_ptr()),
-            PCWSTR(path_wide.as_ptr()),
-            PCWSTR(args_wide.as_ptr()),
-            PCWSTR(dir_wide.as_ptr()),
-            SW_HIDE,
-        );
-        if result.0 as isize > 32 {
-            Ok(())
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb_wide.as_ptr()),
+        lpFile: PCWSTR(path_wide.as_ptr()),
+        lpParameters: PCWSTR(args_wide.as_ptr()),
+        lpDirectory: if work_dir.is_empty() {
+            PCWSTR::null()
         } else {
-            Err("UAC prompt was cancelled or failed to launch elevated service.".to_string())
-        }
+            PCWSTR(dir_wide.as_ptr())
+        },
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+
+    let launched = unsafe { ShellExecuteExW(&mut sei) };
+    if launched.is_err() {
+        let _ = std::fs::remove_file(&result_path);
+        return Err("UAC prompt was cancelled or failed to launch elevated helper.".to_string());
     }
+
+    let raw_handle = sei.hProcess.0 as usize;
+    let default_ok_owned = default_ok.to_string();
+    if raw_handle != 0 {
+        thread::spawn(move || {
+            let h_proc = HANDLE(raw_handle as *mut c_void);
+            let wait = unsafe { WaitForSingleObject(h_proc, 30_000) };
+            let mut exit_code = 1u32;
+            let outcome = if wait == WAIT_OBJECT_0 {
+                unsafe {
+                    let _ = GetExitCodeProcess(h_proc, &mut exit_code);
+                    let _ = CloseHandle(h_proc);
+                }
+                let raw = std::fs::read_to_string(&result_path).ok();
+                let _ = std::fs::remove_file(&result_path);
+                let (ok, message) =
+                    parse_helper_result(raw.as_deref(), exit_code, &default_ok_owned);
+                SystemActionOutcome { kind, ok, message }
+            } else {
+                unsafe {
+                    let _ = CloseHandle(h_proc);
+                }
+                let _ = std::fs::remove_file(&result_path);
+                SystemActionOutcome {
+                    kind,
+                    ok: false,
+                    message: "Timed out waiting for elevated helper to finish.".to_string(),
+                }
+            };
+            let _ = tx.send(outcome);
+        });
+    } else {
+        let _ = std::fs::remove_file(&result_path);
+        let _ = tx.send(SystemActionOutcome {
+            kind,
+            ok: true,
+            message: default_ok_owned,
+        });
+    }
+
+    Ok(())
 }
 
-pub fn request_enable_test_mode(reboot: bool) -> Result<(), String> {
+pub fn request_enable_test_mode(
+    reboot: bool,
+    tx: Sender<SystemActionOutcome>,
+) -> Result<(), String> {
     let mut args = String::from("--enable-test-mode");
-    if let Ok(gui_exe) = std::env::current_exe() {
-        let clean = gui_exe.to_string_lossy().replace("\\\\?\\", "");
+    if let Some(clean) = current_gui_exe_arg() {
         args.push_str(&format!(" --resume-gui \"{}\"", clean));
     }
     if reboot {
         args.push_str(" --reboot");
     }
-    launch_service_admin_args(&args)
+    let default_ok = if reboot {
+        "Test Mode enabled. Your PC will restart automatically in 5 seconds."
+    } else {
+        "Test Mode enabled in BCD. Restart your PC when ready to finish activation."
+    };
+    launch_service_admin_args(
+        &args,
+        SystemActionKind::EnableTestMode { reboot },
+        default_ok,
+        tx,
+    )
 }
 
-pub fn request_disable_test_mode(reboot: bool) -> Result<(), String> {
+pub fn request_reboot_to_bios(tx: Sender<SystemActionOutcome>) -> Result<(), String> {
+    let mut args = String::from("--reboot-uefi");
+    if let Some(clean) = current_gui_exe_arg() {
+        args.push_str(&format!(" --resume-gui \"{}\"", clean));
+    }
+    launch_service_admin_args(
+        &args,
+        SystemActionKind::RebootToBios,
+        "Restarting into BIOS/UEFI setup in 5 seconds. Disable Secure Boot, then Save & Exit.",
+        tx,
+    )
+}
+
+pub fn request_disable_test_mode(
+    reboot: bool,
+    tx: Sender<SystemActionOutcome>,
+) -> Result<(), String> {
     let args = if reboot {
         "--disable-test-mode --reboot"
     } else {
         "--disable-test-mode"
     };
-    launch_service_admin_args(args)
+    let default_ok = if reboot {
+        "Test Mode disabled. Your PC will restart automatically in 5 seconds."
+    } else {
+        "Test Mode disabled in BCD. Restart your PC to return to normal mode."
+    };
+    launch_service_admin_args(
+        args,
+        SystemActionKind::DisableTestMode { reboot },
+        default_ok,
+        tx,
+    )
 }
 
-pub fn request_uninstall() -> Result<(), String> {
-    launch_service_admin_args("--uninstall")
+pub fn request_uninstall(tx: Sender<SystemActionOutcome>) -> Result<(), String> {
+    launch_service_admin_args(
+        "--uninstall",
+        SystemActionKind::Uninstall,
+        "Nova Cache driver uninstalled.",
+        tx,
+    )
 }
 
 pub fn startup_shortcut_path() -> Option<std::path::PathBuf> {
@@ -279,5 +496,38 @@ mod tests {
         set_startup_shortcut_at(&lnk, &target, &dir, false).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_helper_result_variants() {
+        assert_eq!(
+            parse_helper_result(Some("OK:Test Mode enabled.\n"), 0, "default"),
+            (true, "Test Mode enabled.".to_string())
+        );
+        assert_eq!(
+            parse_helper_result(Some("ERR:Secure Boot active"), 1, "default"),
+            (false, "Secure Boot active".to_string())
+        );
+        assert_eq!(
+            parse_helper_result(Some("plain output"), 0, "default"),
+            (true, "plain output".to_string())
+        );
+        assert_eq!(
+            parse_helper_result(Some("plain error"), 5, "default"),
+            (false, "plain error".to_string())
+        );
+        assert_eq!(
+            parse_helper_result(None, 0, "fallback ok"),
+            (true, "fallback ok".to_string())
+        );
+        assert_eq!(
+            parse_helper_result(None, 7, "fallback ok"),
+            (false, "Elevated helper exited with code 7.".to_string())
+        );
+    }
+
+    #[test]
+    fn test_query_system_driver_mode_does_not_panic() {
+        let _mode = query_system_driver_mode();
     }
 }

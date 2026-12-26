@@ -130,6 +130,15 @@ impl TinyLFU {
         freq >= self.threshold.load(Ordering::Relaxed)
     }
 
+    /// Check whether `key` is already present in the doorkeeper Bloom filter (read-only).
+    /// Returns `false` on a key's very first encounter before `access()` records it.
+    pub fn seen_in_doorkeeper(&self, key: u64) -> bool {
+        let dk_idx = (splitmix64(key) as usize) & self.doorkeeper_mask;
+        let dk_word = dk_idx / 64;
+        let dk_bit = dk_idx % 64;
+        (self.doorkeeper[dk_word].load(Ordering::Relaxed) & (1u64 << dk_bit)) != 0
+    }
+
     /// Get the current admission threshold.
     pub fn threshold(&self) -> u64 {
         self.threshold.load(Ordering::Relaxed)
@@ -425,6 +434,15 @@ mod tests {
         filter.reset_sketch();
         assert_eq!(filter.count_sketch(111), 4);
         assert_eq!(filter.count_sketch(222), 1);
+    }
+
+    #[test]
+    fn test_seen_in_doorkeeper_is_read_only() {
+        let filter = TinyLFU::new(4096);
+        assert!(!filter.seen_in_doorkeeper(4242));
+        assert!(!filter.seen_in_doorkeeper(4242));
+        assert_eq!(filter.access(4242), 0);
+        assert!(filter.seen_in_doorkeeper(4242));
     }
 
     #[test]

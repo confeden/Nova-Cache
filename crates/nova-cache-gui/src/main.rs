@@ -56,6 +56,7 @@ pub enum TestMode {
 pub enum TestModeAction {
     EnableAndReboot,
     DisableAndReboot,
+    RebootToBios,
     Uninstall,
     StopService,
 }
@@ -63,6 +64,10 @@ pub enum TestModeAction {
 pub struct NovaCacheApp {
     pub shared_state: Arc<Mutex<SharedAppState>>,
     pub command_tx: Sender<IpcCommand>,
+    pub sys_action_tx: Sender<system_mode::SystemActionOutcome>,
+    pub sys_action_rx: Receiver<system_mode::SystemActionOutcome>,
+    pub sys_action_busy: bool,
+    pub test_mode_pending_reboot: bool,
     pub active_tab: NavTab,
     pub theme_mode: ThemeMode,
     pub applied_dark: Option<bool>,
@@ -121,15 +126,22 @@ impl NovaCacheApp {
         }));
 
         let (command_tx, command_rx) = mpsc::channel();
+        let (sys_action_tx, sys_action_rx) = mpsc::channel();
         let state_clone = shared_state.clone();
+        let system_mode = system_mode::query_system_driver_mode();
+        let should_auto_launch = auto_launch_service && system_mode.test_mode;
 
         thread::spawn(move || {
-            run_ipc_worker(state_clone, command_rx, auto_launch_service);
+            run_ipc_worker(state_clone, command_rx, should_auto_launch);
         });
 
         Self {
             shared_state,
             command_tx,
+            sys_action_tx,
+            sys_action_rx,
+            sys_action_busy: false,
+            test_mode_pending_reboot: false,
             active_tab: NavTab::Overview,
             theme_mode,
             applied_dark: Some(is_dark),
@@ -138,7 +150,7 @@ impl NovaCacheApp {
             backend_size_inputs: std::collections::HashMap::new(),
             toast: None,
             system_drives: enumerate_drives(),
-            system_mode: system_mode::query_system_driver_mode(),
+            system_mode,
             startup_enabled: system_mode::is_startup_shortcut_enabled(),
             confirm_test_mode_action: None,
             window_rect,
@@ -290,6 +302,20 @@ impl eframe::App for NovaCacheApp {
             self.last_sys_mode_check = Instant::now();
         }
 
+        while let Ok(outcome) = self.sys_action_rx.try_recv() {
+            self.sys_action_busy = false;
+            self.system_mode = system_mode::query_system_driver_mode();
+            if outcome.ok
+                && matches!(
+                    outcome.kind,
+                    system_mode::SystemActionKind::EnableTestMode { reboot: false }
+                )
+            {
+                self.test_mode_pending_reboot = true;
+            }
+            self.show_toast(outcome.message, !outcome.ok);
+        }
+
         if snapshot.connected && self.last_sample_at.elapsed() >= Duration::from_millis(500) {
             let total_reads = snapshot
                 .stats
@@ -355,7 +381,7 @@ impl eframe::App for NovaCacheApp {
 
         views::render_app(self, ctx, &palette, &snapshot);
 
-        let repaint_ms = if !snapshot.connected || self.bench_rx.is_some() {
+        let repaint_ms = if !snapshot.connected || self.bench_rx.is_some() || self.sys_action_busy {
             33
         } else {
             250
@@ -478,7 +504,7 @@ fn main() -> Result<()> {
             .finish();
         let _ = tracing::subscriber::set_global_default(file_subscriber);
     }
-    tracing::info!("Nova Cache v1.0 GUI starting...");
+    tracing::info!("Nova Cache v1.1.0 GUI starting...");
 
     {
         let name: Vec<u16> = "Global\\NovaCacheGuiSingleInstance\0"
@@ -498,7 +524,7 @@ fn main() -> Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Nova Cache v1.0")
+            .with_title("Nova Cache v1.1.0")
             .with_icon(app_icon)
             .with_inner_size([FIXED_WINDOW_WIDTH, FIXED_WINDOW_HEIGHT])
             .with_min_inner_size([FIXED_WINDOW_WIDTH, FIXED_WINDOW_HEIGHT])
@@ -511,7 +537,7 @@ fn main() -> Result<()> {
 
     let rect = (pos_x, pos_y, win_w, win_h);
     eframe::run_native(
-        "Nova Cache v1.0",
+        "Nova Cache v1.1.0",
         native_options,
         Box::new(move |cc| {
             Ok(Box::new(NovaCacheApp::new(
@@ -537,6 +563,7 @@ mod gui_layout_tests {
     fn fixture(ctx: &egui::Context, mode: ThemeMode) -> std::mem::ManuallyDrop<NovaCacheApp> {
         theme::init_fonts(ctx);
         let (command_tx, _command_rx) = mpsc::channel();
+        let (sys_action_tx, sys_action_rx) = mpsc::channel();
         std::mem::ManuallyDrop::new(NovaCacheApp {
             shared_state: Arc::new(Mutex::new(SharedAppState {
                 connected: true,
@@ -551,6 +578,10 @@ mod gui_layout_tests {
                 status_msg: None,
             })),
             command_tx,
+            sys_action_tx,
+            sys_action_rx,
+            sys_action_busy: false,
+            test_mode_pending_reboot: false,
             active_tab: NavTab::Overview,
             theme_mode: mode,
             applied_dark: None,
@@ -634,7 +665,7 @@ mod gui_layout_tests {
                         clip.expand(1.5).contains_rect(*bounds)),
                         "missing or clipped {label} in {mode:?} {width}x{height}: {labels:?}");
                 }
-                assert!(!labels.iter().any(|(label,_,_)| *label == "v1.0"));
+                assert!(!labels.iter().any(|(label,_,_)| *label == "v1.0" || *label == "v1.1" || *label == "v1.1.0"));
                 assert!(!labels.iter().any(|(label,_,_)| *label == "ACTIVE CONFIG"));
                 let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
                 assert!(!meshes.is_empty());
@@ -697,6 +728,7 @@ mod gui_layout_tests {
     #[test]
     fn closing_gui_disconnects_without_stopping_service() {
         let (command_tx, command_rx) = mpsc::channel();
+        let (sys_action_tx, sys_action_rx) = mpsc::channel();
         let app = NovaCacheApp {
             shared_state: Arc::new(Mutex::new(SharedAppState {
                 connected: true,
@@ -711,6 +743,10 @@ mod gui_layout_tests {
                 status_msg: None,
             })),
             command_tx,
+            sys_action_tx,
+            sys_action_rx,
+            sys_action_busy: false,
+            test_mode_pending_reboot: false,
             active_tab: NavTab::Overview,
             theme_mode: ThemeMode::System,
             applied_dark: None,
@@ -778,6 +814,160 @@ mod gui_layout_tests {
                     && clip.expand(1.5).contains_rect(*bounds)),
                 "missing or clipped '{required}' in Settings tab"
             );
+        }
+    }
+
+    #[test]
+    fn startup_setup_shows_bios_instructions_when_secure_boot_enabled() {
+        let ctx = egui::Context::default();
+        let mut app = fixture(&ctx, ThemeMode::Dark);
+        app.system_mode = system_mode::SystemDriverMode {
+            test_mode: false,
+            secure_boot: true,
+            hvci_enabled: false,
+            managed_by_nova: false,
+        };
+        let mut snap = sample();
+        snap.connected = false;
+        let p = Palette::dark();
+        theme::apply_visuals(&ctx, &p);
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(FIXED_WINDOW_WIDTH, FIXED_WINDOW_HEIGHT),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input(), |ctx| views::render_app(&mut app, ctx, &p, &snap));
+        let output = ctx.run(input(), |ctx| views::render_app(&mut app, ctx, &p, &snap));
+        let labels: Vec<(&str, egui::Rect, egui::Rect)> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.job.text.as_str(),
+                    text.galley.mesh_bounds.translate(text.pos.to_vec2()),
+                    s.clip_rect,
+                )),
+                _ => None,
+            })
+            .collect();
+        for required in [
+            "System Setup Required",
+            "Step 1: Disable UEFI Secure Boot in BIOS / UEFI",
+            "Reboot into BIOS / UEFI Setup",
+        ] {
+            assert!(
+                labels.iter().any(|(t, bounds, clip)| *t == required
+                    && clip.expand(1.5).contains_rect(*bounds)),
+                "missing or clipped '{required}' in BIOS setup screen"
+            );
+        }
+        assert!(
+            labels.iter().any(|(t, bounds, clip)| t.contains("Del, F2, F10, or F12")
+                && clip.expand(1.5).contains_rect(*bounds)),
+            "missing BIOS key hint instructions"
+        );
+    }
+
+    #[test]
+    fn startup_setup_shows_test_mode_button_with_auto_restart_warning_when_secure_boot_off() {
+        let ctx = egui::Context::default();
+        let mut app = fixture(&ctx, ThemeMode::Dark);
+        app.system_mode = system_mode::SystemDriverMode {
+            test_mode: false,
+            secure_boot: false,
+            hvci_enabled: false,
+            managed_by_nova: false,
+        };
+        let mut snap = sample();
+        snap.connected = false;
+        let p = Palette::dark();
+        theme::apply_visuals(&ctx, &p);
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(FIXED_WINDOW_WIDTH, FIXED_WINDOW_HEIGHT),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input(), |ctx| views::render_app(&mut app, ctx, &p, &snap));
+        let output = ctx.run(input(), |ctx| views::render_app(&mut app, ctx, &p, &snap));
+        let labels: Vec<(&str, egui::Rect, egui::Rect)> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.job.text.as_str(),
+                    text.galley.mesh_bounds.translate(text.pos.to_vec2()),
+                    s.clip_rect,
+                )),
+                _ => None,
+            })
+            .collect();
+        for required in [
+            "Enable Windows Test Mode",
+            "Enable Test Mode & Restart PC",
+        ] {
+            assert!(
+                labels.iter().any(|(t, bounds, clip)| *t == required
+                    && clip.expand(1.5).contains_rect(*bounds)),
+                "missing or clipped '{required}' in Test Mode setup screen"
+            );
+        }
+        assert!(
+            labels.iter().any(|(t, bounds, clip)| t.contains("restart automatically in 5 seconds")
+                && clip.expand(1.5).contains_rect(*bounds)),
+            "missing explicit auto-restart warning text"
+        );
+    }
+
+    #[test]
+    fn startup_setup_inline_confirmations_render_cleanly() {
+        for (secure_boot, action, expected_btn) in [
+            (
+                true,
+                TestModeAction::RebootToBios,
+                "Confirm & Reboot to BIOS (5s)",
+            ),
+            (
+                false,
+                TestModeAction::EnableAndReboot,
+                "Confirm & Restart PC (5s)",
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = fixture(&ctx, ThemeMode::Dark);
+            app.system_mode = system_mode::SystemDriverMode {
+                test_mode: false,
+                secure_boot,
+                hvci_enabled: false,
+                managed_by_nova: false,
+            };
+            app.confirm_test_mode_action = Some(action);
+            let mut snap = sample();
+            snap.connected = false;
+            let p = Palette::dark();
+            theme::apply_visuals(&ctx, &p);
+            let input = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(FIXED_WINDOW_WIDTH, FIXED_WINDOW_HEIGHT),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input(), |ctx| views::render_app(&mut app, ctx, &p, &snap));
+            let output = ctx.run(input(), |ctx| views::render_app(&mut app, ctx, &p, &snap));
+            let found = output.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(text) => {
+                    text.galley.job.text.as_str() == expected_btn
+                        && s.clip_rect.expand(1.5).contains_rect(
+                            text.galley.mesh_bounds.translate(text.pos.to_vec2()),
+                        )
+                }
+                _ => false,
+            });
+            assert!(found, "missing or clipped '{expected_btn}' confirmation button");
         }
     }
 }

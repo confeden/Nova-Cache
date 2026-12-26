@@ -6,9 +6,12 @@
 
 use anyhow::{anyhow, Context, Result};
 use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use tracing::{info, warn};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -848,6 +851,7 @@ fn read_cer_thumbprint(cer_path: &Path) -> Option<String> {
         path_str
     );
     let out = Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
         .ok()?;
@@ -866,6 +870,7 @@ pub fn install_cert_to_machine_stores(cer_path: &Path) -> Result<String> {
     }
     for store in ["Root", "TrustedPublisher"] {
         let out = Command::new("certutil.exe")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["-addstore", "-f", store])
             .arg(cer_path)
             .output()
@@ -897,6 +902,7 @@ pub fn remove_managed_cert_from_machine_stores() -> Result<()> {
     let mut errors = Vec::new();
     for store in ["Root", "TrustedPublisher"] {
         let out = Command::new("certutil.exe")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["-delstore", store, &thumbprint])
             .output();
         match out {
@@ -988,6 +994,7 @@ fn is_authenticode_valid_ps(path: &Path) -> bool {
     let escaped = path.to_string_lossy().replace('\'', "''");
     let script = format!("(Get-AuthenticodeSignature -LiteralPath '{}').Status", escaped);
     let Ok(out) = Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
     else {
@@ -999,6 +1006,7 @@ fn is_authenticode_valid_ps(path: &Path) -> bool {
 fn run_bcdedit_testsigning(enable: bool) -> Result<()> {
     let val = if enable { "on" } else { "off" };
     let out = Command::new("bcdedit.exe")
+        .creation_flags(CREATE_NO_WINDOW)
         .args(["/set", "{current}", "testsigning", val])
         .output()
         .context("Failed to execute bcdedit.exe (run as Administrator)")?;
@@ -1017,6 +1025,7 @@ fn run_bcdedit_testsigning(enable: bool) -> Result<()> {
 
 fn trigger_reboot(reason: &str) -> Result<()> {
     let out = Command::new("shutdown.exe")
+        .creation_flags(CREATE_NO_WINDOW)
         .args(["/r", "/t", "5", "/c", reason])
         .output()
         .context("Failed to launch shutdown.exe")?;
@@ -1025,6 +1034,40 @@ fn trigger_reboot(reason: &str) -> Result<()> {
         return Err(anyhow!("shutdown /r failed: {}", stderr.trim()));
     }
     Ok(())
+}
+
+fn trigger_reboot_to_uefi(reason: &str) -> Result<()> {
+    let out = Command::new("shutdown.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/r", "/fw", "/t", "5", "/c", reason])
+        .output()
+        .context("Failed to launch shutdown.exe")?;
+    if !out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = format!("{} {}", stdout.trim(), stderr.trim()).trim().to_string();
+        return Err(anyhow!(
+            "Windows/firmware did not accept automatic reboot into BIOS/UEFI ({}). Restart manually and press Del, F2, F10, or F12 during startup to enter BIOS/UEFI setup.",
+            detail
+        ));
+    }
+    Ok(())
+}
+
+/// Schedule Nova Cache GUI to reopen once after booting back into Windows and reboot
+/// directly into BIOS/UEFI firmware setup so the user can disable Secure Boot.
+pub fn reboot_to_uefi_firmware(resume_gui_path: Option<&Path>) -> Result<()> {
+    if let Some(gui) = resume_gui_path {
+        if gui.is_file() {
+            let cmd = format!("\"{}\"", gui.to_string_lossy());
+            if let Err(e) = reg_set_sz_hkcu(RUN_ONCE_KEY, RUN_ONCE_VAL, &cmd) {
+                warn!("Could not register RunOnce resume for GUI: {}", e);
+            }
+        }
+    }
+    trigger_reboot_to_uefi(
+        "Nova Cache: Restarting into BIOS/UEFI firmware setup to disable Secure Boot",
+    )
 }
 
 /// Persist Windows Test Mode in the BCD boot store (`HKLM\BCD00000000`) so it stays

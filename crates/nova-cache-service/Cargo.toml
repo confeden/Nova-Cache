@@ -1,6 +1,6 @@
 [package]
 name = "nova-cache-service"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Windows service binary — orchestrates cache engine, driver comm, and monitoring"
 license-file = "../../LICENSE"

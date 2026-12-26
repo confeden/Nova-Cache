@@ -546,9 +546,23 @@ pub(crate) fn decide_l2_admission(
             (true, (40i32 + vol_score_delta).clamp(15, 80) as u32)
         }
         IoClass::SystemCode => {
-            tinylfu.access(block_id);
-            tinylfu.admitted.fetch_add(1, Ordering::Relaxed);
-            (true, (35i32 + vol_score_delta).clamp(15, 80) as u32)
+            let freq = tinylfu.access(block_id);
+            if !is_sequential || is_hot {
+                tinylfu.admitted.fetch_add(1, Ordering::Relaxed);
+                (true, (35i32 + vol_score_delta).clamp(15, 80) as u32)
+            } else if suppress_seq_normal {
+                tinylfu.rejected.fetch_add(1, Ordering::Relaxed);
+                (false, 0)
+            } else {
+                let threshold = tinylfu.threshold().max(1);
+                if freq >= threshold {
+                    tinylfu.admitted.fetch_add(1, Ordering::Relaxed);
+                    (true, (20i32 + vol_score_delta).clamp(10, 60) as u32)
+                } else {
+                    tinylfu.rejected.fetch_add(1, Ordering::Relaxed);
+                    (false, 0)
+                }
+            }
         }
         IoClass::GameAndShader => {
             tinylfu.access(block_id);
@@ -871,6 +885,10 @@ pub struct ServiceStateShared {
     /// Path to `config/nova_cache.toml` and `%ProgramData%\NovaCache\state_checkpoint.json`.
     pub config_path: PathBuf,
     pub coordinator_checkpoint_path: PathBuf,
+    /// Serializes concurrent checkpoint writes between the background thread, IPC handlers, and shutdown.
+    pub checkpoint_lock: Arc<parking_lot::Mutex<()>>,
+    /// Backends whose empty index has already been persisted during periodic checkpoints.
+    pub periodic_empty_saved: Arc<dashmap::DashSet<u8>>,
     /// Remembered per-backend metadata so offline drives can auto-reconnect cleanly.
     pub backend_uuids: Arc<dashmap::DashMap<u8, u64>>,
     pub backend_paths: Arc<dashmap::DashMap<u8, PathBuf>>,
@@ -2546,6 +2564,15 @@ impl ServiceStateShared {
     }
 
     pub fn save_all_checkpoints(&self, clean_shutdown: bool) {
+        self.save_all_checkpoints_inner(clean_shutdown, true);
+    }
+
+    pub fn save_all_checkpoints_periodic(&self) {
+        self.save_all_checkpoints_inner(false, false);
+    }
+
+    fn save_all_checkpoints_inner(&self, clean_shutdown: bool, flush_data_files: bool) {
+        let _cp_guard = self.checkpoint_lock.lock();
         // Capture volume USN cursors BEFORE snapshotting l2_index_map so any write
         // occurring during checkpoint creation falls after the saved USN position.
         let mut volume_usn = Vec::new();
@@ -2603,8 +2630,17 @@ impl ServiceStateShared {
 
         let mut total_entries = 0usize;
         for (bid, path, uuid, entries) in &snapshots {
+            let skip_empty_periodic = !clean_shutdown
+                && !flush_data_files
+                && entries.is_empty()
+                && self.periodic_empty_saved.contains(bid);
+            if skip_empty_periodic {
+                continue;
+            }
             total_entries += entries.len();
-            let _ = self.l2_pool.read().flush_backend(*bid);
+            if flush_data_files {
+                let _ = self.l2_pool.read().flush_backend(*bid);
+            }
             if let Err(e) = persistence::save_cache_index(
                 &backend_index_path(path, *uuid),
                 self.cache_generation,
@@ -2612,8 +2648,15 @@ impl ServiceStateShared {
                 entries,
             ) {
                 warn!("Failed to save v6 index for backend {}: {:?}", bid, e);
-            } else if let Some(wal) = self.l2_meta_wals.get(bid).map(|v| v.value().clone()) {
-                let _ = wal.truncate(self.cache_generation);
+            } else {
+                if entries.is_empty() {
+                    self.periodic_empty_saved.insert(*bid);
+                } else {
+                    self.periodic_empty_saved.remove(bid);
+                }
+                if let Some(wal) = self.l2_meta_wals.get(bid).map(|v| v.value().clone()) {
+                    let _ = wal.truncate(self.cache_generation);
+                }
             }
             if let Some(bench) = self.l2_pool.read().backend_bench(*bid) {
                 let size_gb = self.backend_sizes_gb.get(bid).map(|v| *v.value()).unwrap_or(10);
@@ -2859,6 +2902,8 @@ pub struct ServiceOrchestrator {
     l2_rebalancer_thread: Option<std::thread::JoinHandle<()>>,
 
     l2_health_thread: Option<std::thread::JoinHandle<()>>,
+
+    checkpoint_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ServiceOrchestrator {
@@ -3717,6 +3762,8 @@ impl ServiceOrchestrator {
             rebalance_progress,
             config_path: config_path.clone(),
             coordinator_checkpoint_path,
+            checkpoint_lock: Arc::new(parking_lot::Mutex::new(())),
+            periodic_empty_saved: Arc::new(dashmap::DashSet::new()),
             backend_uuids,
             backend_paths,
             backend_sizes_gb,
@@ -5067,8 +5114,11 @@ impl ServiceOrchestrator {
                                         io_class_early,
                                         nova_cache_driver_comm::shared_mem::IoClass::GameAndShader
                                             | nova_cache_driver_comm::shared_mem::IoClass::SmallRandomMeta
-                                            | nova_cache_driver_comm::shared_mem::IoClass::SystemCode
-                                    ) || is_repeat_normal)
+                                    ) || (io_class_early
+                                        == nova_cache_driver_comm::shared_mem::IoClass::SystemCode
+                                        && (!is_sequential
+                                            || tinylfu_clone.seen_in_doorkeeper(block_id)))
+                                        || is_repeat_normal)
                                         && !state_clone
                                             .l2_index_map
                                             .get(&block_id)
@@ -5142,7 +5192,20 @@ impl ServiceOrchestrator {
                                         }
                                     }
                                 }
-                                let (slot_opt, evicted_l1) = {
+                                let skip_l1_pollution = match io_class_early {
+                                    nova_cache_driver_comm::shared_mem::IoClass::BypassL2 => true,
+                                    nova_cache_driver_comm::shared_mem::IoClass::SystemCode
+                                        if is_sequential =>
+                                    {
+                                        let hot_key_early =
+                                            ((desc.volume_id as u64) << 32) | desc.offset;
+                                        !hot_blocks_consumer.lock().contains(&hot_key_early)
+                                            && !state_clone.l2_index_map.contains_key(&block_id)
+                                            && !tinylfu_clone.seen_in_doorkeeper(block_id)
+                                    }
+                                    _ => false,
+                                };
+                                let (slot_opt, evicted_l1) = if !skip_l1_pollution {
                                     let _cg = state_clone.coherency_lock(block_id);
                                     let ring = state_clone.shared_ring.read();
                                     ring.insert_l1_cache_returning_slot(
@@ -5151,6 +5214,8 @@ impl ServiceOrchestrator {
                                         &data,
                                         desc.file_object as usize,
                                     )
+                                } else {
+                                    (None, None)
                                 };
                                 assigned_shared_slot = slot_opt;
                                 // Feed 2-bit kernel hit counter back into CacheEngine + TinyLFU
@@ -5903,7 +5968,6 @@ impl ServiceOrchestrator {
                             .shared_ring
                             .read()
                             .set_dirty_count(state_clone.dirty_blocks.lock().len() as u32);
-                        state_clone.save_all_checkpoints(false);
                         last_index_save = std::time::Instant::now();
                     }
 
@@ -6096,6 +6160,29 @@ impl ServiceOrchestrator {
                 .ok()
         };
 
+        // 6d. Spawn dedicated background checkpoint thread (keeps ring consumer lock/IO-free)
+        let checkpoint_handle = {
+            let c_state = state.clone();
+            let c_running = running.clone();
+            std::thread::Builder::new()
+                .name("nova-checkpoint".to_string())
+                .spawn(move || {
+                    set_thread_background_priority();
+                    let mut last_checkpoint = std::time::Instant::now();
+                    while c_running.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        if !c_running.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        if last_checkpoint.elapsed() >= std::time::Duration::from_secs(60) {
+                            c_state.save_all_checkpoints_periodic();
+                            last_checkpoint = std::time::Instant::now();
+                        }
+                    }
+                })
+                .ok()
+        };
+
         Ok(Self {
             state,
 
@@ -6120,6 +6207,8 @@ impl ServiceOrchestrator {
             l2_rebalancer_thread: Some(l2_rebalancer_handle),
 
             l2_health_thread: l2_health_handle,
+
+            checkpoint_thread: checkpoint_handle,
         })
     }
 
@@ -6146,6 +6235,9 @@ impl ServiceOrchestrator {
         self.running
             .store(false, std::sync::atomic::Ordering::Relaxed);
         if let Some(handle) = self.l2_health_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.checkpoint_thread.take() {
             let _ = handle.join();
         }
 
@@ -6382,6 +6474,32 @@ mod stage1_tests {
 
         // Normal ETW hot admits immediately
         assert_eq!(decide_l2_admission(IoClass::Normal, false, false, true, &filter, 7, 0, false), (true, 10));
+    }
+
+    #[test]
+    fn test_system_code_sequential_scan_obeys_reject_first() {
+        let filter = TinyLFU::new(1024);
+        // 1st-touch sequential SystemCode (e.g. CompatTelRunner/AV scan) is rejected
+        assert_eq!(
+            decide_l2_admission(IoClass::SystemCode, true, true, false, &filter, 501, 0, false),
+            (false, 0)
+        );
+        // 2nd-touch sequential SystemCode is admitted with lower score 20
+        assert_eq!(
+            decide_l2_admission(IoClass::SystemCode, true, true, false, &filter, 501, 0, false),
+            (true, 20)
+        );
+        // Suppressed on cold volume when another volume is hot
+        let _ = decide_l2_admission(IoClass::SystemCode, true, true, false, &filter, 502, 0, true);
+        assert_eq!(
+            decide_l2_admission(IoClass::SystemCode, true, true, false, &filter, 502, 0, true),
+            (false, 0)
+        );
+        // ETW-hot or random SystemCode admits immediately
+        assert_eq!(
+            decide_l2_admission(IoClass::SystemCode, true, true, true, &filter, 503, 0, true),
+            (true, 35)
+        );
     }
 
     #[test]
