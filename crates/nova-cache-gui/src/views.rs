@@ -8,6 +8,7 @@ use crate::ipc_client::{AppConfig, AppFlushStatus, AppStats, IpcCommand, VolumeI
 use crate::theme::{self, NavIconKind, Palette};
 use crate::{NavTab, NovaCacheApp, TestMode, TestModeAction};
 
+#[derive(Clone)]
 pub struct UiSnapshot {
     pub connected: bool,
     pub stats: AppStats,
@@ -36,13 +37,14 @@ pub fn render_app(
                 .inner_margin(Margin::symmetric(14, 9)),
         )
         .show(ctx, |ui| {
-            if let Some((msg, is_error, _)) = app.toast.clone() {
-                let accent = if is_error { p.coral } else { p.emerald };
+            let toast_dismissed = if let Some((msg, is_error, _)) = app.toast.as_ref() {
+                let accent = if *is_error { p.coral } else { p.emerald };
+                let mut dismissed = false;
                 theme::warning_card_frame(p, accent).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
                         ui.painter().circle_filled(r.center(), 4.5, accent);
-                        ui.label(theme::semibold_text(&msg, 13.5, p.text_primary));
+                        ui.label(theme::semibold_text(msg, 13.5, p.text_primary));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .add(
@@ -53,12 +55,18 @@ pub fn render_app(
                                 )
                                 .clicked()
                             {
-                                app.toast = None;
+                                dismissed = true;
                             }
                         });
                     });
                 });
                 ui.add_space(12.0);
+                dismissed
+            } else {
+                false
+            };
+            if toast_dismissed {
+                app.toast = None;
             }
 
             let showing_full_setup = !snapshot.connected
@@ -378,29 +386,6 @@ fn render_overview(
                                 .unwrap_or("Waiting for IPC named pipe to come online...");
                             ui.label(theme::semibold_text(msg, 14.0, p.text_secondary));
                             ui.add_space(20.0);
-                            if !app.system_mode.test_mode {
-                                ui.horizontal(|ui| {
-                                    let inner_w = ui.available_width();
-                                    let btn_w = 260.0;
-                                    ui.add_space(((inner_w - btn_w) * 0.5).max(0.0));
-                                    if ui
-                                        .add_enabled(
-                                            !app.system_mode.secure_boot,
-                                            theme::primary_button_enabled(
-                                                p,
-                                                "Restart Windows in Test Mode",
-                                                !app.system_mode.secure_boot,
-                                            )
-                                            .min_size(Vec2::new(btn_w, 36.0)),
-                                        )
-                                        .clicked()
-                                    {
-                                        app.confirm_test_mode_action =
-                                            Some(TestModeAction::EnableAndReboot);
-                                    }
-                                });
-                                ui.add_space(10.0);
-                            }
                             ui.horizontal(|ui| {
                                 let inner_w = ui.available_width();
                                 let btn1_w = 186.0;
@@ -696,7 +681,7 @@ fn tier_row(
     } else {
         let mode_galley = painter.layout_no_wrap(mode.to_string(), theme::bold_font(11.0), mode_color);
         let mode_rect = Rect::from_center_size(Pos2::new(usage_center, row.center().y), Vec2::new((mode_galley.size().x + 16.0).min(middle.width()), 22.0));
-        theme::paint_pill_badge(ui, mode_rect, mode, mode_color, if mode_color == p.amber { p.tint_amber } else { p.tint_slate });
+        theme::paint_pill_badge_galley(ui, mode_rect, mode_galley, mode_color, if mode_color == p.amber { p.tint_amber } else { p.tint_slate });
         response.on_hover_text(format!("{} · {} · {} · {} · {}", label, capacity, mode, detail, detail_secondary));
     }
     let detail_painter = painter.with_clip_rect(detail_rect.intersect(ui.clip_rect()));
@@ -719,9 +704,14 @@ fn counter_row(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str) {
     painter.with_clip_rect(label_rect.intersect(ui.clip_rect())).text(
         theme::snap_pos(ui, Pos2::new(row.left(), row.center().y)), egui::Align2::LEFT_CENTER,
         label, theme::bold_font(11.0), p.text_secondary);
-    painter.with_clip_rect(value_rect.intersect(ui.clip_rect())).text(
-        theme::snap_pos(ui, Pos2::new(row.right(), row.center().y)), egui::Align2::RIGHT_CENTER,
-        value, FontId::monospace(12.0), p.text_primary);
+    painter.with_clip_rect(value_rect.intersect(ui.clip_rect())).galley(
+        theme::snap_pos(
+            ui,
+            Pos2::new(row.right() - value_galley.size().x, row.center().y - value_galley.size().y * 0.5),
+        ),
+        value_galley,
+        p.text_primary,
+    );
     response.on_hover_text(format!("{}: {}", label, value));
 }
 
@@ -785,6 +775,8 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                             let _ = app
                                 .command_tx
                                 .send(IpcCommand::SetConfig { l1: Some(l1), l2: None });
+                        } else {
+                            app.show_toast("L1 size must be greater than 0 MB.", true);
                         }
                     } else {
                         app.show_toast("Enter a valid L1 size in MB.", true);
@@ -1086,7 +1078,7 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
             ui.add_space(6.0);
         }
 
-        let mut seen_l2_letters = std::collections::HashSet::new();
+        let mut seen_l2_letters = [false; 26];
         let max_l2_gb: u64 = app
             .system_drives
             .iter()
@@ -1094,18 +1086,26 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                 let is_l2 = snap
                     .l2_topology
                     .iter()
-                    .any(|b| b.path.to_ascii_uppercase().starts_with(&format!("{}:\\", d.letter.to_ascii_uppercase())))
+                    .any(|b| path_matches_drive(&b.path, d.letter))
                     || snap
                         .config
                         .l2_backends
                         .iter()
-                        .any(|path| path.to_ascii_uppercase().starts_with(&format!("{}:\\", d.letter.to_ascii_uppercase())))
-                    || snap
-                        .config
-                        .l2_path
-                        .to_ascii_uppercase()
-                        .starts_with(&format!("{}:\\", d.letter.to_ascii_uppercase()));
-                is_l2 && seen_l2_letters.insert(d.letter.to_ascii_uppercase())
+                        .any(|path| path_matches_drive(path, d.letter))
+                    || path_matches_drive(&snap.config.l2_path, d.letter);
+                let idx = d.letter.to_ascii_uppercase() as usize;
+                let fresh = if (b'A' as usize..=b'Z' as usize).contains(&idx) {
+                    let slot = &mut seen_l2_letters[idx - b'A' as usize];
+                    if *slot {
+                        false
+                    } else {
+                        *slot = true;
+                        true
+                    }
+                } else {
+                    false
+                };
+                is_l2 && fresh
             })
             .map(|d| (d.total_gb * 0.90).floor().max(0.0) as u64)
             .sum();
@@ -1155,7 +1155,6 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
         ));
         ui.add_space(8.0);
 
-        let drives_clone = app.system_drives.clone();
         let l2_default_gb = app
             .l2_input
             .trim()
@@ -1164,27 +1163,24 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
             .filter(|&v| v > 0)
             .unwrap_or(10);
 
-        for drive in &drives_clone {
+        for drive in &app.system_drives {
             let matching_backend_id = snap
                 .l2_topology
                 .iter()
-                .find(|b| b.path.starts_with(&format!("{}:\\", drive.letter)))
+                .find(|b| path_matches_drive(&b.path, drive.letter))
                 .map(|b| b.id);
             let is_active = matching_backend_id.is_some()
                 || snap
                     .config
                     .l2_backends
                     .iter()
-                    .any(|path| path.starts_with(&format!("{}:\\", drive.letter)))
+                    .any(|path| path_matches_drive(path, drive.letter))
                 || (snap.config.l2_backends.is_empty()
-                    && snap
-                        .config
-                        .l2_path
-                        .starts_with(&format!("{}:\\", drive.letter)));
+                    && path_matches_drive(&snap.config.l2_path, drive.letter));
             let is_cached_vol = snap
                 .volumes
                 .iter()
-                .any(|v| v.enabled && v.volume.starts_with(drive.letter));
+                .any(|v| v.enabled && volume_matches_drive(&v.volume, drive.letter));
 
             theme::subtle_card_frame(p).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -1384,10 +1380,12 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
             });
         } else {
             for vol in &snap.volumes {
-                let info = app
-                    .system_drives
-                    .iter()
-                    .find(|d| d.letter.to_string().eq_ignore_ascii_case(&vol.volume));
+                let vol_ch = volume_letter(&vol.volume);
+                let info = vol_ch.and_then(|ch| {
+                    app.system_drives
+                        .iter()
+                        .find(|d| d.letter.eq_ignore_ascii_case(&ch))
+                });
                 theme::subtle_card_frame(p).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -1395,11 +1393,14 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                         let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                         ui.painter().circle_filled(dot_r.center(), 4.5, dot_col);
 
+                        let letter_str = vol_ch
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| vol.volume.clone());
                         let title = match info {
                             Some(d) if !d.label.is_empty() => {
-                                format!("Drive {}:\\  —  {}", vol.volume, d.label)
+                                format!("Drive {}:\\  —  {}", letter_str, d.label)
                             }
-                            _ => format!("Drive {}:\\", vol.volume),
+                            _ => format!("Drive {}:\\", letter_str),
                         };
                         ui.label(theme::bold_text(title, 14.5, p.text_primary));
 
@@ -1514,15 +1515,19 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
         ui.label(theme::bold_text("Available System Drives", 16.0, p.text_primary));
         ui.add_space(6.0);
 
-        let configured: Vec<String> = snap
-            .volumes
-            .iter()
-            .map(|v| v.volume.to_uppercase())
-            .collect();
+        let mut configured = [false; 26];
+        for v in &snap.volumes {
+            if let Some(ch) = volume_letter(&v.volume) {
+                configured[(ch as u8 - b'A') as usize] = true;
+            }
+        }
         let available: Vec<&DriveInfo> = app
             .system_drives
             .iter()
-            .filter(|d| !configured.contains(&d.letter.to_string().to_uppercase()))
+            .filter(|d| {
+                let u = d.letter.to_ascii_uppercase();
+                !u.is_ascii_uppercase() || !configured[(u as u8 - b'A') as usize]
+            })
             .collect();
 
         if available.is_empty() {
@@ -1558,14 +1563,15 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                         ));
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let is_l2_drive = snap.l2_topology.iter().any(|b| {
-                                b.path
-                                    .to_ascii_uppercase()
-                                    .starts_with(&format!("{}:\\", drive.letter.to_ascii_uppercase()))
-                            }) || snap.config.l2_backends.iter().any(|bp| {
-                                bp.to_ascii_uppercase()
-                                    .starts_with(&format!("{}:\\", drive.letter.to_ascii_uppercase()))
-                            });
+                            let is_l2_drive = snap
+                                .l2_topology
+                                .iter()
+                                .any(|b| path_matches_drive(&b.path, drive.letter))
+                                || snap
+                                    .config
+                                    .l2_backends
+                                    .iter()
+                                    .any(|bp| path_matches_drive(bp, drive.letter));
                             if is_l2_drive {
                                 theme::pill_badge(ui, "L2 Cache Drive", p.accent_cyan, p.tint_cyan);
                             } else if ui
@@ -1644,7 +1650,7 @@ fn render_diagnostics(
                 .add_enabled(!running, theme::primary_button(p, btn_label))
                 .clicked()
             {
-                app.launch_memtest();
+                app.launch_memtest(ui.ctx());
             }
         });
 
@@ -1668,7 +1674,7 @@ fn render_diagnostics(
                 .add_enabled(!running, theme::secondary_button(p, btn_label))
                 .clicked()
             {
-                app.launch_bench(&snap.config);
+                app.launch_bench(ui.ctx(), &snap.config);
             }
         });
     });
@@ -1693,7 +1699,8 @@ fn render_diagnostics(
                         app.bench_output.clear();
                     }
                     if ui.add(theme::secondary_button(p, "Copy Results")).clicked() {
-                        ui.ctx().copy_text(app.bench_output.join("\n"));
+                        let text = app.bench_output.iter().cloned().collect::<Vec<_>>().join("\n");
+                        ui.ctx().copy_text(text);
                         app.show_toast("Results copied to clipboard.", false);
                     }
                 }
@@ -1714,11 +1721,15 @@ fn render_diagnostics(
                     ));
                 });
             } else {
+                let line_count = app.bench_output.len();
                 egui::ScrollArea::vertical()
                     .max_height(340.0)
                     .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for line in &app.bench_output {
+                    .show_rows(ui, 17.0, line_count, |ui, row_range| {
+                        for idx in row_range {
+                            let Some(line) = app.bench_output.get(idx) else {
+                                continue;
+                            };
                             let color = if line.contains("DATA CORRUPTED") || line.contains("FAIL")
                             {
                                 p.coral
@@ -1770,8 +1781,10 @@ fn render_diagnostics(
                 p.text_secondary,
             ));
             ui.add_space(8.0);
+            let mut repair_drive = None;
+            let mut reboot_now = false;
             ui.horizontal_wrapped(|ui| {
-                for &drive in &app.corrupted_drives.clone() {
+                for &drive in &app.corrupted_drives {
                     if ui
                         .add(theme::danger_button(
                             p,
@@ -1779,12 +1792,7 @@ fn render_diagnostics(
                         ))
                         .clicked()
                     {
-                        let _ = std::process::Command::new("chkdsk")
-                            .arg(format!("{}:", drive))
-                            .arg("/f")
-                            .arg("/r")
-                            .spawn();
-                        app.show_toast(format!("chkdsk {}:\\ /f /r launched.", drive), false);
+                        repair_drive = Some(drive);
                     }
                 }
                 if app.needs_reboot
@@ -1792,18 +1800,22 @@ fn render_diagnostics(
                         .add(theme::danger_button(p, "Reboot for Repair"))
                         .clicked()
                 {
-                    let _ = std::process::Command::new("shutdown")
-                        .args([
-                            "/r",
-                            "/t",
-                            "10",
-                            "/c",
-                            "NovaCache: Rebooting to repair disk errors",
-                        ])
-                        .spawn();
-                    app.show_toast("System will reboot in 10 seconds...", false);
+                    reboot_now = true;
                 }
             });
+            if let Some(drive) = repair_drive {
+                if launch_elevated_chkdsk(drive) {
+                    app.show_toast(format!("Elevated chkdsk {}:\\ /f /r launched.", drive), false);
+                } else {
+                    app.show_toast(format!("Failed to launch elevated chkdsk for {}:\\.", drive), true);
+                }
+            }
+            if reboot_now {
+                match crate::system_mode::reboot_system_now("NovaCache: Rebooting to repair disk errors") {
+                    Ok(()) => app.show_toast("System will reboot in 10 seconds...", false),
+                    Err(e) => app.show_toast(e, true),
+                }
+            }
         });
     }
 }
@@ -2152,6 +2164,9 @@ fn render_test_mode_banner(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palett
             });
         });
 
+        if app.active_tab == NavTab::Settings {
+            return;
+        }
         match app.confirm_test_mode_action {
             Some(TestModeAction::RebootToBios) => {
                 ui.add_space(5.0);
@@ -2712,11 +2727,67 @@ fn render_settings(
                 ));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let _ = theme::theme_switcher(ui, p, &mut app.theme_mode);
+                if theme::theme_switcher(ui, p, &mut app.theme_mode) {
+                    app.applied_dark = None;
+                }
             });
         });
     });
 
     ui.add_space(8.0);
     render_system_driver_mode_card(app, ui, p, snap);
+}
+
+fn volume_letter(s: &str) -> Option<char> {
+    let trimmed = s.trim();
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return Some((bytes[0] as char).to_ascii_uppercase());
+    }
+    None
+}
+
+fn volume_matches_drive(vol: &str, letter: char) -> bool {
+    volume_letter(vol).is_some_and(|c| c == letter.to_ascii_uppercase())
+}
+
+fn path_matches_drive(path: &str, letter: char) -> bool {
+    let trimmed = path.trim();
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let bytes = stripped.as_bytes();
+    bytes.len() >= 2
+        && bytes[1] == b':'
+        && bytes[0].is_ascii_alphabetic()
+        && (bytes[0] as char).to_ascii_uppercase() == letter.to_ascii_uppercase()
+}
+
+fn launch_elevated_chkdsk(drive: char) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let op: Vec<u16> = "runas\0".encode_utf16().collect();
+        let file: Vec<u16> = "cmd.exe\0".encode_utf16().collect();
+        let args_str = format!("/k chkdsk {}: /f /r\0", drive.to_ascii_uppercase());
+        let args: Vec<u16> = args_str.encode_utf16().collect();
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(op.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                PCWSTR(args.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        res.0 as isize > 32
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = drive;
+        false
+    }
 }

@@ -139,15 +139,12 @@ fn query_storage_kind(letter: char) -> DriveKind {
     }
 }
 
-fn get_drive_kind(letter: char) -> DriveKind {
-    let root = format!("{}:\\", letter);
-    let root_wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
-    let drive_type = unsafe { GetDriveTypeW(PCWSTR(root_wide.as_ptr())) };
+fn get_drive_kind_from_type(letter: char, drive_type: u32) -> DriveKind {
     match drive_type {
-        2 => DriveKind::Usb,     // DRIVE_REMOVABLE
-        4 => DriveKind::Network, // DRIVE_REMOTE
-        5 => DriveKind::Optical, // DRIVE_CDROM
-        6 => DriveKind::RamDisk, // DRIVE_RAMDISK
+        2 => DriveKind::Usb,
+        4 => DriveKind::Network,
+        5 => DriveKind::Optical,
+        6 => DriveKind::RamDisk,
         3 => query_storage_kind(letter),
         _ => DriveKind::Unknown,
     }
@@ -162,6 +159,20 @@ pub fn enumerate_drives() -> Vec<DriveInfo> {
                 let letter = (b'A' + i as u8) as char;
                 let root = format!("{}:\\", letter);
                 let root_wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+                let drive_type = GetDriveTypeW(PCWSTR(root_wide.as_ptr()));
+                let kind = get_drive_kind_from_type(letter, drive_type);
+
+                if matches!(kind, DriveKind::Network | DriveKind::Optical) {
+                    drives.push(DriveInfo {
+                        letter,
+                        label: String::new(),
+                        fs_type: String::new(),
+                        total_gb: 0.0,
+                        free_gb: 0.0,
+                        kind,
+                    });
+                    continue;
+                }
 
                 let mut vol_name = [0u16; 256];
                 let mut fs_name = [0u16; 256];
@@ -208,7 +219,7 @@ pub fn enumerate_drives() -> Vec<DriveInfo> {
                     fs_type,
                     total_gb: total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                     free_gb: free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                    kind: get_drive_kind(letter),
+                    kind,
                 });
             }
         }

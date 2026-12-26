@@ -12,14 +12,17 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use eframe::egui;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -33,6 +36,7 @@ use views::UiSnapshot;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_HISTORY_SAMPLES: usize = 60;
+const MAX_BENCH_LINES: usize = 2_000;
 const FIXED_WINDOW_WIDTH: f32 = 960.0;
 const FIXED_WINDOW_HEIGHT: f32 = 672.0;
 
@@ -79,9 +83,10 @@ pub struct NovaCacheApp {
     pub system_mode: system_mode::SystemDriverMode,
     pub startup_enabled: bool,
     pub confirm_test_mode_action: Option<TestModeAction>,
-    pub window_rect: (f32, f32, f32, f32),
+    pub window_pos: (f32, f32),
+    pub minimized: Arc<AtomicBool>,
     pub bench_rx: Option<Receiver<String>>,
-    pub bench_output: Vec<String>,
+    pub bench_output: VecDeque<String>,
     pub test_mode: TestMode,
     pub corrupted_drives: Vec<char>,
     pub needs_reboot: bool,
@@ -90,13 +95,11 @@ pub struct NovaCacheApp {
     pub hdd_lat_history: VecDeque<f32>,
     pub l1_lat_history: VecDeque<f32>,
     last_sample_at: Instant,
-    last_sys_mode_check: Instant,
 }
 
 impl Drop for NovaCacheApp {
     fn drop(&mut self) {
-        save_gui_state(self.window_rect.0, self.window_rect.1, self.theme_mode);
-        // Closing the GUI only disconnects from IPC; the background service keeps running.
+        save_gui_state(self.window_pos.0, self.window_pos.1, self.theme_mode);
         let _ = self.command_tx.send(IpcCommand::Disconnect);
     }
 }
@@ -105,7 +108,7 @@ impl NovaCacheApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         auto_launch_service: bool,
-        window_rect: (f32, f32, f32, f32),
+        window_pos: (f32, f32),
         theme_mode: ThemeMode,
     ) -> Self {
         theme::init_fonts(&cc.egui_ctx);
@@ -113,15 +116,17 @@ impl NovaCacheApp {
         theme::apply_visuals(&cc.egui_ctx, &Palette::for_dark(is_dark));
 
         let shared_state = Arc::new(Mutex::new(SharedAppState {
-            connected: false,
-            stats: AppStats::default(),
-            config: AppConfig::default(),
-            volumes: Vec::new(),
-            flush_status: AppFlushStatus::default(),
-            l2_topology: Vec::new(),
-            estimated_makespan_us: 0.0,
-            rebalance: crate::ipc_client::RebalanceStatus::default(),
-            error_msg: None,
+            snapshot: Arc::new(UiSnapshot {
+                connected: false,
+                stats: AppStats::default(),
+                config: AppConfig::default(),
+                volumes: Vec::new(),
+                flush_status: AppFlushStatus::default(),
+                l2_topology: Vec::new(),
+                estimated_makespan_us: 0.0,
+                rebalance: crate::ipc_client::RebalanceStatus::default(),
+                error_msg: None,
+            }),
             status_msg: None,
         }));
 
@@ -130,9 +135,12 @@ impl NovaCacheApp {
         let state_clone = shared_state.clone();
         let system_mode = system_mode::query_system_driver_mode();
         let should_auto_launch = auto_launch_service && system_mode.test_mode;
+        let minimized = Arc::new(AtomicBool::new(false));
+        let min_clone = minimized.clone();
+        let ctx_clone = cc.egui_ctx.clone();
 
         thread::spawn(move || {
-            run_ipc_worker(state_clone, command_rx, should_auto_launch);
+            run_ipc_worker(state_clone, command_rx, should_auto_launch, ctx_clone, min_clone);
         });
 
         Self {
@@ -153,9 +161,10 @@ impl NovaCacheApp {
             system_mode,
             startup_enabled: system_mode::is_startup_shortcut_enabled(),
             confirm_test_mode_action: None,
-            window_rect,
+            window_pos,
+            minimized,
             bench_rx: None,
-            bench_output: Vec::new(),
+            bench_output: VecDeque::new(),
             test_mode: TestMode::None,
             corrupted_drives: Vec::new(),
             needs_reboot: false,
@@ -164,7 +173,6 @@ impl NovaCacheApp {
             hdd_lat_history: VecDeque::with_capacity(MAX_HISTORY_SAMPLES),
             l1_lat_history: VecDeque::with_capacity(MAX_HISTORY_SAMPLES),
             last_sample_at: Instant::now() - Duration::from_secs(1),
-            last_sys_mode_check: Instant::now(),
         }
     }
 
@@ -172,28 +180,36 @@ impl NovaCacheApp {
         self.toast = Some((msg.into(), is_error, Instant::now()));
     }
 
-    pub fn launch_memtest(&mut self) {
+    pub fn launch_memtest(&mut self, ctx: &egui::Context) {
         if let Some(path) = find_tool_exe("memtest.exe") {
             match std::process::Command::new(path)
                 .creation_flags(CREATE_NO_WINDOW)
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
                 .spawn()
             {
                 Ok(mut child) => {
                     self.bench_output.clear();
+                    self.corrupted_drives.clear();
+                    self.needs_reboot = false;
                     self.test_mode = TestMode::Performance;
                     let (tx, rx) = mpsc::channel();
                     self.bench_rx = Some(rx);
-                    if let Some(stdout) = child.stdout.take() {
-                        thread::spawn(move || {
+                    let ctx_wake = ctx.clone();
+                    thread::spawn(move || {
+                        if let Some(stdout) = child.stdout.take() {
                             use std::io::{BufRead, BufReader};
                             let reader = BufReader::new(stdout);
                             for line in reader.lines().map_while(Result::ok) {
-                                let _ = tx.send(line);
+                                if tx.send(line).is_err() {
+                                    break;
+                                }
+                                ctx_wake.request_repaint();
                             }
-                        });
-                    }
+                        }
+                        let _ = child.wait();
+                        ctx_wake.request_repaint();
+                    });
                 }
                 Err(e) => {
                     self.show_toast(format!("Failed to launch memtest: {}", e), true);
@@ -207,10 +223,19 @@ impl NovaCacheApp {
         }
     }
 
-    pub fn launch_bench(&mut self, config: &AppConfig) {
+    pub fn launch_bench(&mut self, ctx: &egui::Context, config: &AppConfig) {
+        let drive_opt = config
+            .l2_backends
+            .first()
+            .and_then(|p| p.chars().next())
+            .or_else(|| (!config.l2_path.is_empty()).then(|| config.l2_path.chars().next()).flatten())
+            .filter(|c| c.is_ascii_alphabetic() && c.to_ascii_uppercase() != 'C');
+        let Some(drive) = drive_opt else {
+            self.show_toast("Configure a non-system L2 cache drive before benchmarking.", true);
+            return;
+        };
         if let Some(path) = find_tool_exe("nova-bench.exe") {
-            let drive = config.l2_path.chars().next().unwrap_or('C');
-            let size = config.l2_size_gb;
+            let size = config.l2_size_gb.max(1);
             match std::process::Command::new(path)
                 .creation_flags(CREATE_NO_WINDOW)
                 .arg("--drive")
@@ -218,7 +243,7 @@ impl NovaCacheApp {
                 .arg("--size")
                 .arg(size.to_string())
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
                 .spawn()
             {
                 Ok(mut child) => {
@@ -226,15 +251,21 @@ impl NovaCacheApp {
                     self.test_mode = TestMode::Benchmark;
                     let (tx, rx) = mpsc::channel();
                     self.bench_rx = Some(rx);
-                    if let Some(stdout) = child.stdout.take() {
-                        thread::spawn(move || {
+                    let ctx_wake = ctx.clone();
+                    thread::spawn(move || {
+                        if let Some(stdout) = child.stdout.take() {
                             use std::io::{BufRead, BufReader};
                             let reader = BufReader::new(stdout);
                             for line in reader.lines().map_while(Result::ok) {
-                                let _ = tx.send(line);
+                                if tx.send(line).is_err() {
+                                    break;
+                                }
+                                ctx_wake.request_repaint();
                             }
-                        });
-                    }
+                        }
+                        let _ = child.wait();
+                        ctx_wake.request_repaint();
+                    });
                 }
                 Err(e) => {
                     self.show_toast(format!("Failed to launch benchmark: {}", e), true);
@@ -251,7 +282,12 @@ impl NovaCacheApp {
 
 impl eframe::App for NovaCacheApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Resolve theme mode (Light / System / Dark) and apply visuals when changed
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        self.minimized.store(is_minimized, Ordering::Relaxed);
+        if is_minimized {
+            return;
+        }
+
         let is_dark = theme::resolve_is_dark(ctx, self.theme_mode);
         let palette = Palette::for_dark(is_dark);
         if self.applied_dark != Some(is_dark) {
@@ -261,26 +297,18 @@ impl eframe::App for NovaCacheApp {
 
         let (snapshot, incoming_status) = {
             let mut state = self.shared_state.lock().unwrap_or_else(|e| e.into_inner());
-            let snap = UiSnapshot {
-                connected: state.connected,
-                stats: state.stats.clone(),
-                config: state.config.clone(),
-                volumes: state.volumes.clone(),
-                flush_status: state.flush_status.clone(),
-                l2_topology: state.l2_topology.clone(),
-                estimated_makespan_us: state.estimated_makespan_us,
-                rebalance: state.rebalance.clone(),
-                error_msg: state.error_msg.clone(),
-            };
-            (snap, state.status_msg.take())
+            (Arc::clone(&state.snapshot), state.status_msg.take())
         };
 
         if let Some((msg, is_error)) = incoming_status {
             self.show_toast(msg, is_error);
         }
         if let Some((_, _, created)) = &self.toast {
-            if created.elapsed() >= Duration::from_secs(6) {
+            let elapsed = created.elapsed();
+            if elapsed >= Duration::from_secs(6) {
                 self.toast = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_secs(6) - elapsed);
             }
         }
 
@@ -290,17 +318,16 @@ impl eframe::App for NovaCacheApp {
         if self.l2_input.is_empty() && snapshot.config.l2_size_gb > 0 {
             self.l2_input = snapshot.config.l2_size_gb.to_string();
         }
+        self.backend_size_inputs
+            .retain(|id, _| snapshot.l2_topology.iter().any(|b| b.id == *id));
 
         ctx.input(|i| {
             if let Some(rect) = i.viewport().inner_rect {
-                self.window_rect = (rect.min.x, rect.min.y, rect.width(), rect.height());
+                if rect.min.x > -10_000.0 && rect.min.y > -10_000.0 {
+                    self.window_pos = (rect.min.x, rect.min.y);
+                }
             }
         });
-
-        if self.last_sys_mode_check.elapsed() >= Duration::from_secs(5) {
-            self.system_mode = system_mode::query_system_driver_mode();
-            self.last_sys_mode_check = Instant::now();
-        }
 
         while let Ok(outcome) = self.sys_action_rx.try_recv() {
             self.sys_action_busy = false;
@@ -361,7 +388,10 @@ impl eframe::App for NovaCacheApp {
                                 }
                             }
                         }
-                        self.bench_output.push(line);
+                        if self.bench_output.len() >= MAX_BENCH_LINES {
+                            self.bench_output.pop_front();
+                        }
+                        self.bench_output.push_back(line);
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
@@ -381,12 +411,10 @@ impl eframe::App for NovaCacheApp {
 
         views::render_app(self, ctx, &palette, &snapshot);
 
-        let repaint_ms = if !snapshot.connected || self.bench_rx.is_some() || self.sys_action_busy {
-            33
-        } else {
-            250
-        };
-        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+        // Animate spinner only while actively connecting in Test Mode; otherwise event-driven via ctx.request_repaint().
+        if !snapshot.connected && self.system_mode.test_mode {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
     }
 }
 
@@ -423,12 +451,21 @@ fn find_tool_exe(name: &str) -> Option<PathBuf> {
     let exe_dir = exe_path.parent()?;
     let candidates = [
         exe_dir.join(name),
+        exe_dir.join(r"..\..\target\release").join(name),
+        exe_dir.join(r"..\..\target\debug").join(name),
         exe_dir.join(r"..\..\..\target\release").join(name),
         exe_dir.join(r"..\..\..\target\debug").join(name),
     ];
     for c in candidates {
         if c.exists() {
-            return c.canonicalize().ok();
+            if let Ok(canon) = c.canonicalize() {
+                let s = canon.to_string_lossy();
+                return Some(if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                    PathBuf::from(stripped)
+                } else {
+                    canon
+                });
+            }
         }
     }
     None
@@ -441,7 +478,7 @@ fn gui_state_path() -> PathBuf {
         .unwrap_or_default()
 }
 
-fn load_gui_state() -> (f32, f32, f32, f32, ThemeMode) {
+fn load_gui_state() -> (f32, f32, ThemeMode) {
     let path = gui_state_path();
     if let Ok(content) = std::fs::read_to_string(&path) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
@@ -452,22 +489,10 @@ fn load_gui_state() -> (f32, f32, f32, f32, ThemeMode) {
                 .and_then(|v| v.as_str())
                 .map(ThemeMode::from_str)
                 .unwrap_or(ThemeMode::System);
-            return (
-                x.max(0.0),
-                y.max(0.0),
-                FIXED_WINDOW_WIDTH,
-                FIXED_WINDOW_HEIGHT,
-                theme,
-            );
+            return (x, y, theme);
         }
     }
-    (
-        100.0,
-        80.0,
-        FIXED_WINDOW_WIDTH,
-        FIXED_WINDOW_HEIGHT,
-        ThemeMode::System,
-    )
+    (100.0, 80.0, ThemeMode::System)
 }
 
 fn save_gui_state(x: f32, y: f32, theme: ThemeMode) {
@@ -476,10 +501,8 @@ fn save_gui_state(x: f32, y: f32, theme: ThemeMode) {
         let _ = std::fs::create_dir_all(parent);
     }
     let json = serde_json::json!({
-        "x": x.max(0.0),
-        "y": y.max(0.0),
-        "width": FIXED_WINDOW_WIDTH,
-        "height": FIXED_WINDOW_HEIGHT,
+        "x": x,
+        "y": y,
         "theme": theme.as_str(),
     });
     let _ = std::fs::write(
@@ -512,14 +535,15 @@ fn main() -> Result<()> {
             .collect();
         unsafe {
             let _handle = CreateMutexW(None, true, PCWSTR(name.as_ptr()));
-            if GetLastError() == ERROR_ALREADY_EXISTS {
+            let err = GetLastError();
+            if err == ERROR_ALREADY_EXISTS || err == ERROR_ACCESS_DENIED {
                 std::process::exit(0);
             }
         }
     }
 
     let auto_launch = !std::env::args().any(|a| a == "--no-launch");
-    let (pos_x, pos_y, win_w, win_h, theme_mode) = load_gui_state();
+    let (pos_x, pos_y, theme_mode) = load_gui_state();
     let app_icon = Arc::new(theme::create_app_icon());
 
     let native_options = eframe::NativeOptions {
@@ -535,7 +559,7 @@ fn main() -> Result<()> {
         ..Default::default()
     };
 
-    let rect = (pos_x, pos_y, win_w, win_h);
+    let pos = (pos_x, pos_y);
     eframe::run_native(
         "Nova Cache v1.1.0",
         native_options,
@@ -543,7 +567,7 @@ fn main() -> Result<()> {
             Ok(Box::new(NovaCacheApp::new(
                 cc,
                 auto_launch,
-                rect,
+                pos,
                 theme_mode,
             )))
         }),
@@ -566,15 +590,17 @@ mod gui_layout_tests {
         let (sys_action_tx, sys_action_rx) = mpsc::channel();
         std::mem::ManuallyDrop::new(NovaCacheApp {
             shared_state: Arc::new(Mutex::new(SharedAppState {
-                connected: true,
-                stats: AppStats::default(),
-                config: AppConfig::default(),
-                volumes: Vec::new(),
-                flush_status: AppFlushStatus::default(),
-                l2_topology: Vec::new(),
-                estimated_makespan_us: 0.0,
-                rebalance: ipc_client::RebalanceStatus::default(),
-                error_msg: None,
+                snapshot: Arc::new(UiSnapshot {
+                    connected: true,
+                    stats: AppStats::default(),
+                    config: AppConfig::default(),
+                    volumes: Vec::new(),
+                    flush_status: AppFlushStatus::default(),
+                    l2_topology: Vec::new(),
+                    estimated_makespan_us: 0.0,
+                    rebalance: ipc_client::RebalanceStatus::default(),
+                    error_msg: None,
+                }),
                 status_msg: None,
             })),
             command_tx,
@@ -593,9 +619,10 @@ mod gui_layout_tests {
             system_mode: system_mode::SystemDriverMode { test_mode: true, ..Default::default() },
             startup_enabled: false,
             confirm_test_mode_action: None,
-            window_rect: (0.0, 0.0, 1024.0, 684.0),
+            window_pos: (0.0, 0.0),
+            minimized: Arc::new(AtomicBool::new(false)),
             bench_rx: None,
-            bench_output: Vec::new(),
+            bench_output: VecDeque::new(),
             test_mode: TestMode::None,
             corrupted_drives: Vec::new(),
             needs_reboot: false,
@@ -604,7 +631,6 @@ mod gui_layout_tests {
             hdd_lat_history: [52000.0, 53000.0, 52684.0].into_iter().collect(),
             l1_lat_history: [1.0, 2.0, 1.0].into_iter().collect(),
             last_sample_at: Instant::now(),
-            last_sys_mode_check: Instant::now(),
         })
     }
 
@@ -623,7 +649,7 @@ mod gui_layout_tests {
                 l2_compressed_blocks: 1856, l2_bytes_saved: 63858278,
                 ..Default::default()
             },
-            config: AppConfig { l1_size_mb: 2048, l2_size_gb: 337, block_size_kb: 64, ..Default::default() },
+            config: AppConfig { l1_size_mb: 2048, l2_size_gb: 337, ..Default::default() },
             volumes: vec![ipc_client::VolumeInfo { volume: "D:".into(), enabled: true, ..Default::default() }],
             flush_status: AppFlushStatus { write_back_enabled: true, ..Default::default() },
             l2_topology: Vec::new(),
@@ -731,15 +757,17 @@ mod gui_layout_tests {
         let (sys_action_tx, sys_action_rx) = mpsc::channel();
         let app = NovaCacheApp {
             shared_state: Arc::new(Mutex::new(SharedAppState {
-                connected: true,
-                stats: AppStats::default(),
-                config: AppConfig::default(),
-                volumes: Vec::new(),
-                flush_status: AppFlushStatus::default(),
-                l2_topology: Vec::new(),
-                estimated_makespan_us: 0.0,
-                rebalance: ipc_client::RebalanceStatus::default(),
-                error_msg: None,
+                snapshot: Arc::new(UiSnapshot {
+                    connected: true,
+                    stats: AppStats::default(),
+                    config: AppConfig::default(),
+                    volumes: Vec::new(),
+                    flush_status: AppFlushStatus::default(),
+                    l2_topology: Vec::new(),
+                    estimated_makespan_us: 0.0,
+                    rebalance: ipc_client::RebalanceStatus::default(),
+                    error_msg: None,
+                }),
                 status_msg: None,
             })),
             command_tx,
@@ -758,9 +786,10 @@ mod gui_layout_tests {
             system_mode: system_mode::SystemDriverMode::default(),
             startup_enabled: false,
             confirm_test_mode_action: None,
-            window_rect: (0.0, 0.0, 1024.0, 684.0),
+            window_pos: (0.0, 0.0),
+            minimized: Arc::new(AtomicBool::new(false)),
             bench_rx: None,
-            bench_output: Vec::new(),
+            bench_output: VecDeque::new(),
             test_mode: TestMode::None,
             corrupted_drives: Vec::new(),
             needs_reboot: false,
@@ -769,7 +798,6 @@ mod gui_layout_tests {
             hdd_lat_history: VecDeque::new(),
             l1_lat_history: VecDeque::new(),
             last_sample_at: Instant::now(),
-            last_sys_mode_check: Instant::now(),
         };
         drop(app);
         let sent: Vec<IpcCommand> = command_rx.try_iter().collect();

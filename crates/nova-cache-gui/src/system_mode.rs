@@ -300,11 +300,10 @@ fn launch_service_admin_args(
                 unsafe {
                     let _ = CloseHandle(h_proc);
                 }
-                let _ = std::fs::remove_file(&result_path);
                 SystemActionOutcome {
                     kind,
                     ok: false,
-                    message: "Timed out waiting for elevated helper to finish.".to_string(),
+                    message: "Timed out waiting for elevated helper (it may still be running).".to_string(),
                 }
             };
             let _ = tx.send(outcome);
@@ -313,8 +312,9 @@ fn launch_service_admin_args(
         let _ = std::fs::remove_file(&result_path);
         let _ = tx.send(SystemActionOutcome {
             kind,
-            ok: true,
-            message: default_ok_owned,
+            ok: false,
+            message: "Elevated helper launched without a process handle; verify result manually."
+                .to_string(),
         });
     }
 
@@ -406,10 +406,6 @@ pub fn is_startup_shortcut_enabled() -> bool {
     startup_shortcut_path().map(|p| p.exists()).unwrap_or(false)
 }
 
-fn ps_quote(s: &str) -> String {
-    s.replace('\'', "''")
-}
-
 pub fn set_startup_shortcut_at(
     lnk_path: &std::path::Path,
     target_exe: &std::path::Path,
@@ -429,37 +425,97 @@ pub fn set_startup_shortcut_at(
             .map_err(|e| format!("Failed to create Startup folder: {}", e))?;
     }
 
-    let lnk = ps_quote(&lnk_path.to_string_lossy().replace("\\\\?\\", ""));
-    let tgt = ps_quote(&target_exe.to_string_lossy().replace("\\\\?\\", ""));
-    let cwd = ps_quote(&work_dir.to_string_lossy().replace("\\\\?\\", ""));
-    let script = format!(
-        "$ws = New-Object -ComObject WScript.Shell; \
-         $sc = $ws.CreateShortcut('{lnk}'); \
-         $sc.TargetPath = '{tgt}'; \
-         $sc.WorkingDirectory = '{cwd}'; \
-         $sc.IconLocation = '{tgt},0'; \
-         $sc.Description = 'Nova Cache'; \
-         $sc.Save()"
-    );
+    use windows::core::{Interface, HSTRING};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let status = std::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            &script,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map_err(|e| format!("Failed to invoke PowerShell: {}", e))?;
-    if !status.success() || !lnk_path.exists() {
+    let lnk = lnk_path.to_string_lossy().replace("\\\\?\\", "");
+    let tgt = target_exe.to_string_lossy().replace("\\\\?\\", "");
+    let cwd = work_dir.to_string_lossy().replace("\\\\?\\", "");
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let need_uninit = hr.is_ok();
+        let res = (|| -> Result<(), String> {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("CoCreateInstance(ShellLink) failed: {:?}", e))?;
+            link.SetPath(&HSTRING::from(tgt.as_str()))
+                .map_err(|e| format!("IShellLinkW::SetPath failed: {:?}", e))?;
+            link.SetWorkingDirectory(&HSTRING::from(cwd.as_str()))
+                .map_err(|e| format!("IShellLinkW::SetWorkingDirectory failed: {:?}", e))?;
+            link.SetIconLocation(&HSTRING::from(tgt.as_str()), 0)
+                .map_err(|e| format!("IShellLinkW::SetIconLocation failed: {:?}", e))?;
+            link.SetDescription(&HSTRING::from("Nova Cache"))
+                .map_err(|e| format!("IShellLinkW::SetDescription failed: {:?}", e))?;
+            let persist: IPersistFile = link
+                .cast()
+                .map_err(|e| format!("QueryInterface(IPersistFile) failed: {:?}", e))?;
+            persist
+                .Save(&HSTRING::from(lnk.as_str()), true)
+                .map_err(|e| format!("IPersistFile::Save failed: {:?}", e))?;
+            Ok(())
+        })();
+        if need_uninit {
+            CoUninitialize();
+        }
+        res?;
+    }
+
+    if !lnk_path.exists() {
         return Err("Failed to create Windows startup shortcut.".to_string());
     }
     Ok(())
+}
+
+pub fn reboot_system_now(reason: &str) -> Result<(), String> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Shutdown::{
+        InitiateSystemShutdownExW, SHTDN_REASON_MAJOR_OPERATINGSYSTEM,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+        .map_err(|e| format!("OpenProcessToken failed: {:?}", e))?;
+        let priv_w: Vec<u16> = "SeShutdownPrivilege\0".encode_utf16().collect();
+        let mut luid = LUID::default();
+        let ok = LookupPrivilegeValueW(None, PCWSTR(priv_w.as_ptr()), &mut luid);
+        if ok.is_ok() {
+            let tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            let _ = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
+        }
+        let _ = CloseHandle(token);
+
+        let mut msg_w: Vec<u16> = reason.encode_utf16().chain(std::iter::once(0)).collect();
+        InitiateSystemShutdownExW(
+            PCWSTR::null(),
+            PWSTR(msg_w.as_mut_ptr()),
+            10,
+            false,
+            true,
+            SHTDN_REASON_MAJOR_OPERATINGSYSTEM,
+        )
+        .map_err(|e| format!("InitiateSystemShutdownExW failed: {:?}", e))
+    }
 }
 
 pub fn set_startup_shortcut_enabled(enable: bool) -> Result<(), String> {

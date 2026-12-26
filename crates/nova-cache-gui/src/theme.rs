@@ -143,11 +143,15 @@ pub fn snap_pos(ui: &egui::Ui, pos: Pos2) -> Pos2 {
 }
 
 pub fn bold_font(size: f32) -> FontId {
-    FontId::new(size.round(), FontFamily::Name("bold".into()))
+    static BOLD_FAMILY: std::sync::OnceLock<FontFamily> = std::sync::OnceLock::new();
+    let fam = BOLD_FAMILY.get_or_init(|| FontFamily::Name("bold".into()));
+    FontId::new(size.round(), fam.clone())
 }
 
-pub fn heading_font(size: f32) -> FontId {
-    FontId::new(size.round(), FontFamily::Name("heading".into()))
+fn heading_font(size: f32) -> FontId {
+    static HEADING_FAMILY: std::sync::OnceLock<FontFamily> = std::sync::OnceLock::new();
+    let fam = HEADING_FAMILY.get_or_init(|| FontFamily::Name("heading".into()));
+    FontId::new(size.round(), fam.clone())
 }
 
 pub fn semibold_text(text: impl Into<String>, size: f32, color: Color32) -> egui::RichText {
@@ -181,22 +185,23 @@ pub fn init_fonts(ctx: &egui::Context) {
         }
     }
 
-    // Semibold for UI emphasis: nav labels, buttons, badges, card titles
     let mut bold_chain = fonts
         .families
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    for path in [
-        r"C:\Windows\Fonts\seguisb.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-    ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("win_sb".into(), Arc::new(FontData::from_owned(bytes)));
-            bold_chain.insert(0, "win_sb".into());
-            break;
+    if !fonts.font_data.contains_key("win_regular") {
+        for path in [
+            r"C:\Windows\Fonts\seguisb.ttf",
+            r"C:\Windows\Fonts\segoeui.ttf",
+        ] {
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts
+                    .font_data
+                    .insert("win_sb".into(), Arc::new(FontData::from_owned(bytes)));
+                bold_chain.insert(0, "win_sb".into());
+                break;
+            }
         }
     }
     fonts
@@ -391,18 +396,33 @@ fn ink_center(galley: &egui::Galley) -> Pos2 {
     }
 }
 
-pub fn paint_pill_badge(ui: &egui::Ui, rect: Rect, text: &str, fg: Color32, bg: Color32) {
-    let galley = ui.painter().layout_no_wrap(text.to_string(), bold_font(11.0), fg);
-    ui.painter().rect_filled(rect, CornerRadius::same((rect.height() * 0.5) as u8), bg);
+pub fn paint_pill_badge_galley(
+    ui: &egui::Ui,
+    rect: Rect,
+    galley: Arc<egui::Galley>,
+    fg: Color32,
+    bg: Color32,
+) {
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same((rect.height() * 0.5) as u8), bg);
     let pos = rect.center() - ink_center(&galley).to_vec2();
     ui.painter().galley(snap_pos(ui, pos), galley, fg);
 }
 
+pub fn paint_pill_badge(ui: &egui::Ui, rect: Rect, text: &str, fg: Color32, bg: Color32) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), bold_font(11.0), fg);
+    paint_pill_badge_galley(ui, rect, galley, fg, bg);
+}
+
 pub fn pill_badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
-    let galley = ui.painter().layout_no_wrap(text.to_string(), bold_font(11.0), fg);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), bold_font(11.0), fg);
     let desired = Vec2::new((galley.size().x + 16.0).ceil().max(24.0), 22.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
-    paint_pill_badge(ui, rect, text, fg, bg);
+    paint_pill_badge_galley(ui, rect, galley, fg, bg);
 }
 
 pub fn status_pill(ui: &mut egui::Ui, p: &Palette, text: &str, dot_color: Color32, bg: Color32) {
@@ -599,9 +619,10 @@ pub fn sparkline_chart(
         mesh.add_triangle(base_idx, base_idx + 2, base_idx + 3);
     }
     painter.add(egui::Shape::mesh(mesh));
-    painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.4, stroke_color)));
+    let last_pt = pts.last().copied();
+    painter.add(egui::Shape::line(pts, Stroke::new(2.4, stroke_color)));
 
-    if let Some(&last) = pts.last() {
+    if let Some(last) = last_pt {
         painter.circle_filled(last, 4.0, stroke_color);
         painter.circle_stroke(
             last,
@@ -701,8 +722,9 @@ pub fn dual_sparkline_chart(
                 Pos2::new(x, y)
             })
             .collect();
-        painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.4, col)));
-        if let Some(&last) = pts.last() {
+        let last_pt = pts.last().copied();
+        painter.add(egui::Shape::line(pts, Stroke::new(2.4, col)));
+        if let Some(last) = last_pt {
             painter.circle_filled(last, 3.5, col);
         }
     };
