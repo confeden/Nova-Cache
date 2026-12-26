@@ -107,12 +107,19 @@ jobs:
 
           # Also pass NuGet SDK cpp shared/um include dir if km headers came from NuGet
           $sdkCppInc = ""
-          if ($wdkDir) {
-            $sdkCppDir = Get-ChildItem "$wdkDir\Microsoft.Windows.SDK.cpp*\c\Include" -Directory -ErrorAction SilentlyContinue |
-              Sort-Object { [Version]$_.Name } -Descending | Select-Object -First 1
-            if ($sdkCppDir) { $sdkCppInc = $sdkCppDir.FullName }
+          if ($wdkDir -and (Test-Path $wdkDir)) {
+            foreach ($cand in @(
+              "$wdkDir\Microsoft.Windows.SDK.cpp\c\Include\$kitVer",
+              "$wdkDir\Microsoft.Windows.SDK.cpp\c\Include"
+            )) {
+              if (Test-Path (Join-Path $cand "shared")) {
+                $sdkCppInc = $cand
+                break
+              }
+            }
           }
           if (-not $sdkCppInc -and $installedSdk) { $sdkCppInc = $installedSdk.FullName }
+          Write-Host "Using SDK shared/um include root: $sdkCppInc"
           "sdk_cpp_inc=$sdkCppInc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
           # Detect available MSVC PlatformToolset (under VC\v*\Platforms\x64\PlatformToolsets\v14*)
@@ -163,6 +170,7 @@ jobs:
           $xml = $xml -replace '<PlatformToolset>v145</PlatformToolset>', "<PlatformToolset>$toolset</PlatformToolset>"
           Set-Content -Path $projPath -Value $xml -Encoding utf8
 
+          Write-Host "Driver build paths: kitInc=$kitInc | sharedInc=$sharedInc | umInc=$umInc | kitLib=$kitLib | sdkVer=$sdkVer | toolset=$toolset"
           & $msbuild $projPath "/p:Configuration=Release" "/p:Platform=x64" "/p:WindowsTargetPlatformVersion=$sdkVer" "/p:PlatformToolset=$toolset" "/t:Build" "/v:minimal" /m
           if ($LASTEXITCODE -ne 0) {
             throw "MSBuild driver build failed"
