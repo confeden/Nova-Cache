@@ -399,32 +399,77 @@ pub fn format_l2_drive(
 
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         use std::process::Command;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            OPEN_EXISTING,
+        };
+        use windows::Win32::System::IO::DeviceIoControl;
 
-        let ps_cmd = format!(
-            "Format-Volume -DriveLetter '{}' -FileSystem NTFS -AllocationUnitSize 65536 -NewFileSystemLabel '{}' -Full:$false -Confirm:$false -Force | Out-Null",
-            ch, vol_label
-        );
-        let status = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const FSCTL_SET_PERSISTENT_VOLUME_STATE: u32 = 0x0009_0238;
+        const PERSISTENT_VOLUME_STATE_SHORT_NAME_CREATION_DISABLED: u32 = 0x0000_0001;
+
+        let drive_arg = format!("{}:", ch);
+        let label_arg = format!("/V:{}", vol_label);
+        let status = Command::new("format.com")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([&drive_arg, "/FS:NTFS", "/A:64K", &label_arg, "/Q", "/Y"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .status()?;
 
         if !status.success() {
             bail!(
-                "Format-Volume failed for {}:\\ with exit code {:?}",
+                "format.com failed for {}:\\ with exit code {:?}",
                 ch,
                 status.code()
             );
         }
 
-        // Best-effort post-format optimizations for lower metadata overhead
-        let _ = Command::new("fsutil")
-            .args(["8dot3name", "set", &format!("{}:", ch), "1"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        // Disable 8.3 short-name generation natively via FSCTL_SET_PERSISTENT_VOLUME_STATE
+        let vol_path = format!("\\\\.\\{}:\0", ch);
+        let wide: Vec<u16> = vol_path.encode_utf16().collect();
+        unsafe {
+            if let Ok(handle) = CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                0xC000_0000, // GENERIC_READ | GENERIC_WRITE
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            ) {
+                #[repr(C)]
+                struct PersistentVolumeStateBuf {
+                    version: u32,
+                    mask: u32,
+                    flags: u32,
+                    reserved: u32,
+                }
+                let state = PersistentVolumeStateBuf {
+                    version: 1,
+                    mask: PERSISTENT_VOLUME_STATE_SHORT_NAME_CREATION_DISABLED,
+                    flags: PERSISTENT_VOLUME_STATE_SHORT_NAME_CREATION_DISABLED,
+                    reserved: 0,
+                };
+                let mut returned = 0u32;
+                let _ = DeviceIoControl(
+                    handle,
+                    FSCTL_SET_PERSISTENT_VOLUME_STATE,
+                    Some(&state as *const _ as *const _),
+                    std::mem::size_of::<PersistentVolumeStateBuf>() as u32,
+                    None,
+                    0,
+                    Some(&mut returned),
+                    None,
+                );
+                let _ = CloseHandle(handle);
+            }
+        }
 
         let _ = set_not_content_indexed(Path::new(&format!("{}:\\", ch)));
     }

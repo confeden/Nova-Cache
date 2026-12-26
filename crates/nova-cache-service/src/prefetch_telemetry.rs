@@ -720,7 +720,6 @@ impl PrefetchTelemetry {
         let mut inner = self.inner.lock();
         match reason {
             LeapRejectReason::NoPattern => inner.leap_funnel.no_pattern += 1,
-            LeapRejectReason::StreakTooShort => inner.leap_funnel.streak_too_short += 1,
             LeapRejectReason::Debounced => inner.leap_funnel.debounced += 1,
             LeapRejectReason::AlreadyRecent => inner.leap_funnel.already_recent += 1,
             LeapRejectReason::Underflow => inner.leap_funnel.underflow += 1,
@@ -974,9 +973,10 @@ impl PrefetchTelemetry {
     }
 
     pub fn tick_1s(&self, now_ms: u64) {
-        // Prune stale tracked prefetch entries (>30s old) so inflight never saturates at 16,384.
-        self.inflight
-            .retain(|_, v| now_ms.saturating_sub(v.enqueued_ms) <= 30_000);
+        if !self.inflight.is_empty() {
+            self.inflight
+                .retain(|_, v| now_ms.saturating_sub(v.enqueued_ms) <= 30_000);
+        }
 
         let to_finalize = {
             let mut inner = self.inner.lock();

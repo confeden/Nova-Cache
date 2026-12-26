@@ -39,8 +39,6 @@ fn process_job(
     state: &Arc<crate::orchestrator::ServiceStateShared>,
     is_drain: bool,
 ) {
-    // Single-owner cancellation & generation check: if the block was overwritten/invalidated
-    // while queued, l2_writer owns this slot and reclaims it exactly once (no double-free).
     let gen_ok = state.snapshot_gen(job.block_id, job.volume_id, job.file_object as u64)
         == (job.expected_block_gen, job.expected_file_gen);
     if !gen_ok
@@ -57,31 +55,44 @@ fn process_job(
     }
 
     let backend_id = job.slot.backend as u8;
-    let pool_healthy = state.l2_pool.read().is_backend_healthy(backend_id);
-    if !pool_healthy {
-        // Backend detached/unplugged mid-flight — protect block in L1 and try failover once
-        ensure_l1_backup(state, &job);
-        if !is_drain && !job.retried {
-            let chunk_idx = job.offset / state.l2_pool.read().block_size().max(1) as u64;
+    let (pool_healthy, block_size, is_overflow, failover_slot) = {
+        let pool = state.l2_pool.read();
+        let healthy = pool.is_backend_healthy(backend_id);
+        let bs = pool.block_size().max(1);
+        let overflow = pool.placement_plan().role_of(backend_id) == BackendTierRole::ColdOverflow;
+        let retry_slot = if !healthy && !is_drain && !job.retried {
+            let chunk_idx = job.offset / bs as u64;
             let class = if job.is_sequential {
                 PlacementClass::ParallelStripe
             } else {
                 PlacementClass::LatencyCritical
             };
-            if let Some(new_slot) =
-                state
-                    .l2_pool
-                    .read()
-                    .allocate_placed(job.file_object as u64, chunk_idx, class)
-            {
-                let retry_job = L2WriteJob {
-                    slot: new_slot,
-                    retried: true,
-                    ..job
-                };
-                let _ = state.l2_writer_tx.send(retry_job);
-                return;
+            pool.allocate_placed(job.file_object as u64, chunk_idx, class)
+        } else {
+            None
+        };
+        if !healthy {
+            state.l2_priority.clear_slot_on(job.slot.backend, job.slot.slot);
+            pool.free(&job.slot);
+        }
+        (healthy, bs, overflow, retry_slot)
+    };
+
+    if !pool_healthy {
+        ensure_l1_backup(state, &job);
+        if let Some(new_slot) = failover_slot {
+            let block_id = job.block_id;
+            let retry_job = L2WriteJob {
+                slot: new_slot.clone(),
+                retried: true,
+                ..job
+            };
+            if state.l2_writer_tx.send(retry_job).is_err() {
+                state.l2_pool.read().free(&new_slot);
+                state.inflight_l2_blocks.remove(&block_id);
+                state.pending_l2_writes.remove(&block_id);
             }
+            return;
         }
         state.inflight_l2_blocks.remove(&job.block_id);
         state.pending_l2_writes.remove(&job.block_id);
@@ -89,16 +100,9 @@ fn process_job(
     }
 
     let mut slot = job.slot.clone();
-    let is_full_block = job.data.len() == 65_536;
+    let is_full_block = job.data.len() == block_size;
     let file_key = (job.volume_id, job.file_object as u64);
     let allow_compress = if is_full_block {
-        let is_overflow = state
-            .l2_pool
-            .read()
-            .placement_plan()
-            .role_of(backend_id)
-            == BackendTierRole::ColdOverflow;
-        // Probe slightly longer on slower overflow/USB tiers where compression boosts read throughput.
         let fail_limit: u8 = if is_overflow { 8 } else { 2 };
         let streak = state
             .lz4_fail_streaks
@@ -179,7 +183,8 @@ fn process_job(
                         state.l2_comp_len_map.remove(&job.block_id);
                     }
 
-                    if let Some(wal) = state.l2_meta_wals.get(&backend_id).map(|v| v.value().clone()) {
+                    if let Some(wal) = state.l2_meta_wals.get(&backend_id).map(|v| v.value().clone())
+                    {
                         let _ = wal.append_put(
                             slot.slot,
                             slot.comp_len,
@@ -226,7 +231,6 @@ fn process_job(
                 }
             };
             if !still_valid {
-                // Block was invalidated/overwritten while async L2 write was in flight — reclaim slot without publishing.
                 state.l2_comp_len_map.remove(&job.block_id);
                 state.l2_pool.read().free(&slot);
                 state.l2_priority.clear_slot_on(slot.backend, slot.slot);
@@ -243,34 +247,37 @@ fn process_job(
             state.remove_l2_resident(job.block_id);
             state.l2_comp_len_map.remove(&job.block_id);
             state.l2_priority.clear_slot_on(slot.backend, slot.slot);
-            // Guarantee L1 RAM retains the block so nothing is lost on unplug
             ensure_l1_backup(state, &job);
-            // Isolate ONLY the faulted backend — other healthy L2 drives continue serving!
             state.handle_backend_fault(backend_id, "L2 write I/O error");
 
             if !is_drain && !job.retried {
-                let chunk_idx = job.offset / state.l2_pool.read().block_size().max(1) as u64;
+                let pool = state.l2_pool.read();
+                let chunk_idx = job.offset / pool.block_size().max(1) as u64;
                 let class = if job.is_sequential {
                     PlacementClass::ParallelStripe
                 } else {
                     PlacementClass::LatencyCritical
                 };
                 if let Some(new_slot) =
-                    state
-                        .l2_pool
-                        .read()
-                        .allocate_placed(job.file_object as u64, chunk_idx, class)
+                    pool.allocate_placed(job.file_object as u64, chunk_idx, class)
                 {
+                    drop(pool);
                     warn!(
                         "L2 writer: failing over block 0x{:016X} from backend {} to backend {}",
                         job.block_id, backend_id, new_slot.backend
                     );
+                    let block_id = job.block_id;
                     let retry_job = L2WriteJob {
-                        slot: new_slot,
+                        slot: new_slot.clone(),
                         retried: true,
                         ..job
                     };
-                    let _ = state.l2_writer_tx.send(retry_job);
+                    if state.l2_writer_tx.send(retry_job).is_err() {
+                        state.l2_pool.read().free(&new_slot);
+                        state.failed_l2_writes.insert(block_id);
+                        state.inflight_l2_blocks.remove(&block_id);
+                        state.pending_l2_writes.remove(&block_id);
+                    }
                     return;
                 }
             }
@@ -283,6 +290,7 @@ fn process_job(
 
 pub fn start_l2_writers(
     rx: crossbeam::channel::Receiver<L2WriteJob>,
+    shutdown_rx: crossbeam::channel::Receiver<()>,
     state: Arc<crate::orchestrator::ServiceStateShared>,
     worker_count: usize,
 ) -> Vec<std::thread::JoinHandle<()>> {
@@ -290,6 +298,7 @@ pub fn start_l2_writers(
     let mut handles = Vec::with_capacity(count);
     for id in 0..count {
         let rx_clone = rx.clone();
+        let sd_clone = shutdown_rx.clone();
         let state_clone = state.clone();
         let h = std::thread::Builder::new()
             .name(format!("nova-l2-writer-{}", id))
@@ -297,14 +306,13 @@ pub fn start_l2_writers(
                 crate::orchestrator::set_thread_below_normal_priority();
                 info!("L2 writer {} started", id);
 
-                while !state_clone
-                    .shutdown_requested
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    match rx_clone.recv_timeout(std::time::Duration::from_millis(500)) {
-                        Ok(job) => process_job(job, &state_clone, false),
-                        Err(crossbeam::channel::RecvTimeoutError::Timeout) => {}
-                        Err(crossbeam::channel::RecvTimeoutError::Disconnected) => break,
+                loop {
+                    crossbeam::select! {
+                        recv(rx_clone) -> msg => match msg {
+                            Ok(job) => process_job(job, &state_clone, false),
+                            Err(_) => break,
+                        },
+                        recv(sd_clone) -> _ => break,
                     }
                 }
 

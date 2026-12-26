@@ -65,8 +65,6 @@ fn create_pipe_with_dacl() -> Result<NamedPipeServer> {
 }
 
 pub struct IpcServer {
-    #[allow(dead_code)]
-    state: Arc<ServiceStateShared>,
     task_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -80,16 +78,9 @@ pub enum IpcRequest {
         l1_size_mb: Option<u64>,
         l2_size_gb: Option<u64>,
     },
-    SetL2Path {
-        path: String,
-    },
     SetL2Backends {
         paths: Vec<String>,
     },
-    ApplyL2Changes {
-        l2_size_gb: Option<u64>,
-    },
-    GetMigrationProgress,
     GetL2Backends,
     GetVolumes,
     AddVolume {
@@ -180,7 +171,6 @@ impl IpcServer {
         });
 
         Self {
-            state,
             task_handle: Some(task_handle),
         }
     }
@@ -255,48 +245,24 @@ impl IpcServer {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    fn compute_volume_bitmap(conf: &nova_cache_core::config::NovaCacheConfig) -> u32 {
-        let mut bitmap: u32 = 0;
-        for vol in &conf.volumes {
-            if vol.enabled {
-                let ch = vol.volume.chars().next().unwrap_or('\0');
-                let idx = if ch >= 'A' && ch <= 'Z' {
-                    (ch as u32) - ('A' as u32)
-                } else if ch >= 'a' && ch <= 'z' {
-                    (ch as u32) - ('a' as u32)
-                } else {
-                    continue;
-                };
-                bitmap |= 1u32 << idx;
-            }
-        }
-        bitmap
-    }
-
     async fn dispatch(req: IpcRequest, state: &Arc<ServiceStateShared>) -> IpcResponse {
         match req {
             IpcRequest::Ping => IpcResponse::ok(json!({ "message": "pong" })),
             IpcRequest::GetStats => {
-                // Sync live driver-side counters directly from shared memory so IPC
-                // stays real-time even while the ring consumer is draining large batches.
                 {
                     let l2_lat_us = state.weighted_hot_l2_latency_us();
                     let ring_ref = state.shared_ring.read();
                     let freq = ring_ref.get_perf_counter_freq();
                     let (hits, reads, writes) = ring_ref.get_driver_counters();
                     drop(ring_ref);
-                    let pt = state.perf_tracker.lock();
                     if freq > 0 {
-                        pt.set_perf_counter_freq(freq);
+                        state.perf_tracker.set_perf_counter_freq(freq);
                     }
-                    pt.set_l2_read_latency_us(l2_lat_us);
-                    pt.update_driver_counters(hits, reads, writes);
+                    state.perf_tracker.set_l2_read_latency_us(l2_lat_us);
+                    state.perf_tracker.update_driver_counters(hits, reads, writes);
                 }
                 let core_stats = state.arc_cache.read().stats();
-                let pt = state.perf_tracker.lock();
-                let snapshot = pt.get_snapshot();
-                drop(pt);
+                let snapshot = state.perf_tracker.get_snapshot();
                 let conf = state.config.read();
                 let block_size_bytes = conf.cache.block_size_kb as u64 * 1024;
                 let l1_total_blocks = if block_size_bytes > 0 {
@@ -439,30 +405,6 @@ impl IpcServer {
 
                 IpcResponse::ok(json!({ "message": messages.join(". ") }))
             }
-            IpcRequest::SetL2Path { path } => {
-                let new_path = std::path::PathBuf::from(&path);
-                {
-                    let mut conf = state.config.write();
-                    conf.cache.l2.path = new_path.clone();
-                    let config_path = std::env::current_dir()
-                        .map(|d| d.join("config").join("nova_cache.toml"))
-                        .unwrap_or_default();
-                    if config_path.exists() {
-                        if let Err(e) = conf.save(&config_path) {
-                            error!("Failed to save config: {:?}", e);
-                        } else {
-                            info!("Config saved to {}", config_path.display());
-                        }
-                    }
-                }
-                info!(
-                    "L2 path changed to {}. Click Apply to activate.",
-                    new_path.display()
-                );
-                IpcResponse::ok(json!({
-                    "message": format!("L2 path set to {}. Click Apply to activate.", new_path.display()),
-                }))
-            }
             IpcRequest::SetL2Backends { paths } => {
                 let new_paths: Vec<std::path::PathBuf> =
                     paths.iter().map(std::path::PathBuf::from).collect();
@@ -506,50 +448,76 @@ impl IpcServer {
                 }))
             }
             IpcRequest::AddL2Backend { path, size_gb } => {
+                let st = state.clone();
                 let p = std::path::PathBuf::from(&path);
-                match state.add_l2_backend(p, size_gb) {
-                    Ok(id) => IpcResponse::ok(json!({
+                let res = tokio::task::spawn_blocking(move || st.add_l2_backend(p, size_gb)).await;
+                match res {
+                    Ok(Ok(id)) => IpcResponse::ok(json!({
                         "backend_id": id,
                         "message": format!("Hot-added L2 backend {} ({}, {} GB).", id, path, size_gb),
                     })),
-                    Err(e) => IpcResponse::error(format!("Add L2 backend failed: {}", e)),
+                    Ok(Err(e)) => IpcResponse::error(format!("Add L2 backend failed: {}", e)),
+                    Err(e) => IpcResponse::error(format!("Add L2 backend task failed: {}", e)),
                 }
             }
             IpcRequest::RemoveL2Backend {
                 backend_id,
                 safe_drain,
-            } => match state.remove_l2_backend(backend_id, safe_drain.unwrap_or(true)) {
-                Ok(()) => IpcResponse::ok(json!({
-                    "message": format!("Removed L2 backend {} safely.", backend_id),
-                })),
-                Err(e) => IpcResponse::error(format!("Remove L2 backend failed: {}", e)),
-            },
+            } => {
+                let st = state.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    st.remove_l2_backend(backend_id, safe_drain.unwrap_or(true))
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => IpcResponse::ok(json!({
+                        "message": format!("Removed L2 backend {} safely.", backend_id),
+                    })),
+                    Ok(Err(e)) => IpcResponse::error(format!("Remove L2 backend failed: {}", e)),
+                    Err(e) => IpcResponse::error(format!("Remove L2 backend task failed: {}", e)),
+                }
+            }
             IpcRequest::ResizeL2Backend {
                 backend_id,
                 size_gb,
-            } => match state.resize_l2_backend(backend_id, size_gb) {
-                Ok(()) => IpcResponse::ok(json!({
-                    "message": format!("Resized L2 backend {} to {} GB.", backend_id, size_gb),
-                })),
-                Err(e) => IpcResponse::error(format!("Resize L2 backend failed: {}", e)),
-            },
+            } => {
+                let st = state.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    st.resize_l2_backend(backend_id, size_gb)
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => IpcResponse::ok(json!({
+                        "message": format!("Resized L2 backend {} to {} GB.", backend_id, size_gb),
+                    })),
+                    Ok(Err(e)) => IpcResponse::error(format!("Resize L2 backend failed: {}", e)),
+                    Err(e) => IpcResponse::error(format!("Resize L2 backend task failed: {}", e)),
+                }
+            }
             IpcRequest::DetachL2Backend { backend_id } => {
-                match state.detach_l2_backend(backend_id) {
-                    Ok(()) => IpcResponse::ok(json!({
+                let st = state.clone();
+                let res = tokio::task::spawn_blocking(move || st.detach_l2_backend(backend_id)).await;
+                match res {
+                    Ok(Ok(())) => IpcResponse::ok(json!({
                         "l2_state": state.l2_state_name(),
                         "message": format!("L2 backend {} safely ejected.", backend_id),
                     })),
-                    Err(e) => IpcResponse::error(format!("Detach L2 backend failed: {}", e)),
+                    Ok(Err(e)) => IpcResponse::error(format!("Detach L2 backend failed: {}", e)),
+                    Err(e) => IpcResponse::error(format!("Detach L2 backend task failed: {}", e)),
                 }
             }
             IpcRequest::ReattachL2Backend { backend_id } => {
-                match state.reattach_l2_backend(backend_id) {
-                    Ok(resynced) => IpcResponse::ok(json!({
+                let st = state.clone();
+                let res =
+                    tokio::task::spawn_blocking(move || st.reattach_l2_backend(backend_id)).await;
+                match res {
+                    Ok(Ok(resynced)) => IpcResponse::ok(json!({
                         "l2_state": state.l2_state_name(),
                         "resynced_blocks": resynced,
                         "message": format!("L2 backend {} reattached ({} blocks resynced).", backend_id, resynced),
                     })),
-                    Err(e) => IpcResponse::error(format!("Reattach L2 backend failed: {}", e)),
+                    Ok(Err(e)) => IpcResponse::error(format!("Reattach L2 backend failed: {}", e)),
+                    Err(e) => IpcResponse::error(format!("Reattach L2 backend task failed: {}", e)),
                 }
             }
             IpcRequest::GetL2Topology => IpcResponse::ok(state.topology_snapshot()),
@@ -560,65 +528,6 @@ impl IpcServer {
                 snap["total_slots"] = json!(pool_guard.total_slots());
                 snap["healthy"] = json!(pool_guard.is_healthy());
                 IpcResponse::ok(snap)
-            }
-            IpcRequest::ApplyL2Changes { l2_size_gb } => {
-                let progress = state.l2_migration_progress.clone();
-                if progress.load(std::sync::atomic::Ordering::Acquire) >= 0 {
-                    return IpcResponse::error(String::from("Migration already in progress"));
-                }
-                {
-                    let mut conf = state.config.write();
-                    if let Some(size) = l2_size_gb {
-                        conf.cache.l2.size_gb = size as u32;
-                    }
-                    let config_path = std::env::current_dir()
-                        .map(|d| d.join("config").join("nova_cache.toml"))
-                        .unwrap_or_default();
-                    if config_path.exists() {
-                        if let Err(e) = conf.save(&config_path) {
-                            error!("Failed to save config: {:?}", e);
-                        }
-                    }
-                }
-
-                let new_config = {
-                    let conf = state.config.read();
-                    let mut paths = Vec::new();
-                    if !conf.cache.l2.path.as_os_str().is_empty() {
-                        paths.push(conf.cache.l2.path.clone());
-                    }
-                    paths.extend(conf.cache.l2.backends.iter().cloned());
-                    (paths, conf.cache.l2.size_gb, conf.cache.block_size_kb)
-                };
-
-                let l2_pool = state.l2_pool.clone();
-                let arc_cache = state.arc_cache.clone();
-                let stats = state.stats.clone();
-                let progress_clone = progress.clone();
-
-                std::thread::spawn(move || {
-                    crate::migration::migrate_l2(
-                        &l2_pool,
-                        &arc_cache,
-                        &stats,
-                        &new_config.0,
-                        new_config.1,
-                        new_config.2,
-                        &progress_clone,
-                    );
-                });
-
-                IpcResponse::ok(json!({
-                    "message": "L2 migration started",
-                }))
-            }
-            IpcRequest::GetMigrationProgress => {
-                let progress = state
-                    .l2_migration_progress
-                    .load(std::sync::atomic::Ordering::Acquire);
-                IpcResponse::ok(json!({
-                    "progress": progress,
-                }))
             }
             IpcRequest::GetVolumes => IpcResponse::ok(state.volumes_telemetry_snapshot()),
             IpcRequest::AddVolume { volume, enabled } => {
@@ -674,9 +583,14 @@ impl IpcServer {
                     .filter(|v| v.enabled)
                     .filter_map(|v| v.volume.chars().next())
                     .collect();
-                match crate::drive_manager::inspect_drive(letter, &cached_vols) {
-                    Ok(profile) => IpcResponse::ok(serde_json::to_value(profile).unwrap_or_default()),
-                    Err(e) => IpcResponse::error(format!("Inspect failed: {}", e)),
+                let res = tokio::task::spawn_blocking(move || {
+                    crate::drive_manager::inspect_drive(letter, &cached_vols)
+                })
+                .await;
+                match res {
+                    Ok(Ok(profile)) => IpcResponse::ok(serde_json::to_value(profile).unwrap_or_default()),
+                    Ok(Err(e)) => IpcResponse::error(format!("Inspect failed: {}", e)),
+                    Err(e) => IpcResponse::error(format!("Inspect task failed: {}", e)),
                 }
             }
             IpcRequest::FormatL2Drive { drive, confirm } => {
@@ -725,44 +639,56 @@ impl IpcServer {
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                     state.enter_l1_only_fallback("formatting active L2 drive");
                 }
-                match crate::drive_manager::format_l2_drive(letter, None, true, &cached_vols) {
-                    Ok(profile) => {
-                        if let Some(bid) = target_backend_id {
-                            if let Err(e) = state.reattach_l2_backend(bid) {
-                                warn!("Post-format L2 backend {} reconnect failed: {:?}", bid, e);
-                            }
-                        } else if is_active_l2 {
-                            state
-                                .manual_l2_detach
-                                .store(false, std::sync::atomic::Ordering::SeqCst);
-                            if let Err(e) = state.try_reconnect_l2() {
-                                warn!("Post-format L2 reconnect failed: {:?}", e);
-                            }
+                let st = state.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let profile = crate::drive_manager::format_l2_drive(letter, None, true, &cached_vols)?;
+                    if let Some(bid) = target_backend_id {
+                        if let Err(e) = st.reattach_l2_backend(bid) {
+                            warn!("Post-format L2 backend {} reconnect failed: {:?}", bid, e);
                         }
-                        IpcResponse::ok(serde_json::to_value(profile).unwrap_or_default())
+                    } else if is_active_l2 {
+                        st.manual_l2_detach
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                        if let Err(e) = st.try_reconnect_l2() {
+                            warn!("Post-format L2 reconnect failed: {:?}", e);
+                        }
                     }
-                    Err(e) => IpcResponse::error(format!("Format failed: {}", e)),
+                    Ok::<_, anyhow::Error>(profile)
+                })
+                .await;
+                match res {
+                    Ok(Ok(profile)) => IpcResponse::ok(serde_json::to_value(profile).unwrap_or_default()),
+                    Ok(Err(e)) => IpcResponse::error(format!("Format failed: {}", e)),
+                    Err(e) => IpcResponse::error(format!("Format task failed: {}", e)),
                 }
             }
             IpcRequest::DetachL2 => {
-                state
-                    .manual_l2_detach
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                state.enter_l1_only_fallback("manual detach / safe eject");
+                let st = state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    st.manual_l2_detach
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    st.enter_l1_only_fallback("manual detach / safe eject");
+                })
+                .await;
                 IpcResponse::ok(json!({
                     "l2_state": state.l2_state_name(),
                 }))
             }
             IpcRequest::ReattachL2 => {
-                state
-                    .manual_l2_detach
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-                match state.try_reconnect_l2() {
-                    Ok(resynced) => IpcResponse::ok(json!({
+                let st = state.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    st.manual_l2_detach
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    st.try_reconnect_l2()
+                })
+                .await;
+                match res {
+                    Ok(Ok(resynced)) => IpcResponse::ok(json!({
                         "l2_state": state.l2_state_name(),
                         "resynced_blocks": resynced,
                     })),
-                    Err(e) => IpcResponse::error(format!("Reattach L2 failed: {}", e)),
+                    Ok(Err(e)) => IpcResponse::error(format!("Reattach L2 failed: {}", e)),
+                    Err(e) => IpcResponse::error(format!("Reattach L2 task failed: {}", e)),
                 }
             }
             IpcRequest::Shutdown => {
@@ -797,13 +723,8 @@ impl IpcServer {
                 }
                 let mut conf = state.config.write();
                 conf.cache.flush_interval_ms = interval_ms;
-                let config_path = std::env::current_dir()
-                    .map(|d| d.join("config").join("nova_cache.toml"))
-                    .unwrap_or_default();
-                if config_path.exists() {
-                    if let Err(e) = conf.save(&config_path) {
-                        error!("Failed to save config: {:?}", e);
-                    }
+                if let Err(e) = conf.save(&state.config_path) {
+                    error!("Failed to save config {}: {:?}", state.config_path.display(), e);
                 }
                 drop(conf);
 
@@ -833,55 +754,35 @@ impl IpcServer {
                 }))
             }
             IpcRequest::FlushNow => {
-                let dirty_count = state.dirty_blocks.lock().len();
-                if dirty_count == 0 {
-                    info!("FlushNow: no dirty blocks to flush");
-                    return IpcResponse::ok(json!({ "flushed": 0, "remaining": 0 }));
-                }
-
-                info!("FlushNow: flushing {} dirty blocks to L2...", dirty_count);
-                let batch: Vec<crate::flush_thread::DirtyBlock> = {
-                    let mut map = state.dirty_blocks.lock();
-                    map.drain().map(|(_, b)| b).collect()
-                };
-
-                let total = batch.len();
-                let (flushed_sequences, failed_ids) =
-                    crate::flush_thread::flush_batch_to_disk(&state.l2_pool, &batch);
-
-                if !flushed_sequences.is_empty() {
-                    if let Err(e) = state.journal.commit_batch(&flushed_sequences) {
-                        error!(
-                            "FlushNow: failed to commit {} journal entries: {:?}",
-                            flushed_sequences.len(),
-                            e
+                let st = state.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let (flushed, failed) =
+                        crate::flush_thread::FlushThread::flush_batch_cycle(&st, true, usize::MAX);
+                    let remaining = st.dirty_blocks.lock().len();
+                    (flushed, failed, remaining)
+                })
+                .await;
+                match res {
+                    Ok((flushed, failed, remaining)) => {
+                        info!(
+                            "FlushNow: flushed {}, failed {}, remaining {}",
+                            flushed, failed, remaining
                         );
+                        IpcResponse::ok(json!({
+                            "flushed": flushed,
+                            "remaining": remaining,
+                        }))
                     }
+                    Err(e) => IpcResponse::error(format!("FlushNow task failed: {}", e)),
                 }
-
-                if !failed_ids.is_empty() {
-                    let mut map = state.dirty_blocks.lock();
-                    for block in &batch {
-                        if failed_ids.contains(&block.block_id) {
-                            map.insert(block.block_id, block.clone());
-                        }
-                    }
-                    warn!("FlushNow: {} blocks failed, re-queued", failed_ids.len());
-                }
-
-                let remaining = state.dirty_blocks.lock().len();
-                info!(
-                    "FlushNow: flushed {}, remaining {}",
-                    total - failed_ids.len(),
-                    remaining
-                );
-                IpcResponse::ok(json!({
-                    "flushed": total - failed_ids.len(),
-                    "remaining": remaining,
-                }))
             }
             IpcRequest::GetPrefetchTelemetry => {
-                IpcResponse::ok(state.prefetch_telemetry.snapshot_json())
+                let st = state.clone();
+                match tokio::task::spawn_blocking(move || st.prefetch_telemetry.snapshot_json()).await
+                {
+                    Ok(snap) => IpcResponse::ok(snap),
+                    Err(e) => IpcResponse::error(format!("Telemetry task failed: {}", e)),
+                }
             }
         }
     }

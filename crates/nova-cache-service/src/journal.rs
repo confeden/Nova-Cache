@@ -1,18 +1,21 @@
 use anyhow::{anyhow, Result};
-use std::collections::HashMap;
+use nova_cache_core::persistence::crc32_ieee;
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::sync::Mutex;
 use tracing::{info, warn};
 
-const JOURNAL_MAGIC: u32 = 0x4E4F5641; // "NOVA"
+const JOURNAL_MAGIC: u32 = 0x4E4F5641;
 const JOURNAL_VERSION: u32 = 2;
 const JOURNAL_HEADER_SIZE: u64 = 16;
+const ENTRY_HDR_V1_SIZE: usize = 56;
+const ENTRY_HDR_V2_SIZE: usize = 64;
+const COMMITTED_FIELD_OFFSET: u64 = 48;
 
-#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct JournalEntryHeader {
     magic: u32,
@@ -28,39 +31,40 @@ struct JournalEntryHeader {
 }
 
 impl JournalEntryHeader {
-    fn size() -> usize {
-        std::mem::size_of::<Self>()
+    fn encode(&self) -> [u8; ENTRY_HDR_V2_SIZE] {
+        let mut b = [0u8; ENTRY_HDR_V2_SIZE];
+        b[0..4].copy_from_slice(&self.magic.to_le_bytes());
+        b[8..16].copy_from_slice(&self.sequence.to_le_bytes());
+        b[16..24].copy_from_slice(&self.block_id.to_le_bytes());
+        b[24..28].copy_from_slice(&self.volume_id.to_le_bytes());
+        b[32..40].copy_from_slice(&self.offset.to_le_bytes());
+        b[40..44].copy_from_slice(&self.length.to_le_bytes());
+        b[44..48].copy_from_slice(&self.checksum.to_le_bytes());
+        b[48..52].copy_from_slice(&self.committed.to_le_bytes());
+        b[52..56].copy_from_slice(&self.slot_id.to_le_bytes());
+        b[56..60].copy_from_slice(&self.backend_id.to_le_bytes());
+        b
     }
-}
 
-const CRC32_TABLE: [u32; 256] = generate_crc32_table();
-
-const fn generate_crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0xEDB88320;
-            } else {
-                crc >>= 1;
-            }
-            j += 1;
+    fn decode(b: &[u8], file_version: u32) -> Self {
+        let backend_id = if file_version >= 2 && b.len() >= 60 {
+            u32::from_le_bytes(b[56..60].try_into().unwrap())
+        } else {
+            0
+        };
+        Self {
+            magic: u32::from_le_bytes(b[0..4].try_into().unwrap()),
+            sequence: u64::from_le_bytes(b[8..16].try_into().unwrap()),
+            block_id: u64::from_le_bytes(b[16..24].try_into().unwrap()),
+            volume_id: u32::from_le_bytes(b[24..28].try_into().unwrap()),
+            offset: u64::from_le_bytes(b[32..40].try_into().unwrap()),
+            length: u32::from_le_bytes(b[40..44].try_into().unwrap()),
+            checksum: u32::from_le_bytes(b[44..48].try_into().unwrap()),
+            committed: u32::from_le_bytes(b[48..52].try_into().unwrap()),
+            slot_id: u32::from_le_bytes(b[52..56].try_into().unwrap()),
+            backend_id,
         }
-        table[i] = crc;
-        i += 1;
     }
-    table
-}
-
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFFFFFF;
-    for &byte in data {
-        crc = CRC32_TABLE[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    crc ^ 0xFFFFFFFF
 }
 
 #[derive(Debug, Clone)]
@@ -74,8 +78,7 @@ pub struct JournalEntryMeta {
 
 struct JournalState {
     file: Option<File>,
-    /// Maps sequence number -> byte offset of `JournalEntryHeader` for O(1) commits.
-    offsets: HashMap<u64, u64>,
+    offsets: FxHashMap<u64, u64>,
 }
 
 pub struct Journal {
@@ -85,6 +88,7 @@ pub struct Journal {
     max_entry_len: u32,
     next_sequence: AtomicU64,
     uncommitted_count: AtomicU64,
+    file_size_bytes: AtomicU64,
 }
 
 impl Journal {
@@ -101,7 +105,6 @@ impl Journal {
                 .write(true)
                 .create(true)
                 .open(&path)?;
-
             let mut hdr = [0u8; 16];
             hdr[0..4].copy_from_slice(&JOURNAL_MAGIC.to_le_bytes());
             hdr[4..8].copy_from_slice(&JOURNAL_VERSION.to_le_bytes());
@@ -110,33 +113,32 @@ impl Journal {
             info!("Created new journal at {}", path.display());
             f
         };
+        let initial_size = file.metadata().map(|m| m.len()).unwrap_or(0);
 
         let journal = Self {
             state: Mutex::new(JournalState {
                 file: Some(file),
-                offsets: HashMap::new(),
+                offsets: FxHashMap::default(),
             }),
             path,
             l2_pool,
             max_entry_len: block_size.max(65536) as u32,
             next_sequence: AtomicU64::new(1),
             uncommitted_count: AtomicU64::new(0),
+            file_size_bytes: AtomicU64::new(initial_size),
         };
 
         journal.scan_and_replay()?;
         Ok(journal)
     }
 
-    /// Release the underlying journal file handle (used on USB eject / L2 offline fallback).
     pub fn close_handle(&self) {
-        if let Ok(mut st) = self.state.lock() {
-            st.file = None;
-            st.offsets.clear();
-        }
+        let mut st = self.state.lock();
+        st.file = None;
+        st.offsets.clear();
         self.uncommitted_count.store(0, Ordering::Relaxed);
     }
 
-    /// Reopen the journal file and replay any uncommitted CRC32-valid entries after L2 reconnect.
     pub fn reopen(&self) -> Result<()> {
         let file = if self.path.exists() {
             OpenOptions::new().read(true).write(true).open(&self.path)?
@@ -153,41 +155,37 @@ impl Journal {
             f.sync_all()?;
             f
         };
+        let sz = file.metadata().map(|m| m.len()).unwrap_or(0);
         {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|e| anyhow!("Lock poisoned: {}", e))?;
+            let mut st = self.state.lock();
             st.file = Some(file);
             st.offsets.clear();
         }
+        self.file_size_bytes.store(sz, Ordering::Relaxed);
         self.scan_and_replay()
     }
 
     fn scan_and_replay(&self) -> Result<()> {
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|e| anyhow!("Lock poisoned: {}", e))?;
-
+        let mut st = self.state.lock();
         let JournalState {
             file: ref mut file_opt,
             ref mut offsets,
         } = *st;
         offsets.clear();
-        let file = match file_opt.as_mut() {
-            Some(f) => f,
-            None => return Ok(()),
+        let Some(file) = file_opt.as_mut() else {
+            return Ok(());
         };
         file.seek(SeekFrom::Start(0))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, &mut *file);
         let mut hdr_buf = [0u8; 16];
-        if file.read(&mut hdr_buf)? < 16 {
+        if reader.read(&mut hdr_buf)? < 16 {
             info!("Journal empty or corrupt header, starting fresh");
             return Ok(());
         }
 
-        let magic = u32::from_le_bytes([hdr_buf[0], hdr_buf[1], hdr_buf[2], hdr_buf[3]]);
-        let file_version = u32::from_le_bytes([hdr_buf[4], hdr_buf[5], hdr_buf[6], hdr_buf[7]]);
+        let magic = u32::from_le_bytes(hdr_buf[0..4].try_into().unwrap());
+        let file_version = u32::from_le_bytes(hdr_buf[4..8].try_into().unwrap());
+        drop(reader);
         if magic != JOURNAL_MAGIC || (file_version != 1 && file_version != JOURNAL_VERSION) {
             warn!(
                 "Journal header mismatch (magic=0x{:08X}, ver={}), reinitializing as v{}",
@@ -199,53 +197,50 @@ impl Journal {
             file.write_all(&JOURNAL_VERSION.to_le_bytes())?;
             file.write_all(&[0u8; 8])?;
             file.sync_all()?;
+            self.file_size_bytes.store(JOURNAL_HEADER_SIZE, Ordering::Relaxed);
             return Ok(());
         }
 
         let hdr_read_size = if file_version == 1 {
-            56usize
+            ENTRY_HDR_V1_SIZE
         } else {
-            std::mem::size_of::<JournalEntryHeader>()
+            ENTRY_HDR_V2_SIZE
         };
         let mut max_seq: u64 = 0;
         let mut uncommitted: Vec<(JournalEntryHeader, Vec<u8>)> = Vec::new();
+        let mut pos = JOURNAL_HEADER_SIZE;
+        file.seek(SeekFrom::Start(pos))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, &mut *file);
 
         loop {
-            let pos = file.stream_position()?;
-            let mut entry_hdr_buf = [0u8; std::mem::size_of::<JournalEntryHeader>()];
-            match file.read_exact(&mut entry_hdr_buf[..hdr_read_size]) {
-                Ok(_) => {}
-                Err(_) => break,
+            let mut entry_hdr_buf = [0u8; ENTRY_HDR_V2_SIZE];
+            if reader.read_exact(&mut entry_hdr_buf[..hdr_read_size]).is_err() {
+                break;
             }
-
-            let entry_hdr =
-                unsafe { std::ptr::read(entry_hdr_buf.as_ptr() as *const JournalEntryHeader) };
-
+            let entry_hdr = JournalEntryHeader::decode(&entry_hdr_buf[..hdr_read_size], file_version);
             if entry_hdr.magic != JOURNAL_MAGIC {
                 break;
             }
-
             if entry_hdr.sequence > max_seq {
                 max_seq = entry_hdr.sequence;
             }
-
             if entry_hdr.length > 0 && entry_hdr.length <= self.max_entry_len {
-                offsets.insert(entry_hdr.sequence, pos);
                 if entry_hdr.committed == 0 {
+                    offsets.insert(entry_hdr.sequence, pos);
                     let mut data = vec![0u8; entry_hdr.length as usize];
-                    if file.read_exact(&mut data).is_err() {
+                    if reader.read_exact(&mut data).is_err() {
                         break;
                     }
                     uncommitted.push((entry_hdr, data));
-                } else {
-                    if file.seek(SeekFrom::Current(entry_hdr.length as i64)).is_err() {
-                        break;
-                    }
+                } else if reader.seek_relative(entry_hdr.length as i64).is_err() {
+                    break;
                 }
+                pos += hdr_read_size as u64 + entry_hdr.length as u64;
             } else {
                 break;
             }
         }
+        drop(reader);
 
         self.next_sequence.store(max_seq + 1, Ordering::Relaxed);
 
@@ -269,11 +264,6 @@ impl Journal {
                         "Journal replay failed for block_id=0x{:016X}: {:?}. Marking committed anyway.",
                         hdr.block_id, e
                     );
-                } else {
-                    info!(
-                        "Journal replay: block_id=0x{:016X} written to disk",
-                        hdr.block_id
-                    );
                 }
                 Self::mark_committed_o1(&mut st, hdr.sequence, self.max_entry_len)?;
             }
@@ -286,7 +276,6 @@ impl Journal {
         }
 
         if file_version == 1 {
-            // Upgrade legacy v1 journal file header in-place after replay (all entries committed).
             if let Some(f) = st.file.as_mut() {
                 f.set_len(0)?;
                 f.seek(SeekFrom::Start(0))?;
@@ -296,6 +285,7 @@ impl Journal {
                 f.sync_all()?;
             }
             st.offsets.clear();
+            self.file_size_bytes.store(JOURNAL_HEADER_SIZE, Ordering::Relaxed);
             info!("Journal upgraded from v1 to v{}", JOURNAL_VERSION);
         }
 
@@ -304,47 +294,38 @@ impl Journal {
     }
 
     fn mark_committed_o1(st: &mut JournalState, sequence: u64, max_entry_len: u32) -> Result<()> {
-        let file = match st.file.as_mut() {
-            Some(f) => f,
-            None => return Ok(()),
+        let Some(file) = st.file.as_mut() else {
+            return Ok(());
         };
-        if let Some(&pos) = st.offsets.get(&sequence) {
-            let committed_offset = pos + std::mem::offset_of!(JournalEntryHeader, committed) as u64;
-            file.seek(SeekFrom::Start(committed_offset))?;
+        if let Some(pos) = st.offsets.remove(&sequence) {
+            file.seek(SeekFrom::Start(pos + COMMITTED_FIELD_OFFSET))?;
             file.write_all(&1u32.to_le_bytes())?;
             return Ok(());
         }
 
-        // Fallback scan only if sequence was not indexed
-        file.seek(SeekFrom::Start(JOURNAL_HEADER_SIZE))?;
+        let mut pos = JOURNAL_HEADER_SIZE;
+        file.seek(SeekFrom::Start(pos))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, &mut *file);
         loop {
-            let pos = file.stream_position()?;
-            let mut entry_hdr_buf = [0u8; std::mem::size_of::<JournalEntryHeader>()];
-            match file.read_exact(&mut entry_hdr_buf) {
-                Ok(_) => {}
-                Err(_) => break,
+            let mut entry_hdr_buf = [0u8; ENTRY_HDR_V2_SIZE];
+            if reader.read_exact(&mut entry_hdr_buf).is_err() {
+                break;
             }
-
-            let entry_hdr =
-                unsafe { std::ptr::read(entry_hdr_buf.as_ptr() as *const JournalEntryHeader) };
-
+            let entry_hdr = JournalEntryHeader::decode(&entry_hdr_buf, JOURNAL_VERSION);
             if entry_hdr.magic != JOURNAL_MAGIC {
                 break;
             }
-
             if entry_hdr.sequence == sequence {
-                st.offsets.insert(sequence, pos);
-                let committed_offset =
-                    pos + std::mem::offset_of!(JournalEntryHeader, committed) as u64;
-                file.seek(SeekFrom::Start(committed_offset))?;
+                drop(reader);
+                file.seek(SeekFrom::Start(pos + COMMITTED_FIELD_OFFSET))?;
                 file.write_all(&1u32.to_le_bytes())?;
                 return Ok(());
             }
-
             if entry_hdr.length > 0 && entry_hdr.length <= max_entry_len {
-                if file.seek(SeekFrom::Current(entry_hdr.length as i64)).is_err() {
+                if reader.seek_relative(entry_hdr.length as i64).is_err() {
                     break;
                 }
+                pos += ENTRY_HDR_V2_SIZE as u64 + entry_hdr.length as u64;
             } else {
                 break;
             }
@@ -378,14 +359,9 @@ impl Journal {
         slot_id: u32,
         data: &[u8],
     ) -> Result<u64> {
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|e| anyhow!("Lock poisoned: {}", e))?;
-
+        let mut st = self.state.lock();
         let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
         let checksum = crc32_ieee(data);
-
         let entry = JournalEntryHeader {
             magic: JOURNAL_MAGIC,
             sequence,
@@ -398,25 +374,18 @@ impl Journal {
             slot_id,
             backend_id,
         };
-
         let file = st
             .file
             .as_mut()
             .ok_or_else(|| anyhow!("Journal handle is offline (L1-only mode)"))?;
         let pos = file.seek(SeekFrom::End(0))?;
-
-        let hdr_bytes = unsafe {
-            std::slice::from_raw_parts(
-                &entry as *const JournalEntryHeader as *const u8,
-                JournalEntryHeader::size(),
-            )
-        };
-        file.write_all(hdr_bytes)?;
+        let hdr_bytes = entry.encode();
+        file.write_all(&hdr_bytes)?;
         file.write_all(data)?;
         st.offsets.insert(sequence, pos);
-
+        let new_end = pos + ENTRY_HDR_V2_SIZE as u64 + data.len() as u64;
+        self.file_size_bytes.store(new_end, Ordering::Relaxed);
         self.uncommitted_count.fetch_add(1, Ordering::Relaxed);
-
         Ok(sequence)
     }
 
@@ -424,42 +393,27 @@ impl Journal {
         if sequences.is_empty() {
             return Ok(());
         }
-
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|e| anyhow!("Lock poisoned: {}", e))?;
+        let mut st = self.state.lock();
         if st.file.is_none() {
             return Ok(());
         }
-
         for &seq in sequences {
             Self::mark_committed_o1(&mut st, seq, self.max_entry_len)?;
         }
-
         if let Some(f) = st.file.as_mut() {
             f.sync_all()?;
         }
-        self.uncommitted_count
-            .fetch_sub(sequences.len() as u64, Ordering::Relaxed);
-
+        let dec = sequences.len() as u64;
+        let _ = self
+            .uncommitted_count
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(dec))
+            });
         Ok(())
     }
 
     pub fn commit(&self, sequence: u64) -> Result<()> {
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|e| anyhow!("Lock poisoned: {}", e))?;
-        if st.file.is_none() {
-            return Ok(());
-        }
-        Self::mark_committed_o1(&mut st, sequence, self.max_entry_len)?;
-        if let Some(f) = st.file.as_mut() {
-            f.sync_all()?;
-        }
-        self.uncommitted_count.fetch_sub(1, Ordering::Relaxed);
-        Ok(())
+        self.commit_batch(&[sequence])
     }
 
     pub fn uncommitted_count(&self) -> u64 {
@@ -471,48 +425,42 @@ impl Journal {
     }
 
     pub fn file_size(&self) -> u64 {
-        std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
+        self.file_size_bytes.load(Ordering::Relaxed)
     }
 
     pub fn scan_committed_entries(&self) -> Result<Vec<JournalEntryMeta>> {
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|e| anyhow!("Lock poisoned: {}", e))?;
-
-        let file = match st.file.as_mut() {
-            Some(f) => f,
-            None => return Ok(Vec::new()),
+        let mut st = self.state.lock();
+        let Some(file) = st.file.as_mut() else {
+            return Ok(Vec::new());
         };
         file.seek(SeekFrom::Start(0))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, &mut *file);
         let mut hdr_buf = [0u8; 16];
-        if file.read(&mut hdr_buf)? < 16 {
+        if reader.read(&mut hdr_buf)? < 16 {
             return Ok(Vec::new());
         }
-
-        let magic = u32::from_le_bytes([hdr_buf[0], hdr_buf[1], hdr_buf[2], hdr_buf[3]]);
-        if magic != JOURNAL_MAGIC {
+        let magic = u32::from_le_bytes(hdr_buf[0..4].try_into().unwrap());
+        let ver = u32::from_le_bytes(hdr_buf[4..8].try_into().unwrap());
+        if magic != JOURNAL_MAGIC || (ver != 1 && ver != JOURNAL_VERSION) {
             return Ok(Vec::new());
         }
-
+        let hdr_read_size = if ver == 1 {
+            ENTRY_HDR_V1_SIZE
+        } else {
+            ENTRY_HDR_V2_SIZE
+        };
         let mut entries = Vec::new();
-
         loop {
-            let mut entry_hdr_buf = [0u8; std::mem::size_of::<JournalEntryHeader>()];
-            match file.read_exact(&mut entry_hdr_buf) {
-                Ok(_) => {}
-                Err(_) => break,
+            let mut entry_hdr_buf = [0u8; ENTRY_HDR_V2_SIZE];
+            if reader.read_exact(&mut entry_hdr_buf[..hdr_read_size]).is_err() {
+                break;
             }
-
-            let entry_hdr =
-                unsafe { std::ptr::read(entry_hdr_buf.as_ptr() as *const JournalEntryHeader) };
-
+            let entry_hdr = JournalEntryHeader::decode(&entry_hdr_buf[..hdr_read_size], ver);
             if entry_hdr.magic != JOURNAL_MAGIC {
                 break;
             }
-
             if entry_hdr.length > 0 && entry_hdr.length <= self.max_entry_len {
-                if file.seek(SeekFrom::Current(entry_hdr.length as i64)).is_err() {
+                if reader.seek_relative(entry_hdr.length as i64).is_err() {
                     break;
                 }
                 if entry_hdr.committed != 0 {
@@ -528,55 +476,45 @@ impl Journal {
                 break;
             }
         }
-
         Ok(entries)
     }
 
     pub fn truncate(&self) -> Result<()> {
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|e| anyhow!("Lock poisoned: {}", e))?;
-
+        let mut st = self.state.lock();
         let JournalState {
             file: ref mut file_opt,
             ref mut offsets,
         } = *st;
-        let file = match file_opt.as_mut() {
-            Some(f) => f,
-            None => return Ok(()),
+        let Some(file) = file_opt.as_mut() else {
+            return Ok(());
         };
         file.seek(SeekFrom::Start(JOURNAL_HEADER_SIZE))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, &mut *file);
         let mut entries: Vec<(JournalEntryHeader, Vec<u8>)> = Vec::new();
 
         loop {
-            let mut entry_hdr_buf = [0u8; std::mem::size_of::<JournalEntryHeader>()];
-            match file.read_exact(&mut entry_hdr_buf) {
-                Ok(_) => {}
-                Err(_) => break,
-            }
-
-            let entry_hdr =
-                unsafe { std::ptr::read(entry_hdr_buf.as_ptr() as *const JournalEntryHeader) };
-
-            if entry_hdr.magic != JOURNAL_MAGIC {
+            let mut entry_hdr_buf = [0u8; ENTRY_HDR_V2_SIZE];
+            if reader.read_exact(&mut entry_hdr_buf).is_err() {
                 break;
             }
-
-            if entry_hdr.length == 0 || entry_hdr.length > self.max_entry_len {
+            let entry_hdr = JournalEntryHeader::decode(&entry_hdr_buf, JOURNAL_VERSION);
+            if entry_hdr.magic != JOURNAL_MAGIC
+                || entry_hdr.length == 0
+                || entry_hdr.length > self.max_entry_len
+            {
                 break;
             }
-
             if entry_hdr.committed == 0 {
                 let mut data = vec![0u8; entry_hdr.length as usize];
-                if file.read_exact(&mut data).is_err() {
+                if reader.read_exact(&mut data).is_err() {
                     break;
                 }
                 entries.push((entry_hdr, data));
-            } else if file.seek(SeekFrom::Current(entry_hdr.length as i64)).is_err() {
+            } else if reader.seek_relative(entry_hdr.length as i64).is_err() {
                 break;
             }
         }
+        drop(reader);
 
         file.seek(SeekFrom::Start(0))?;
         file.set_len(0)?;
@@ -586,21 +524,17 @@ impl Journal {
         file.write_all(&JOURNAL_VERSION.to_le_bytes())?;
         file.write_all(&[0u8; 8])?;
 
+        let mut pos = JOURNAL_HEADER_SIZE;
         for (hdr, data) in &entries {
-            let pos = file.stream_position()?;
-            let hdr_bytes = unsafe {
-                std::slice::from_raw_parts(
-                    hdr as *const JournalEntryHeader as *const u8,
-                    JournalEntryHeader::size(),
-                )
-            };
-            file.write_all(hdr_bytes)?;
+            let hdr_bytes = hdr.encode();
+            file.write_all(&hdr_bytes)?;
             file.write_all(data)?;
             offsets.insert(hdr.sequence, pos);
+            pos += ENTRY_HDR_V2_SIZE as u64 + data.len() as u64;
         }
-
         file.sync_all()?;
 
+        self.file_size_bytes.store(pos, Ordering::Relaxed);
         self.uncommitted_count
             .store(entries.len() as u64, Ordering::Relaxed);
         info!(
@@ -616,27 +550,33 @@ mod tests {
     use super::*;
     use nova_cache_core::l2_pool::L2Pool;
 
-    fn crc32_bit_by_bit(data: &[u8]) -> u32 {
-        let mut crc: u32 = 0xFFFFFFFF;
-        for &byte in data {
-            crc ^= byte as u32;
-            for _ in 0..8 {
-                crc = if crc & 1 != 0 {
-                    (crc >> 1) ^ 0xEDB88320
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-        crc ^ 0xFFFFFFFF
-    }
-
     #[test]
-    fn test_crc32_table_matches_reference() {
-        for sample in [b"".as_slice(), b"NovaCache", b"123456789", &[0xAB; 4096]] {
-            assert_eq!(crc32_ieee(sample), crc32_bit_by_bit(sample));
-        }
-        assert_eq!(crc32_ieee(b"123456789"), 0xCBF43926);
+    fn test_journal_entry_header_roundtrip_layout() {
+        let h = JournalEntryHeader {
+            magic: JOURNAL_MAGIC,
+            sequence: 7,
+            block_id: 0x0102_0304_0506_0708,
+            volume_id: 4,
+            offset: 65536,
+            length: 65536,
+            checksum: 0xDEADBEEF,
+            committed: 1,
+            slot_id: 42,
+            backend_id: 3,
+        };
+        let raw = h.encode();
+        assert_eq!(raw.len(), ENTRY_HDR_V2_SIZE);
+        let dec = JournalEntryHeader::decode(&raw, JOURNAL_VERSION);
+        assert_eq!(dec.magic, h.magic);
+        assert_eq!(dec.sequence, h.sequence);
+        assert_eq!(dec.block_id, h.block_id);
+        assert_eq!(dec.volume_id, h.volume_id);
+        assert_eq!(dec.offset, h.offset);
+        assert_eq!(dec.length, h.length);
+        assert_eq!(dec.checksum, h.checksum);
+        assert_eq!(dec.committed, h.committed);
+        assert_eq!(dec.slot_id, h.slot_id);
+        assert_eq!(dec.backend_id, h.backend_id);
     }
 
     #[test]
@@ -665,7 +605,6 @@ mod tests {
         assert_eq!(journal.uncommitted_count(), 1);
         drop(journal);
 
-        // Reopen: s2 should replay to slot 1
         let journal2 = Journal::open(j_path.clone(), pool.clone(), 64 * 1024)?;
         assert_eq!(journal2.uncommitted_count(), 0);
         let mut read_back = vec![0u8; 64 * 1024];
@@ -677,7 +616,6 @@ mod tests {
             .map_err(|e| anyhow!(e))?;
         assert_eq!(read_back, data2);
 
-        // Truncate leaves only the 16-byte header
         journal2.truncate()?;
         assert_eq!(journal2.file_size(), JOURNAL_HEADER_SIZE);
 

@@ -2,17 +2,10 @@
 name = "nova-cache-monitor"
 version = "1.1.0"
 edition = "2021"
-description = "System I/O monitoring — ETW tracing, access heatmaps, sequential prefetch detection"
+description = "Sequential and strided I/O prefetch detection for Nova Cache"
 license-file = "../../LICENSE"
 publish = false
 
 [dependencies]
-windows = { workspace = true }
-tokio = { workspace = true }
 tracing = { workspace = true }
-anyhow = { workspace = true }
-thiserror = { workspace = true }
-parking_lot = { workspace = true }
-dashmap = { workspace = true }
-ferrisetw = "1"
-nova-cache-core = { path = "../nova-cache-core" }
+rustc-hash = { workspace = true }

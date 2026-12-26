@@ -38,18 +38,7 @@ fn service_main_impl() -> anyhow::Result<()> {
                 ServiceControlHandlerResult::NoError
             }
             _ => ServiceControlHandlerResult::NotImplemented,
-        };
-
-        let _status = ServiceStatus {
-            service_type: ServiceType::OWN_PROCESS,
-            current_state: ServiceState::StopPending,
-            controls_accepted: ServiceControlAccept::empty(),
-            exit_code: ServiceExitCode::Win32(0),
-            checkpoint: 0,
-            wait_hint: Duration::from_secs(5),
-            process_id: None,
-        };
-        ServiceControlHandlerResult::NoError
+        }
     };
 
     let status_handle = service_control_handler::register(SERVICE_NAME, event_handler)?;
@@ -64,8 +53,8 @@ fn service_main_impl() -> anyhow::Result<()> {
         process_id: None,
     })?;
 
-    // Create tokio runtime for orchestrator
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()?;
 
@@ -98,8 +87,18 @@ fn service_main_impl() -> anyhow::Result<()> {
 
     info!("Nova Cache Service running...");
 
-    // Wait for SCM shutdown event
-    let _ = shutdown_rx.recv();
+    let shutdown_flag = orchestrator.shutdown_flag();
+    loop {
+        match shutdown_rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if shutdown_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    info!("IPC shutdown requested, stopping Windows Service...");
+                    break;
+                }
+            }
+        }
+    }
 
     info!("Shutdown signal received from SCM, stopping service...");
     status_handle.set_service_status(ServiceStatus {

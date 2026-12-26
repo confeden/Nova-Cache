@@ -334,27 +334,51 @@ fn error_code_matches(err: &windows::core::Error, expected: WIN32_ERROR) -> bool
     err.code() == expected.to_hresult()
 }
 
+fn enable_privilege(priv_name: &str) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
+        TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let name_w = to_wide_null(priv_name);
+        let mut luid = LUID::default();
+        let ok = LookupPrivilegeValueW(None, PCWSTR(name_w.as_ptr()), &mut luid).is_ok();
+        let mut res = false;
+        if ok {
+            let tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [windows::Win32::Security::LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            res = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None).is_ok();
+        }
+        let _ = CloseHandle(token);
+        res
+    }
+}
+
 fn try_fltmc_unload(service_name: &str) {
-    match Command::new("fltmc.exe")
-        .arg("unload")
-        .arg(service_name)
-        .output()
-    {
-        Ok(o) if o.status.success() => {
-            info!("Minifilter '{}' unloaded via fltmc.", service_name);
-            std::thread::sleep(Duration::from_secs(1));
-        }
-        Ok(o) => {
-            let out = String::from_utf8_lossy(&o.stdout);
-            let err = String::from_utf8_lossy(&o.stderr);
-            let msg = format!("{} {}", out.trim(), err.trim()).trim().to_string();
-            if !msg.is_empty() {
-                info!("fltmc unload '{}' returned {}: {}", service_name, o.status, msg);
-            }
-        }
-        Err(e) => {
-            info!("fltmc not available: {:?}", e);
-        }
+    use windows::Win32::Storage::InstallableFileSystems::FilterUnload;
+    let _ = enable_privilege("SeLoadDriverPrivilege");
+    let wide = to_wide_null(service_name);
+    match unsafe { FilterUnload(PCWSTR(wide.as_ptr())) } {
+        Ok(()) => info!("Minifilter '{}' unloaded via FilterUnload.", service_name),
+        Err(e) => info!("FilterUnload '{}' returned: {:?}", service_name, e),
     }
 }
 
@@ -783,33 +807,176 @@ fn parse_version_tuple(v: &str) -> Vec<u32> {
     v.split('.').map(|part| part.parse::<u32>().unwrap_or(0)).collect()
 }
 
-fn find_nova_test_cert_thumbprint() -> Result<String> {
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$c = Get-ChildItem Cert:\\CurrentUser\\My -CodeSigningCert | Where-Object { $_.Subject -match 'NovaCacheTest' -and $_.HasPrivateKey } | Sort-Object NotAfter -Descending | Select-Object -First 1; if ($c) { Write-Output $c.Thumbprint }",
-        ])
-        .output()
-        .context("Failed to query CurrentUser\\My certificate store")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow!("Certificate lookup failed: {}", stderr.trim()));
+fn bytes_to_hex_upper(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0F) as usize] as char);
     }
-
-    let thumbprint = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if thumbprint.is_empty() {
-        return Err(anyhow!(
-            "No 'NovaCacheTest' code-signing certificate with a private key found in CurrentUser\\My"
-        ));
-    }
-    Ok(thumbprint)
+    s
 }
 
-/// Look for a bundled public certificate (`NovaCache.cer` or `NovaCacheTest.cer`)
-/// next to the driver binary, next to the running executable, or in the project root.
+fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
+    let clean: String = hex.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if clean.len() % 2 != 0 || clean.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    let b = clean.as_bytes();
+    for i in (0..b.len()).step_by(2) {
+        let hi = (b[i] as char).to_digit(16)? as u8;
+        let lo = (b[i + 1] as char).to_digit(16)? as u8;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn cert_ctx_sha1(ctx: *const windows::Win32::Security::Cryptography::CERT_CONTEXT) -> Option<[u8; 20]> {
+    use windows::Win32::Security::Cryptography::{CertGetCertificateContextProperty, CERT_HASH_PROP_ID};
+    let mut sha1 = [0u8; 20];
+    let mut len = sha1.len() as u32;
+    let ok = unsafe {
+        CertGetCertificateContextProperty(
+            ctx,
+            CERT_HASH_PROP_ID,
+            Some(sha1.as_mut_ptr() as *mut _),
+            &mut len,
+        )
+    };
+    if ok.is_ok() && len == 20 {
+        Some(sha1)
+    } else {
+        None
+    }
+}
+
+fn decode_cer_to_der(raw: &[u8]) -> Option<Vec<u8>> {
+    use windows::Win32::Security::Cryptography::{CryptStringToBinaryA, CRYPT_STRING_BASE64HEADER};
+    if raw.starts_with(b"-----BEGIN") {
+        let mut der_len = 0u32;
+        let ok = unsafe {
+            CryptStringToBinaryA(
+                raw,
+                CRYPT_STRING_BASE64HEADER,
+                None,
+                &mut der_len,
+                None,
+                None,
+            )
+        };
+        if ok.is_err() || der_len == 0 {
+            return None;
+        }
+        let mut der = vec![0u8; der_len as usize];
+        let ok2 = unsafe {
+            CryptStringToBinaryA(
+                raw,
+                CRYPT_STRING_BASE64HEADER,
+                Some(der.as_mut_ptr()),
+                &mut der_len,
+                None,
+                None,
+            )
+        };
+        if ok2.is_err() {
+            return None;
+        }
+        der.truncate(der_len as usize);
+        Some(der)
+    } else {
+        Some(raw.to_vec())
+    }
+}
+
+fn find_nova_test_cert_thumbprint() -> Result<String> {
+    use windows::Win32::Security::Cryptography::{
+        CertCloseStore, CertEnumCertificatesInStore, CertFreeCertificateContext,
+        CertGetCertificateContextProperty, CertGetNameStringW, CertOpenStore,
+        CERT_KEY_PROV_INFO_PROP_ID, CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_QUERY_ENCODING_TYPE,
+        CERT_STORE_OPEN_EXISTING_FLAG, CERT_STORE_PROV_SYSTEM_W, CERT_SYSTEM_STORE_CURRENT_USER_ID,
+        CERT_SYSTEM_STORE_LOCATION_SHIFT, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+    };
+
+    let store_name = to_wide_null("My");
+    let flags = CERT_STORE_OPEN_EXISTING_FLAG
+        | windows::Win32::Security::Cryptography::CERT_OPEN_STORE_FLAGS(
+            CERT_SYSTEM_STORE_CURRENT_USER_ID << CERT_SYSTEM_STORE_LOCATION_SHIFT,
+        );
+    let store = unsafe {
+        CertOpenStore(
+            CERT_STORE_PROV_SYSTEM_W,
+            CERT_QUERY_ENCODING_TYPE(X509_ASN_ENCODING.0 | PKCS_7_ASN_ENCODING.0),
+            None,
+            flags,
+            Some(store_name.as_ptr() as *const _),
+        )
+    }
+    .context("Failed to open CurrentUser\\My certificate store")?;
+
+    let mut best: Option<(i64, String)> = None;
+    let mut prev: *const windows::Win32::Security::Cryptography::CERT_CONTEXT = std::ptr::null();
+    loop {
+        let ctx = unsafe { CertEnumCertificatesInStore(store, Some(prev)) };
+        if ctx.is_null() {
+            break;
+        }
+        prev = ctx;
+
+        let mut name_buf = [0u16; 256];
+        let name_len = unsafe {
+            CertGetNameStringW(
+                ctx,
+                CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                0,
+                None,
+                Some(&mut name_buf),
+            )
+        };
+        let subject = if name_len > 1 {
+            String::from_utf16_lossy(&name_buf[..(name_len as usize - 1)])
+        } else {
+            String::new()
+        };
+        if !subject.contains("NovaCacheTest") {
+            continue;
+        }
+
+        let mut prov_len = 0u32;
+        let has_key = unsafe {
+            CertGetCertificateContextProperty(ctx, CERT_KEY_PROV_INFO_PROP_ID, None, &mut prov_len)
+        }
+        .is_ok();
+        if !has_key {
+            continue;
+        }
+
+        if let Some(sha1) = cert_ctx_sha1(ctx) {
+            let not_after = unsafe {
+                let ft = (*(*ctx).pCertInfo).NotAfter;
+                ((ft.dwHighDateTime as i64) << 32) | (ft.dwLowDateTime as u32 as i64)
+            };
+            if best.as_ref().map(|(t, _)| not_after > *t).unwrap_or(true) {
+                best = Some((not_after, bytes_to_hex_upper(&sha1)));
+            }
+        }
+    }
+    if !prev.is_null() {
+        unsafe {
+            let _ = CertFreeCertificateContext(Some(prev));
+        }
+    }
+    unsafe {
+        let _ = CertCloseStore(store, 0);
+    }
+
+    best.map(|(_, tp)| tp).ok_or_else(|| {
+        anyhow!(
+            "No 'NovaCacheTest' code-signing certificate with a private key found in CurrentUser\\My"
+        )
+    })
+}
+
 pub fn find_bundled_cert(driver_path: &Path) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(dir) = driver_path.parent() {
@@ -845,81 +1012,149 @@ pub fn find_bundled_cert(driver_path: &Path) -> Option<PathBuf> {
 }
 
 fn read_cer_thumbprint(cer_path: &Path) -> Option<String> {
-    let path_str = cer_path.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "(New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{}')).Thumbprint",
-        path_str
-    );
-    let out = Command::new("powershell.exe")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .ok()?;
-    if !out.status.success() {
+    use windows::Win32::Security::Cryptography::{
+        CertCreateCertificateContext, CertFreeCertificateContext, PKCS_7_ASN_ENCODING,
+        X509_ASN_ENCODING,
+    };
+    let raw = std::fs::read(cer_path).ok()?;
+    let der = decode_cer_to_der(&raw)?;
+    let ctx = unsafe {
+        CertCreateCertificateContext(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, &der)
+    };
+    if ctx.is_null() {
         return None;
     }
-    let tp = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if tp.is_empty() { None } else { Some(tp) }
+    let sha1 = cert_ctx_sha1(ctx);
+    unsafe {
+        let _ = CertFreeCertificateContext(Some(ctx));
+    }
+    sha1.map(|s| bytes_to_hex_upper(&s))
 }
 
-/// Install a public-only `.cer` certificate into `LocalMachine\Root` and
-/// `LocalMachine\TrustedPublisher` so Windows trusts the signed driver in Test Mode.
 pub fn install_cert_to_machine_stores(cer_path: &Path) -> Result<String> {
+    use windows::Win32::Security::Cryptography::{
+        CertAddEncodedCertificateToStore, CertCloseStore, CertOpenStore,
+        CERT_QUERY_ENCODING_TYPE, CERT_STORE_ADD_REPLACE_EXISTING, CERT_STORE_PROV_SYSTEM_W,
+        CERT_SYSTEM_STORE_LOCAL_MACHINE_ID, CERT_SYSTEM_STORE_LOCATION_SHIFT, PKCS_7_ASN_ENCODING,
+        X509_ASN_ENCODING,
+    };
+
     if !cer_path.is_file() {
         return Err(anyhow!("Certificate file not found: {}", cer_path.display()));
     }
-    for store in ["Root", "TrustedPublisher"] {
-        let out = Command::new("certutil.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["-addstore", "-f", store])
-            .arg(cer_path)
-            .output()
-            .with_context(|| format!("Failed to run certutil for LocalMachine\\{}", store))?;
-        if !out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow!(
-                "certutil -addstore -f {} failed: {} {}",
-                store,
-                stdout.trim(),
-                stderr.trim()
-            ));
-        }
-    }
+    let raw = std::fs::read(cer_path)
+        .with_context(|| format!("Failed to read certificate file {}", cer_path.display()))?;
+    let der = decode_cer_to_der(&raw)
+        .ok_or_else(|| anyhow!("Failed to decode certificate {}", cer_path.display()))?;
     let thumbprint = read_cer_thumbprint(cer_path)
-        .ok_or_else(|| anyhow!("Installed certificate, but failed to read thumbprint from {}", cer_path.display()))?;
+        .ok_or_else(|| anyhow!("Failed to read thumbprint from {}", cer_path.display()))?;
+
+    let enc = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+    let flags = windows::Win32::Security::Cryptography::CERT_OPEN_STORE_FLAGS(
+        CERT_SYSTEM_STORE_LOCAL_MACHINE_ID << CERT_SYSTEM_STORE_LOCATION_SHIFT,
+    );
+    for store_name in ["Root", "TrustedPublisher"] {
+        let name_w = to_wide_null(store_name);
+        let store = unsafe {
+            CertOpenStore(
+                CERT_STORE_PROV_SYSTEM_W,
+                CERT_QUERY_ENCODING_TYPE(enc.0),
+                None,
+                flags,
+                Some(name_w.as_ptr() as *const _),
+            )
+        }
+        .with_context(|| format!("Failed to open LocalMachine\\{}", store_name))?;
+        let add_res = unsafe {
+            CertAddEncodedCertificateToStore(
+                store,
+                enc,
+                &der,
+                CERT_STORE_ADD_REPLACE_EXISTING,
+                None,
+            )
+        };
+        unsafe {
+            let _ = CertCloseStore(store, 0);
+        }
+        add_res.with_context(|| format!("Failed to add certificate to LocalMachine\\{}", store_name))?;
+    }
     let _ = reg_set_sz(NOVA_REG_KEY, NOVA_INSTALLED_CERT_VAL, &thumbprint);
-    info!("Installed Nova Cache certificate {} into LocalMachine\\Root and TrustedPublisher", thumbprint);
+    info!(
+        "Installed Nova Cache certificate {} into LocalMachine\\Root and TrustedPublisher",
+        thumbprint
+    );
     Ok(thumbprint)
 }
 
-/// Remove the managed Nova Cache certificate from `LocalMachine\Root` and `TrustedPublisher`.
 pub fn remove_managed_cert_from_machine_stores() -> Result<()> {
+    use windows::Win32::Security::Cryptography::{
+        CertCloseStore, CertDeleteCertificateFromStore, CertFindCertificateInStore, CertOpenStore,
+        CERT_FIND_HASH, CERT_QUERY_ENCODING_TYPE, CERT_STORE_PROV_SYSTEM_W,
+        CERT_SYSTEM_STORE_LOCAL_MACHINE_ID, CERT_SYSTEM_STORE_LOCATION_SHIFT, CRYPT_INTEGER_BLOB,
+        PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+    };
+
     let Some(thumbprint) = get_installed_cert_thumbprint() else {
         info!("No managed Nova Cache certificate thumbprint recorded; skipping cert removal.");
         return Ok(());
     };
+    let Some(mut sha1_bytes) = hex_to_bytes(&thumbprint) else {
+        let _ = reg_delete_value_hklm(NOVA_REG_KEY, NOVA_INSTALLED_CERT_VAL);
+        return Ok(());
+    };
+    let blob = CRYPT_INTEGER_BLOB {
+        cbData: sha1_bytes.len() as u32,
+        pbData: sha1_bytes.as_mut_ptr(),
+    };
+    let enc = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+    let flags = windows::Win32::Security::Cryptography::CERT_OPEN_STORE_FLAGS(
+        CERT_SYSTEM_STORE_LOCAL_MACHINE_ID << CERT_SYSTEM_STORE_LOCATION_SHIFT,
+    );
     let mut errors = Vec::new();
-    for store in ["Root", "TrustedPublisher"] {
-        let out = Command::new("certutil.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["-delstore", store, &thumbprint])
-            .output();
-        match out {
-            Ok(o) if o.status.success() => {
-                info!("Removed certificate {} from LocalMachine\\{}", thumbprint, store);
-            }
-            Ok(o) => {
-                let stdout = String::from_utf8_lossy(&o.stdout);
-                let stderr = String::from_utf8_lossy(&o.stderr);
-                let msg = format!("{} {}", stdout.trim(), stderr.trim()).trim().to_string();
-                warn!("certutil -delstore {} {} returned {}: {}", store, thumbprint, o.status, msg);
-                errors.push(format!("{}: {}", store, msg));
-            }
+    for store_name in ["Root", "TrustedPublisher"] {
+        let name_w = to_wide_null(store_name);
+        let store = match unsafe {
+            CertOpenStore(
+                CERT_STORE_PROV_SYSTEM_W,
+                CERT_QUERY_ENCODING_TYPE(enc.0),
+                None,
+                flags,
+                Some(name_w.as_ptr() as *const _),
+            )
+        } {
+            Ok(s) => s,
             Err(e) => {
-                warn!("Failed to run certutil -delstore {}: {:?}", store, e);
-                errors.push(format!("{}: {}", store, e));
+                errors.push(format!("{}: {:?}", store_name, e));
+                continue;
             }
+        };
+        let found = unsafe {
+            CertFindCertificateInStore(
+                store,
+                enc,
+                0,
+                CERT_FIND_HASH,
+                Some(&blob as *const _ as *const _),
+                None,
+            )
+        };
+        if !found.is_null() {
+            if let Err(e) = unsafe { CertDeleteCertificateFromStore(found) } {
+                warn!(
+                    "CertDeleteCertificateFromStore failed for {} in {}: {:?}",
+                    thumbprint, store_name, e
+                );
+                errors.push(format!("{}: {:?}", store_name, e));
+            } else {
+                info!(
+                    "Removed certificate {} from LocalMachine\\{}",
+                    thumbprint, store_name
+                );
+            }
+        }
+        unsafe {
+            let _ = CertCloseStore(store, 0);
         }
     }
     let _ = reg_delete_value_hklm(NOVA_REG_KEY, NOVA_INSTALLED_CERT_VAL);
@@ -990,17 +1225,47 @@ fn reg_delete_value_hklm(subkey: &str, value_name: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_authenticode_valid_ps(path: &Path) -> bool {
-    let escaped = path.to_string_lossy().replace('\'', "''");
-    let script = format!("(Get-AuthenticodeSignature -LiteralPath '{}').Status", escaped);
-    let Ok(out) = Command::new("powershell.exe")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-    else {
-        return false;
+fn is_authenticode_valid(path: &Path) -> bool {
+    use windows::Win32::Security::WinTrust::{
+        WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+        WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+        WTD_STATEACTION_VERIFY, WTD_UI_NONE,
     };
-    out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "Valid"
+
+    let wide = to_wide_null(&path.to_string_lossy());
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: PCWSTR(wide.as_ptr()),
+        ..Default::default()
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 {
+            pFile: &mut file_info,
+        },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        ..Default::default()
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let status = unsafe {
+        WinVerifyTrust(
+            windows::Win32::Foundation::HWND::default(),
+            &mut action,
+            &mut data as *mut _ as *mut _,
+        )
+    };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    unsafe {
+        let _ = WinVerifyTrust(
+            windows::Win32::Foundation::HWND::default(),
+            &mut action,
+            &mut data as *mut _ as *mut _,
+        );
+    }
+    status == 0
 }
 
 fn run_bcdedit_testsigning(enable: bool) -> Result<()> {
@@ -1169,7 +1434,7 @@ pub fn ensure_driver_signed(driver_path: &Path) -> Result<()> {
         }
     }
 
-    if is_authenticode_valid_ps(driver_path) {
+    if is_authenticode_valid(driver_path) {
         info!(
             "Driver binary already has a valid Authenticode signature: {}",
             driver_path.display()
@@ -1180,21 +1445,6 @@ pub fn ensure_driver_signed(driver_path: &Path) -> Result<()> {
     let signtool = find_signtool()
         .ok_or_else(|| anyhow!("Driver is not validly signed and signtool.exe was not found under Windows Kits\\10\\bin\\*\\x64"))?;
 
-    let verify = Command::new(&signtool)
-        .arg("verify")
-        .arg("/pa")
-        .arg(driver_path)
-        .output()
-        .context("Failed to execute signtool verify")?;
-
-    if verify.status.success() {
-        info!(
-            "Driver binary already has a valid signature: {}",
-            driver_path.display()
-        );
-        return Ok(());
-    }
-
     let thumbprint = find_nova_test_cert_thumbprint()?;
     info!(
         "Signing driver '{}' with thumbprint {} using {}...",
@@ -1204,6 +1454,7 @@ pub fn ensure_driver_signed(driver_path: &Path) -> Result<()> {
     );
 
     let sign = Command::new(&signtool)
+        .creation_flags(CREATE_NO_WINDOW)
         .arg("sign")
         .arg("/fd")
         .arg("SHA256")

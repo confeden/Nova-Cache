@@ -3,7 +3,6 @@ pub mod drive_manager;
 pub mod flush_thread;
 mod ipc;
 pub mod journal;
-mod migration;
 mod orchestrator;
 mod perf_tracker;
 pub mod l2_rebalancer;
@@ -173,8 +172,7 @@ fn write_cli_result(result_file: Option<&std::path::Path>, res: &Result<String>)
     let _ = std::fs::write(path, payload);
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     set_panic_hook();
     let args: Vec<String> = env::args().collect();
 
@@ -325,42 +323,48 @@ async fn main() -> Result<()> {
 
     if console_mode {
         info!("Running Nova Cache Service in Console Mode...");
-        match orchestrator::ServiceOrchestrator::new().await {
-            Ok(mut orchestrator) => {
-                info!("Orchestrator initialised. Press Ctrl+C to exit.");
-                let is_test_run = args.iter().any(|arg| arg == "--test-run");
-                let shutdown_flag = orchestrator.shutdown_flag();
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {
-                        info!("Ctrl+C received, shutting down gracefully...");
-                    }
-                    _ = async {
-                        loop {
-                            if shutdown_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                                info!("IPC shutdown requested, shutting down gracefully...");
-                                break;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            match orchestrator::ServiceOrchestrator::new().await {
+                Ok(mut orchestrator) => {
+                    info!("Orchestrator initialised. Press Ctrl+C to exit.");
+                    let is_test_run = args.iter().any(|arg| arg == "--test-run");
+                    let shutdown_flag = orchestrator.shutdown_flag();
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            info!("Ctrl+C received, shutting down gracefully...");
+                        }
+                        _ = async {
+                            loop {
+                                if shutdown_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                    info!("IPC shutdown requested, shutting down gracefully...");
+                                    break;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                             }
-                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                        }
-                    } => {}
-                    _ = async {
-                        if is_test_run {
-                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                            info!("Test run complete. Auto-shutting down...");
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => {}
+                        } => {}
+                        _ = async {
+                            if is_test_run {
+                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                                info!("Test run complete. Auto-shutting down...");
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {}
+                    }
+                    if let Err(e) = orchestrator.shutdown().await {
+                        error!("Error during orchestrator shutdown: {:?}", e);
+                    }
                 }
-                if let Err(e) = orchestrator.shutdown().await {
-                    error!("Error during orchestrator shutdown: {:?}", e);
+                Err(e) => {
+                    error!("Failed to initialise orchestrator: {:?}", e);
+                    std::process::exit(1);
                 }
             }
-            Err(e) => {
-                error!("Failed to initialise orchestrator: {:?}", e);
-                std::process::exit(1);
-            }
-        }
+        });
     } else {
         // Run as Windows Service
         if let Err(e) = service::run_service() {

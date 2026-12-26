@@ -4,7 +4,7 @@ use parking_lot::RwLock;
 
 use std::path::PathBuf;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use tracing::{error, info, warn};
 
@@ -99,7 +99,7 @@ pub(crate) fn monotonic_ms() -> u64 {
 }
 
 pub(crate) fn collect_hardware_telemetry(state: &ServiceStateShared) -> serde_json::Value {
-    let pt = state.perf_tracker.lock().get_snapshot();
+    let pt = state.perf_tracker.get_snapshot();
     let l2_comp_blocks = state
         .stats
         .l2_compressed_blocks
@@ -592,7 +592,7 @@ fn collect_cache_index_entries_for_backend(
     backend_id: Option<u32>,
     arc_entries: &[(u64, CachedBlockData)],
     eviction_queue: &std::collections::VecDeque<(u64, L2Slot)>,
-    l2_index_map: &dashmap::DashMap<u64, L2ResidentEntry>,
+    l2_index_map: &dashmap::DashMap<u64, L2ResidentEntry, rustc_hash::FxBuildHasher>,
     block_metadata_map: &dashmap::DashMap<u64, crate::prefetch::BlockMetadata>,
     l2_comp_len_map: &dashmap::DashMap<u64, u16>,
 ) -> Vec<CachedEntry> {
@@ -672,9 +672,6 @@ use nova_cache_driver_comm::{
 use crate::driver_loader::{
     self, is_dse_enabled, is_hvci_enabled, is_test_mode, is_vbs_enabled,
 };
-
-use nova_cache_monitor::etw::EtwMonitor;
-use nova_cache_monitor::heatmap::Heatmap;
 
 use windows::core::PCWSTR;
 use windows::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
@@ -798,11 +795,10 @@ pub struct ServiceStateShared {
     pub l2_pool: Arc<RwLock<L2Pool>>,
     pub stats: Arc<CacheStats>,
     pub shared_ring: RwLock<Arc<SharedMemoryRing>>,
-    pub l2_migration_progress: Arc<std::sync::atomic::AtomicI32>,
-    pub perf_tracker: Arc<parking_lot::Mutex<crate::perf_tracker::PerformanceTracker>>,
+    pub perf_tracker: Arc<crate::perf_tracker::PerformanceTracker>,
     pub journal: Arc<crate::journal::Journal>,
     pub dirty_blocks:
-        Arc<parking_lot::Mutex<std::collections::HashMap<u64, crate::flush_thread::DirtyBlock>>>,
+        Arc<parking_lot::Mutex<rustc_hash::FxHashMap<u64, crate::flush_thread::DirtyBlock>>>,
     pub shutdown_requested: Arc<std::sync::atomic::AtomicBool>,
     pub l2_eviction_queue: Arc<parking_lot::Mutex<std::collections::VecDeque<(u64, L2Slot)>>>,
     pub predictor: Arc<nova_cache_core::predictor::MarkovPredictor>,
@@ -828,7 +824,8 @@ pub struct ServiceStateShared {
     /// Keeps their L2 SSD blocks warm (subject to natural eviction) until re-enabled.
     pub paused_volume_usn: Arc<dashmap::DashMap<u32, (persistence::VolumeUsnState, Vec<u64>)>>,
     /// Authoritative residency map for ALL L2 SSD blocks across all backends.
-    pub l2_index_map: Arc<dashmap::DashMap<u64, L2ResidentEntry>>,
+    pub l2_index_map: Arc<dashmap::DashMap<u64, L2ResidentEntry, rustc_hash::FxBuildHasher>>,
+    pub volume_l2_counts: [std::sync::atomic::AtomicU64; 26],
     /// O(K) per-file inverted index mapping `(volume_id, file_object)` -> cached `block_id`s.
     pub file_blocks:
         Arc<dashmap::DashMap<(u32, u64), parking_lot::Mutex<std::collections::HashSet<u64>>>>,
@@ -1026,12 +1023,41 @@ impl ServiceStateShared {
     }
 
     pub fn register_l2_resident(&self, block_id: u64, entry: L2ResidentEntry) {
-        self.register_file_block(entry.volume_id, entry.file_object, block_id);
-        self.l2_index_map.insert(block_id, entry);
+        let new_vid = entry.volume_id;
+        self.register_file_block(new_vid, entry.file_object, block_id);
+        let prev = self.l2_index_map.insert(block_id, entry);
+        if let Some(old) = prev {
+            if old.volume_id != new_vid {
+                if old.volume_id < 26 {
+                    let _ = self.volume_l2_counts[old.volume_id as usize].fetch_update(
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                        |v| Some(v.saturating_sub(1)),
+                    );
+                }
+                if new_vid < 26 {
+                    self.volume_l2_counts[new_vid as usize]
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        } else if new_vid < 26 {
+            self.volume_l2_counts[new_vid as usize]
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     pub fn remove_l2_resident(&self, block_id: u64) -> Option<L2ResidentEntry> {
-        self.l2_index_map.remove(&block_id).map(|(_, e)| e)
+        let removed = self.l2_index_map.remove(&block_id).map(|(_, e)| e);
+        if let Some(ref old) = removed {
+            if old.volume_id < 26 {
+                let _ = self.volume_l2_counts[old.volume_id as usize].fetch_update(
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                    |v| Some(v.saturating_sub(1)),
+                );
+            }
+        }
+        removed
     }
 
     #[inline]
@@ -1814,13 +1840,9 @@ impl ServiceStateShared {
     }
 
     pub fn volumes_telemetry_snapshot(&self) -> serde_json::Value {
-        // Count L2 blocks from authoritative l2_index_map (full 337 GB pool, not 1 GB arc_cache)
         let mut l2_per_vol = [0u64; 26];
-        for entry in self.l2_index_map.iter() {
-            let vid = entry.value().volume_id;
-            if vid < 26 {
-                l2_per_vol[vid as usize] += 1;
-            }
+        for i in 0..26 {
+            l2_per_vol[i] = self.volume_l2_counts[i].load(std::sync::atomic::Ordering::Relaxed);
         }
 
         let (drv_hits, _, _) = self.shared_ring.read().get_driver_counters();
@@ -1932,8 +1954,18 @@ impl ServiceStateShared {
         self.l2_priority.unregister_backend(backend_id as u32);
         {
             let before = self.l2_index_map.len();
-            self.l2_index_map
-                .retain(|_, e| e.slot.backend != backend_id as u32);
+            let vol_counts = &self.volume_l2_counts;
+            self.l2_index_map.retain(|_, e| {
+                let keep = e.slot.backend != backend_id as u32;
+                if !keep && e.volume_id < 26 {
+                    let _ = vol_counts[e.volume_id as usize].fetch_update(
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                        |v| Some(v.saturating_sub(1)),
+                    );
+                }
+                keep
+            });
             let removed = before.saturating_sub(self.l2_index_map.len());
             if removed > 0 {
                 self.stats
@@ -2881,11 +2913,11 @@ pub struct ServiceOrchestrator {
     #[allow(dead_code)]
     state: Arc<ServiceStateShared>,
 
-    etw_monitor: Option<EtwMonitor>,
-
     ipc_server: Option<crate::ipc::IpcServer>,
 
     running: Arc<std::sync::atomic::AtomicBool>,
+
+    shutdown_signal_tx: Option<crossbeam::channel::Sender<()>>,
 
     flush_thread: Option<std::thread::JoinHandle<()>>,
 
@@ -3285,7 +3317,7 @@ impl ServiceOrchestrator {
                                     entry.comp_len,
                                 ));
                             }
-                            l2_priority.insert_with_score(entry.slot_id, entry.block_id, 15);
+                            l2_priority.insert_with_score_on(entry.backend_index, entry.slot_id, entry.block_id, 15);
                             let block_data = CachedBlockData {
                                 size: block_size,
                                 slot: SlotLocation::Ssd(slot.clone()),
@@ -3403,7 +3435,7 @@ impl ServiceOrchestrator {
                                                     entry.comp_len,
                                                 ));
                                             }
-                                            l2_priority.insert_with_score(entry.slot_id, entry.block_id, 15);
+                                            l2_priority.insert_with_score_on(entry.backend_index, entry.slot_id, entry.block_id, 15);
                                             let block_data = CachedBlockData {
                                                 size: block_size,
                                                 slot: SlotLocation::Ssd(slot.clone()),
@@ -3518,7 +3550,7 @@ impl ServiceOrchestrator {
             }
         }
 
-        let dirty_blocks = Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()));
+        let dirty_blocks = Arc::new(parking_lot::Mutex::new(rustc_hash::FxHashMap::default()));
 
         let predictor = Arc::new(nova_cache_core::predictor::MarkovPredictor::new());
         {
@@ -3710,10 +3742,7 @@ impl ServiceOrchestrator {
             l2_pool,
             stats,
             shared_ring: RwLock::new(shared_ring.clone()),
-            l2_migration_progress: Arc::new(std::sync::atomic::AtomicI32::new(-1)),
-            perf_tracker: Arc::new(parking_lot::Mutex::new(
-                crate::perf_tracker::PerformanceTracker::new(),
-            )),
+            perf_tracker: Arc::new(crate::perf_tracker::PerformanceTracker::new()),
             journal: journal.clone(),
             dirty_blocks: dirty_blocks.clone(),
             shutdown_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -3729,7 +3758,8 @@ impl ServiceOrchestrator {
             written_files_session: Arc::new(dashmap::DashSet::new()),
             recent_write_files: Arc::new(dashmap::DashMap::new()),
             paused_volume_usn: Arc::new(dashmap::DashMap::new()),
-            l2_index_map: Arc::new(dashmap::DashMap::new()),
+            l2_index_map: Arc::new(dashmap::DashMap::with_hasher(rustc_hash::FxBuildHasher)),
+            volume_l2_counts: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             file_blocks: Arc::new(dashmap::DashMap::new()),
             inflight_subblock_fills: Arc::new(dashmap::DashSet::new()),
             unopenable_files: Arc::new(dashmap::DashMap::new()),
@@ -3773,18 +3803,28 @@ impl ServiceOrchestrator {
             volume_stats: Arc::new(VolumeStatsTracker::new()),
         });
 
+        let (shutdown_signal_tx, shutdown_signal_rx) = crossbeam::channel::bounded::<()>(0);
+
         let prefetch_handles = crate::prefetch::start_prefetch_workers(
             state.clone(),
             prefetch_receiver,
+            shutdown_signal_rx.clone(),
             block_size_bytes,
             worker_count,
         );
 
         let l2_writer_count = state.l2_pool.read().online_backend_ids().len().clamp(2, 4);
-        let l2_writer_handles =
-            crate::l2_writer::start_l2_writers(l2_writer_rx, state.clone(), l2_writer_count);
-        let l2_rebalancer_handle =
-            crate::l2_rebalancer::start_l2_rebalancer(rebalancer_rx, state.clone());
+        let l2_writer_handles = crate::l2_writer::start_l2_writers(
+            l2_writer_rx,
+            shutdown_signal_rx.clone(),
+            state.clone(),
+            l2_writer_count,
+        );
+        let l2_rebalancer_handle = crate::l2_rebalancer::start_l2_rebalancer(
+            rebalancer_rx,
+            shutdown_signal_rx,
+            state.clone(),
+        );
 
         // Start IPC server early so GUI can connect while driver loads
         let ipc_server = Some(crate::ipc::IpcServer::start(state.clone()));
@@ -4120,11 +4160,10 @@ impl ServiceOrchestrator {
         let running_clone = running.clone();
 
         let tinylfu_clone = tinylfu.clone();
-        let hot_blocks: Arc<parking_lot::Mutex<std::collections::HashSet<u64>>> =
-            Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new()));
-        let hot_blocks_consumer = hot_blocks.clone();
 
-        tokio::task::spawn_blocking(move || {
+        let _ = std::thread::Builder::new()
+            .name("nova-ring-consumer".to_string())
+            .spawn(move || {
             use windows::Win32::Foundation::WAIT_OBJECT_0;
 
             use windows::Win32::System::Threading::WaitForSingleObject;
@@ -4138,11 +4177,12 @@ impl ServiceOrchestrator {
             let mut last_prefetch_feedback = std::time::Instant::now();
             const PREFETCH_FEEDBACK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
-            let mut last_block_by_file = std::collections::HashMap::<(u32, u64), u64>::new();
+            let mut last_block_by_file = rustc_hash::FxHashMap::<(u32, u64), u64>::default();
             let mut last_game_bundle_block0: u64 = u64::MAX;
-            let mut bundle_head_triggered = std::collections::HashSet::<(u32, u64)>::new();
+            let mut bundle_head_triggered = rustc_hash::FxHashSet::<(u32, u64)>::default();
+            let mut hot_files = rustc_hash::FxHashMap::<(u32, u64), u16>::default();
             let mut priority_age_counter: u32 = 0;
-            let mut last_read_offsets = std::collections::HashMap::<(u32, u64), u64>::new();
+            let mut last_read_offsets = rustc_hash::FxHashMap::<(u32, u64), u64>::default();
             let mut subblock_repeat_seen = std::collections::HashSet::<u64>::new();
             let mut epoch_total_reads: u64 = 0;
             let mut epoch_cache_hits: u64 = 0;
@@ -4180,7 +4220,7 @@ impl ServiceOrchestrator {
                     // are never mistakenly recorded as nanoseconds.
                     let freq = ring.get_perf_counter_freq();
                     if freq > 0 {
-                        state_clone.perf_tracker.lock().set_perf_counter_freq(freq);
+                        state_clone.perf_tracker.set_perf_counter_freq(freq);
                     }
                     let mut batch_count: u64 = 0;
                     loop {
@@ -4428,25 +4468,30 @@ impl ServiceOrchestrator {
                             );
                         }
 
-                        // Compute CRC32 for data integrity
-                        let _block_crc32 = crate::perf_tracker::crc32c(&data);
-
-                        // Record HDD latency from driver timestamps (skip synthetic L2-hit promotions)
                         {
-                            let mut pt = state_clone.perf_tracker.lock();
+                            let pt = &state_clone.perf_tracker;
+                            let is_write_flag = (desc.flags & 0x1) != 0 || (desc.flags & 0x2) != 0;
                             if is_l2_hit {
                                 pt.record_l2_hit();
-                            } else if (desc.flags & 0x1) != 0 || (desc.flags & 0x2) != 0 {
-                                // Write-through or Write-back
+                            } else if is_write_flag {
                                 pt.record_hdd_write(desc.pre_op_tick, desc.post_op_tick);
                             } else {
-                                // Read miss — record timestamp so speculative HDD prefetch yields to foreground
                                 state_clone
                                     .last_foreground_miss_ms
                                     .store(monotonic_ms(), std::sync::atomic::Ordering::Relaxed);
                                 pt.record_hdd_read(desc.pre_op_tick, desc.post_op_tick);
                             }
-                            // Debug: log first few timestamps
+                            if !is_write_flag && desc.file_object != 0 {
+                                let hk = (desc.volume_id, desc.file_object);
+                                if hot_files.len() >= 4096 && !hot_files.contains_key(&hk) {
+                                    hot_files.retain(|_, v| {
+                                        *v >>= 1;
+                                        *v > 0
+                                    });
+                                }
+                                let cnt = hot_files.entry(hk).or_insert(0);
+                                *cnt = cnt.saturating_add(1);
+                            }
                             if pop_count <= 3 {
                                 tracing::info!(
                                     "Pop #{}: pre_op_tick={}, post_op_tick={}, flags=0x{:x}",
@@ -4546,15 +4591,15 @@ impl ServiceOrchestrator {
                             }
                         }
 
-                        // Multi-step Markov chain prediction (strictly L2 SSD -> L1 RAM; skip unopenable/BypassL2/cold Normal).
                         if markov_eligible && pf_enabled_now {
-                            let preds = state_clone.predictor.predict_chain(block_id, 3);
-                            if preds.is_empty() {
+                            let mut preds_buf = [0u64; 3];
+                            let preds_len = state_clone.predictor.predict_chain_into(block_id, &mut preds_buf);
+                            if preds_len == 0 {
                                 state_clone
                                     .prefetch_telemetry
                                     .record_markov_no_prediction();
                             } else {
-                                for predicted_id in preds {
+                                for &predicted_id in &preds_buf[..preds_len] {
                                     if predicted_id == block_id {
                                         continue;
                                     }
@@ -4699,11 +4744,10 @@ impl ServiceOrchestrator {
                             && io_class_early != nova_cache_driver_comm::shared_mem::IoClass::BypassL2
                             && pf_enabled_now
                         {
-                            let fid_key = format!("fid:{}:{}", desc.volume_id, desc.file_object);
                             let maybe_req = state_clone
                                 .prefetch_engine
                                 .lock()
-                                .record_read_with_reason(&fid_key, aligned_offset);
+                                .record_read_with_reason((desc.volume_id, desc.file_object), aligned_offset);
                             match maybe_req {
                                 Ok(req) => {
                                     let offsets = req.block_offsets();
@@ -5176,7 +5220,7 @@ impl ServiceOrchestrator {
                             let dirty_data = state_clone.dirty_blocks.lock().get(&block_id).cloned();
                             let is_dirty = dirty_data.is_some();
                             if let Some(dirty) = dirty_data {
-                                data = dirty.data;
+                                data = (*dirty.data).clone();
                             }
 
                             // Populate L1 cache via Rust single-writer (reads AND solo aligned 64 KB writes).
@@ -5197,9 +5241,12 @@ impl ServiceOrchestrator {
                                     nova_cache_driver_comm::shared_mem::IoClass::SystemCode
                                         if is_sequential =>
                                     {
-                                        let hot_key_early =
-                                            ((desc.volume_id as u64) << 32) | desc.offset;
-                                        !hot_blocks_consumer.lock().contains(&hot_key_early)
+                                        let is_hot_early = hot_files
+                                            .get(&(desc.volume_id, desc.file_object))
+                                            .copied()
+                                            .unwrap_or(0)
+                                            >= 3;
+                                        !is_hot_early
                                             && !state_clone.l2_index_map.contains_key(&block_id)
                                             && !tinylfu_clone.seen_in_doorkeeper(block_id)
                                     }
@@ -5356,8 +5403,11 @@ impl ServiceOrchestrator {
                                 }
                             }
 
-                            let hot_key = ((desc.volume_id as u64) << 32) | desc.offset;
-                            let is_hot = hot_blocks_consumer.lock().contains(&hot_key);
+                            let is_hot = hot_files
+                                .get(&(desc.volume_id, desc.file_object))
+                                .copied()
+                                .unwrap_or(0)
+                                >= 3;
                             let io_class = nova_cache_driver_comm::shared_mem::IoClass::from_flags(desc.flags);
                             let vol_profile = state_clone.volume_stats.volume_intensity_profile(desc.volume_id);
                             state_clone.volume_stats.record_io(
@@ -5508,7 +5558,7 @@ impl ServiceOrchestrator {
                                             volume_id: desc.volume_id,
                                             offset: desc.offset,
                                             file_object: desc.file_object as usize,
-                                            data: data.clone(),
+                                            data: Arc::new(data.clone()),
                                             journal_sequence: journal_seq,
                                             backend_id: slot.backend,
                                             slot_id: slot.slot,
@@ -5792,12 +5842,11 @@ impl ServiceOrchestrator {
                         let freq = ring_ref.get_perf_counter_freq();
                         let (hits, reads, writes) = ring_ref.get_driver_counters();
                         drop(ring_ref);
-                        let pt = state_clone.perf_tracker.lock();
                         if freq > 0 {
-                            pt.set_perf_counter_freq(freq);
+                            state_clone.perf_tracker.set_perf_counter_freq(freq);
                         }
-                        pt.set_l2_read_latency_us(l2_lat_us);
-                        pt.update_driver_counters(hits, reads, writes);
+                        state_clone.perf_tracker.set_l2_read_latency_us(l2_lat_us);
+                        state_clone.perf_tracker.update_driver_counters(hits, reads, writes);
                     }
 
                     if batch_count > 0 && pop_count % 50 == 0 {
@@ -5996,7 +6045,6 @@ impl ServiceOrchestrator {
             let flush_interval_max_ms = conf.cache.flush_interval_max_ms;
             let flush_dirty_threshold = conf.cache.flush_dirty_threshold;
             let max_dirty_blocks = conf.cache.max_dirty_blocks;
-            let flush_block_size = conf.cache.block_size_kb as usize * 1024;
             let flush_thread = crate::flush_thread::FlushThread::new(
                 dirty_blocks.clone(),
                 journal.clone(),
@@ -6005,49 +6053,12 @@ impl ServiceOrchestrator {
                 flush_dirty_threshold,
                 max_dirty_blocks,
                 state.l2_pool.clone(),
-                flush_block_size,
                 state.shared_ring.read().clone(),
                 state.l2_index_map.clone(),
                 state.clone(),
             );
             let running = flush_thread.running_handle();
             (Some(flush_thread.start()), running)
-        };
-
-        // 6. Start ETW Monitoring
-
-        let block_size_bytes_etw = state.config.read().cache.block_size_kb as u64 * 1024;
-        let heatmap = Arc::new(Mutex::new(Heatmap::new(block_size_bytes_etw)));
-        let heatmap_clone = heatmap.clone();
-        let hot_blocks_clone = hot_blocks.clone();
-        let block_size_u64 = block_size_bytes_etw;
-
-        let etw_monitor = match EtwMonitor::start(move |event| {
-            let hm = heatmap_clone.lock().unwrap();
-            if event.is_write {
-                hm.record_write(&event.file_name, event.offset, event.size);
-            } else {
-                hm.record_read(&event.file_name, event.offset, event.size);
-                // Track hot-file blocks for T2 priority boost (prefetching is driven solely
-                // by the coalesced ring consumer to avoid duplicate HDD read storms).
-                if hm.is_file_hot(&event.file_name) {
-                    let block_offset = event.offset & !(block_size_u64 - 1);
-                    let block_id = ((event.volume_id as u64) << 32) | block_offset;
-                    hot_blocks_clone.lock().insert(block_id);
-                }
-            }
-        }) {
-            Ok(m) => {
-                info!("ETW Monitor started successfully.");
-
-                Some(m)
-            }
-
-            Err(e) => {
-                warn!("Could not start ETW Monitor: {:?}", e);
-
-                None
-            }
         };
 
         // 6c. Spawn background L2 health monitor (hot-unplug fallback & auto-reconnect)
@@ -6186,11 +6197,11 @@ impl ServiceOrchestrator {
         Ok(Self {
             state,
 
-            etw_monitor,
-
             ipc_server,
 
             running,
+
+            shutdown_signal_tx: Some(shutdown_signal_tx),
 
             flush_thread: flush_thread_handle,
 
@@ -6225,12 +6236,6 @@ impl ServiceOrchestrator {
             ipc.stop().await?;
         }
 
-        if let Some(mut etw) = self.etw_monitor.take() {
-            info!("Stopping ETW Monitor...");
-
-            etw.stop();
-        }
-
         // Stop the Shared Memory consumer thread and L2 health monitor
         self.running
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -6247,17 +6252,18 @@ impl ServiceOrchestrator {
         if let Some(handle) = self.flush_thread.take() {
             let _ = handle.join();
         }
+
+        // Broadcast zero-polling shutdown signal to prefetch, rebalancer, and L2 writer workers
+        drop(self.shutdown_signal_tx.take());
         for handle in self.prefetch_threads.drain(..) {
             let _ = handle.join();
         }
 
-        // Stop L2 smart rebalancer
         drop(self.l2_rebalancer_tx.take());
         if let Some(handle) = self.l2_rebalancer_thread.take() {
             let _ = handle.join();
         }
 
-        // Drain and stop all L2 writer workers
         drop(self.l2_writer_tx.take());
         for handle in self.l2_writer_threads.drain(..) {
             let _ = handle.join();
@@ -6650,7 +6656,7 @@ mod stage1_tests {
 
     #[test]
     fn test_collect_index_uses_l2_index_map_beyond_l1_capacity() {
-        let l2_index_map = dashmap::DashMap::new();
+        let l2_index_map = dashmap::DashMap::with_hasher(rustc_hash::FxBuildHasher);
         let meta_map = dashmap::DashMap::new();
         let comp_map = dashmap::DashMap::new();
         let eq = std::collections::VecDeque::new();
@@ -6738,7 +6744,7 @@ mod stage1_tests {
                 volume_id: 4,
                 offset: 0,
                 file_object: 0x1234,
-                data: vec![0xAA; 16],
+                data: Arc::new(vec![0xAA; 16]),
                 journal_sequence: 10,
                 backend_id: 0,
                 slot_id: 5,

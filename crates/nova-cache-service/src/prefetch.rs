@@ -1,7 +1,7 @@
 use crossbeam::channel::Receiver;
-use dashmap::{DashMap, DashSet};
+use dashmap::DashSet;
 use std::alloc::{alloc, dealloc, Layout};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use tracing::info;
 
 #[cfg(windows)]
@@ -102,11 +102,18 @@ pub(crate) fn mark_file_unopenable(
         .or_insert((now_ms, 1));
 }
 
-fn job_block_ids(job: &PrefetchJob, block_size: usize, count: usize, stride: i64) -> Vec<(u64, u64)> {
-    let mut out = Vec::with_capacity(count);
+fn job_block_ids(
+    job: &PrefetchJob,
+    block_size: usize,
+    count: usize,
+    stride: i64,
+    out: &mut [(u64, u64); COALESCE_MAX_BLOCKS],
+) -> usize {
     let bs = block_size as u64;
     let base_off = job.offset - (job.offset % bs);
-    for k in 0..count {
+    let mut n = 0usize;
+    let limit = count.min(COALESCE_MAX_BLOCKS);
+    for k in 0..limit {
         let off_i128 = base_off as i128 + (k as i128) * (stride as i128);
         if off_i128 < 0 || off_i128 > u64::MAX as i128 {
             break;
@@ -114,9 +121,10 @@ fn job_block_ids(job: &PrefetchJob, block_size: usize, count: usize, stride: i64
         let raw_off = off_i128 as u64;
         let blk_off = raw_off - (raw_off % bs);
         let bid = crate::orchestrator::make_block_id(job.volume_id, blk_off, job.file_object);
-        out.push((blk_off, bid));
+        out[n] = (blk_off, bid);
+        n += 1;
     }
-    out
+    n
 }
 
 fn cancel_inflight_all(state: &crate::orchestrator::ServiceStateShared, items: &[(u64, u64)]) {
@@ -215,14 +223,15 @@ impl Drop for AlignedBuffer {
 
 #[cfg(windows)]
 fn get_volume_root_handle(volume_id: u32) -> Option<HANDLE> {
+    use std::sync::atomic::{AtomicIsize, Ordering};
     if volume_id >= 26 {
         return None;
     }
-    static CACHE: OnceLock<DashMap<u32, isize>> = OnceLock::new();
-    let cache = CACHE.get_or_init(DashMap::new);
-
-    if let Some(entry) = cache.get(&volume_id) {
-        return Some(HANDLE(*entry.value() as *mut std::ffi::c_void));
+    static CACHE: [AtomicIsize; 26] = [const { AtomicIsize::new(0) }; 26];
+    let slot = &CACHE[volume_id as usize];
+    let existing = slot.load(Ordering::Acquire);
+    if existing != 0 {
+        return Some(HANDLE(existing as *mut std::ffi::c_void));
     }
 
     let drive_char = (volume_id as u8 + b'A') as char;
@@ -246,16 +255,13 @@ fn get_volume_root_handle(volume_id: u32) -> Option<HANDLE> {
         return None;
     }
 
-    match cache.entry(volume_id) {
-        dashmap::mapref::entry::Entry::Occupied(existing) => {
+    match slot.compare_exchange(0, handle.0 as isize, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Some(handle),
+        Err(prev) => {
             unsafe {
                 let _ = CloseHandle(handle);
             }
-            Some(HANDLE(*existing.get() as *mut std::ffi::c_void))
-        }
-        dashmap::mapref::entry::Entry::Vacant(vacant) => {
-            vacant.insert(handle.0 as isize);
-            Some(handle)
+            Some(HANDLE(prev as *mut std::ffi::c_void))
         }
     }
 }
@@ -302,9 +308,7 @@ fn read_unbuffered_at(handle: HANDLE, offset: u64, buf: &mut [u8], read_len: usi
     }
 }
 
-/// Helper used by tests and diagnostics: open an NTFS file by its 64-bit FileId
-/// using `FILE_FLAG_NO_BUFFERING` and read exact bytes starting at a block-aligned offset.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub fn open_file_by_id_and_read(
     volume_id: u32,
     file_id: u64,
@@ -418,7 +422,7 @@ fn record_prefetched_block(
     volume_id: u32,
     offset: u64,
     file_object: u64,
-    data: Vec<u8>,
+    data: &[u8],
     l2_persistent: Option<nova_cache_core::l2_pool::L2Slot>,
     io_class: IoClass,
     admit_to_l2: bool,
@@ -515,7 +519,7 @@ fn record_prefetched_block(
                 .read()
                 .allocate_placed(file_object, chunk_idx, placement_class);
             if let Some(slot) = slot_opt {
-                let arc_buf = Arc::new(data.clone());
+                let arc_buf = Arc::new(data.to_vec());
                 state.inflight_l2_blocks.insert(block_id, arc_buf.clone());
                 state.pending_l2_writes.insert(block_id);
                 let _ = state.l2_writer_tx.send(crate::l2_writer::L2WriteJob {
@@ -539,7 +543,7 @@ fn record_prefetched_block(
     let (shared_slot, _) = state
         .shared_ring
         .read()
-        .insert_l1_cache_returning_slot(volume_id, offset, &data, file_object as usize);
+        .insert_l1_cache_returning_slot(volume_id, offset, data, file_object as usize);
     let arc_cache = state.arc_cache.read().clone();
     if let Some(slot) = shared_slot {
         if crate::orchestrator::insert_into_l1_cache(
@@ -579,6 +583,8 @@ fn process_prefetch_job(
     state: &Arc<crate::orchestrator::ServiceStateShared>,
     job: PrefetchJob,
     block_size: usize,
+    l2_scratch: &mut Vec<u8>,
+    hdd_buf: &mut Option<AlignedBuffer>,
 ) {
     let _guard = SubblockFillGuard {
         set: &state.inflight_subblock_fills,
@@ -596,27 +602,33 @@ fn process_prefetch_job(
         job.stride_bytes
     };
     let is_speculative = !matches!(job.source, PrefetchSource::SubblockFill);
-    let all_items = job_block_ids(&job, block_size, count, stride);
-    if all_items.is_empty() {
+    let mut all_buf = [(0u64, 0u64); COALESCE_MAX_BLOCKS];
+    let all_len = job_block_ids(&job, block_size, count, stride, &mut all_buf);
+    if all_len == 0 {
         return;
     }
+    let all_items = &all_buf[..all_len];
 
     let now_ms = crate::orchestrator::monotonic_ms();
     if is_file_unopenable(state, job.volume_id, job.file_object, now_ms) {
         state
             .prefetch_telemetry
             .record_worker_skip_unopenable(job.source);
-        cancel_inflight_all(state, &all_items);
+        cancel_inflight_all(state, all_items);
         return;
     }
 
-    // Multi-block L2 SSD -> L1 RAM fast-path for ALL jobs (count >= 1).
-    // Promotes any resident L2 blocks directly into L1 RAM with zero HDD seek,
-    // leaving only true cold blocks for HDD fetching.
+    let arc_cache_snap = state.arc_cache.read().clone();
     let mut skipped_l1 = 0u64;
-    let mut remaining: Vec<(u64, u64)> = Vec::with_capacity(all_items.len());
-    for &(blk_off, bid) in &all_items {
-        if is_block_in_l1(state, bid) {
+    let mut rem_buf = [(0u64, 0u64); COALESCE_MAX_BLOCKS];
+    let mut rem_len = 0usize;
+    for &(blk_off, bid) in all_items {
+        let cached_opt = arc_cache_snap.get(&bid);
+        if cached_opt
+            .as_ref()
+            .map(|c| matches!(c.slot, SlotLocation::Pool(_)))
+            .unwrap_or(false)
+        {
             skipped_l1 += 1;
             state.prefetch_telemetry.cancel_inflight(bid);
             continue;
@@ -625,10 +637,7 @@ fn process_prefetch_job(
             .l2_index_map
             .get(&bid)
             .map(|e| e.slot.clone())
-            .or_else(|| {
-                let cache = state.arc_cache.read().clone();
-                cache.get(&bid).and_then(|c| c.l2_persistent.clone())
-            });
+            .or_else(|| cached_opt.and_then(|c| c.l2_persistent));
         if let Some(mut l2_slot) = cached_l2_slot {
             let is_partial_subblock = job.source == PrefetchSource::SubblockFill
                 && l2_slot.effective_len(block_size) < block_size;
@@ -643,8 +652,8 @@ fn process_prefetch_job(
                 }
                 let read_len = l2_slot.effective_len(block_size);
                 let (exp_bg, exp_fg) = state.snapshot_gen(bid, job.volume_id, job.file_object);
-                let mut data = vec![0u8; read_len];
-                if state.l2_pool.read().read(&l2_slot, &mut data).is_ok() {
+                l2_scratch.resize(read_len, 0);
+                if state.l2_pool.read().read(&l2_slot, &mut l2_scratch[..read_len]).is_ok() {
                     let ready_ms = crate::orchestrator::monotonic_ms();
                     if record_prefetched_block(
                         state,
@@ -652,7 +661,7 @@ fn process_prefetch_job(
                         job.volume_id,
                         blk_off,
                         job.file_object,
-                        data,
+                        &l2_scratch[..read_len],
                         Some(l2_slot),
                         job.io_class,
                         false,
@@ -674,8 +683,10 @@ fn process_prefetch_job(
                 }
             }
         }
-        remaining.push((blk_off, bid));
+        rem_buf[rem_len] = (blk_off, bid);
+        rem_len += 1;
     }
+    let remaining = &rem_buf[..rem_len];
 
     if remaining.is_empty() {
         if count == 1 && skipped_l1 > 0 {
@@ -755,11 +766,9 @@ fn process_prefetch_job(
         }
     }
 
-    fetch_from_hdd(state, &job, &remaining, block_size, stride, is_speculative);
+    fetch_from_hdd(state, &job, &remaining, block_size, stride, is_speculative, hdd_buf);
 }
 
-/// Fetch one or more contiguous or strided blocks from HDD via Win32 `OpenFileById`
-/// using `FILE_FLAG_NO_BUFFERING` so prefetch reads never pollute the OS standby list.
 fn fetch_from_hdd(
     state: &Arc<crate::orchestrator::ServiceStateShared>,
     job: &PrefetchJob,
@@ -767,10 +776,11 @@ fn fetch_from_hdd(
     block_size: usize,
     stride_bytes: i64,
     is_speculative: bool,
+    hdd_buf: &mut Option<AlignedBuffer>,
 ) {
     #[cfg(not(windows))]
     {
-        let _ = (state, job, remaining, block_size, stride_bytes, is_speculative);
+        let _ = (state, job, remaining, block_size, stride_bytes, is_speculative, hdd_buf);
         return;
     }
 
@@ -916,27 +926,28 @@ fn fetch_from_hdd(
 
             let batch_offset = target[start_idx].0;
             let total_bytes = run_blocks * block_size;
-            let mut buf = match AlignedBuffer::new(total_bytes) {
-                Some(b) => b,
-                None => {
-                    cancel_inflight_all(state, &target[start_idx..start_idx + run_blocks]);
-                    return;
-                }
+            if hdd_buf.as_ref().map(|b| b.len < total_bytes).unwrap_or(true) {
+                *hdd_buf = AlignedBuffer::new(COALESCE_MAX_BLOCKS * block_size);
+            }
+            let Some(buf) = hdd_buf.as_mut() else {
+                cancel_inflight_all(state, &target[start_idx..start_idx + run_blocks]);
+                return;
             };
 
-            let gens: Vec<(u64, u64)> = target[start_idx..start_idx + run_blocks]
-                .iter()
-                .map(|&(_, bid)| state.snapshot_gen(bid, job.volume_id, job.file_object))
-                .collect();
+            let mut gens = [(0u64, 0u64); COALESCE_MAX_BLOCKS];
+            for i in 0..run_blocks {
+                gens[i] = state.snapshot_gen(target[start_idx + i].1, job.volume_id, job.file_object);
+            }
 
-            let bytes_read = match read_unbuffered_at(file.0, batch_offset, buf.as_mut_slice(), total_bytes) {
-                Some(n) if n > 0 => n,
-                _ => {
-                    state.prefetch_telemetry.record_worker_hdd_error(job.source);
-                    cancel_inflight_all(state, &target[start_idx..start_idx + run_blocks]);
-                    return;
-                }
-            };
+            let bytes_read =
+                match read_unbuffered_at(file.0, batch_offset, &mut buf.as_mut_slice()[..total_bytes], total_bytes) {
+                    Some(n) if n > 0 => n,
+                    _ => {
+                        state.prefetch_telemetry.record_worker_hdd_error(job.source);
+                        cancel_inflight_all(state, &target[start_idx..start_idx + run_blocks]);
+                        return;
+                    }
+                };
 
             let slice = buf.as_slice();
             let ready_ms = crate::orchestrator::monotonic_ms();
@@ -973,7 +984,7 @@ fn fetch_from_hdd(
                     job.volume_id,
                     blk_off,
                     job.file_object,
-                    slice[rel_start..rel_start + copy_len].to_vec(),
+                    &slice[rel_start..rel_start + copy_len],
                     existing_l2,
                     job.io_class,
                     job.admit_to_l2,
@@ -993,13 +1004,12 @@ fn fetch_from_hdd(
                 }
             }
         } else {
-            // Strided batch (Leap +2, +4, -1, ...): reuse the single open HANDLE & buffer
-            let mut buf = match AlignedBuffer::new(block_size) {
-                Some(b) => b,
-                None => {
-                    cancel_inflight_all(state, target);
-                    return;
-                }
+            if hdd_buf.as_ref().map(|b| b.len < block_size).unwrap_or(true) {
+                *hdd_buf = AlignedBuffer::new(COALESCE_MAX_BLOCKS * block_size);
+            }
+            let Some(buf) = hdd_buf.as_mut() else {
+                cancel_inflight_all(state, target);
+                return;
             };
             for &(blk_off, bid) in target {
                 if blk_off >= file_size
@@ -1038,7 +1048,7 @@ fn fetch_from_hdd(
                                 job.volume_id,
                                 blk_off,
                                 job.file_object,
-                                l2_data,
+                                &l2_data,
                                 Some(l2_slot),
                                 job.io_class,
                                 false,
@@ -1082,7 +1092,7 @@ fn fetch_from_hdd(
                     job.volume_id,
                     blk_off,
                     job.file_object,
-                    buf.as_slice()[..copy_len].to_vec(),
+                    &buf.as_slice()[..copy_len],
                     None,
                     job.io_class,
                     job.admit_to_l2,
@@ -1108,6 +1118,7 @@ fn fetch_from_hdd(
 fn prefetch_worker_loop(
     state: Arc<crate::orchestrator::ServiceStateShared>,
     receiver: Receiver<PrefetchJob>,
+    shutdown_rx: crossbeam::channel::Receiver<()>,
     block_size: usize,
     worker_id: usize,
 ) -> std::thread::JoinHandle<()> {
@@ -1116,18 +1127,18 @@ fn prefetch_worker_loop(
         .spawn(move || {
             crate::orchestrator::set_thread_background_priority();
             info!("Prefetch worker {} started.", worker_id);
-            use std::time::Duration;
+            let mut l2_scratch = vec![0u8; block_size];
+            let mut hdd_buf: Option<AlignedBuffer> = None;
 
-            while !state
-                .shutdown_requested
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                match receiver.recv_timeout(Duration::from_millis(500)) {
-                    Ok(job) => {
-                        process_prefetch_job(&state, job, block_size);
-                    }
-                    Err(crossbeam::channel::RecvTimeoutError::Timeout) => {}
-                    Err(crossbeam::channel::RecvTimeoutError::Disconnected) => break,
+            loop {
+                crossbeam::select! {
+                    recv(receiver) -> msg => match msg {
+                        Ok(job) => {
+                            process_prefetch_job(&state, job, block_size, &mut l2_scratch, &mut hdd_buf);
+                        }
+                        Err(_) => break,
+                    },
+                    recv(shutdown_rx) -> _ => break,
                 }
             }
             info!("Prefetch worker {} exiting.", worker_id);
@@ -1138,12 +1149,19 @@ fn prefetch_worker_loop(
 pub fn start_prefetch_workers(
     state: Arc<crate::orchestrator::ServiceStateShared>,
     receiver: Receiver<PrefetchJob>,
+    shutdown_rx: crossbeam::channel::Receiver<()>,
     block_size: usize,
     worker_count: usize,
 ) -> Vec<std::thread::JoinHandle<()>> {
     let mut handles = Vec::with_capacity(worker_count);
     for i in 0..worker_count {
-        let h = prefetch_worker_loop(state.clone(), receiver.clone(), block_size, i);
+        let h = prefetch_worker_loop(
+            state.clone(),
+            receiver.clone(),
+            shutdown_rx.clone(),
+            block_size,
+            i,
+        );
         handles.push(h);
     }
     info!("Started {} parallel prefetch workers", worker_count);

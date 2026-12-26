@@ -1,24 +1,22 @@
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use tracing::debug;
 
 const DEFAULT_SEQUENTIAL_THRESHOLD_KB: u32 = 512;
 const DEFAULT_PREFETCH_AHEAD_MB: u32 = 16;
 const MAX_WINDOW_SIZE: usize = 64;
+const MAX_TRACKERS: usize = 4096;
 const PREFETCH_DEBOUNCE: Duration = Duration::from_millis(40);
-
-/// Minimum window size in blocks.
 const MIN_PREFETCH_BLOCKS: u64 = 4;
-
-/// Track effectiveness over this many prefetch events.
 const EFFECTIVENESS_WINDOW: usize = 100;
+const ADAPT_INTERVAL: u32 = 8;
 
-/// Reason why the Leap/sequential prefetcher did not emit a request for a read.
+pub type FileKey = (u32, u64);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeapRejectReason {
     NoPattern,
-    StreakTooShort,
     Debounced,
     AlreadyRecent,
     Underflow,
@@ -28,9 +26,7 @@ pub enum LeapRejectReason {
 struct FileAccessTracker {
     offsets: VecDeque<u64>,
     last_prefetch: Option<Instant>,
-    is_sequential: bool,
-    sequential_streak: u32,
-    high_water_block: u64,
+    last_access: Instant,
     recent_prefetches: VecDeque<u64>,
 }
 
@@ -39,9 +35,7 @@ impl FileAccessTracker {
         Self {
             offsets: VecDeque::with_capacity(MAX_WINDOW_SIZE),
             last_prefetch: None,
-            is_sequential: false,
-            sequential_streak: 0,
-            high_water_block: 0,
+            last_access: Instant::now(),
             recent_prefetches: VecDeque::with_capacity(64),
         }
     }
@@ -52,15 +46,11 @@ impl FileAccessTracker {
         block_size: u64,
         threshold_bytes: u64,
     ) -> Result<(u64, i64), LeapRejectReason> {
+        let now = Instant::now();
+        self.last_access = now;
         self.offsets.push_back(offset);
         if self.offsets.len() > MAX_WINDOW_SIZE {
             self.offsets.pop_front();
-        }
-        if block_size > 0 {
-            let curr_blk = offset / block_size;
-            if curr_blk > self.high_water_block {
-                self.high_water_block = curr_blk;
-            }
         }
 
         let detected = self
@@ -73,20 +63,11 @@ impl FileAccessTracker {
             });
 
         let Some((cluster_start_opt, stride_blocks)) = detected else {
-            self.sequential_streak = 0;
-            self.is_sequential = false;
             return Err(LeapRejectReason::NoPattern);
         };
 
-        self.sequential_streak += 1;
-        self.is_sequential = true;
-
-        if self.sequential_streak < 1 {
-            return Err(LeapRejectReason::StreakTooShort);
-        }
-
         if let Some(last) = self.last_prefetch {
-            if last.elapsed() < PREFETCH_DEBOUNCE {
+            if now.saturating_duration_since(last) < PREFETCH_DEBOUNCE {
                 return Err(LeapRejectReason::Debounced);
             }
         }
@@ -109,7 +90,7 @@ impl FileAccessTracker {
             return Err(LeapRejectReason::AlreadyRecent);
         }
 
-        self.last_prefetch = Some(Instant::now());
+        self.last_prefetch = Some(now);
         self.recent_prefetches.push_back(prefetch_start);
         if self.recent_prefetches.len() > 64 {
             self.recent_prefetches.pop_front();
@@ -118,9 +99,6 @@ impl FileAccessTracker {
         Ok((prefetch_start, stride_bytes))
     }
 
-    /// Detects out-of-order async game-bundle chunk clusters (e.g. `0 -> 2 -> 1 -> 3`)
-    /// within the last 6 accesses. Triggers forward sequential read-ahead from `max_blk + 1`
-    /// once at least 2 prior distinct blocks fall within ±8 blocks of the current read.
     fn detect_local_cluster(&self, block_size: u64) -> Option<u64> {
         if block_size == 0 || self.offsets.len() < 3 {
             return None;
@@ -141,7 +119,9 @@ impl FileAccessTracker {
                 if blk > max_blk {
                     max_blk = blk;
                 }
-                if !prior_distinct[..prior_count].contains(&blk) && prior_count < prior_distinct.len() {
+                if !prior_distinct[..prior_count].contains(&blk)
+                    && prior_count < prior_distinct.len()
+                {
                     prior_distinct[prior_count] = blk;
                     prior_count += 1;
                 }
@@ -149,17 +129,11 @@ impl FileAccessTracker {
         }
 
         if prior_count >= 2 && curr_blk.saturating_add(1) >= max_blk {
-            let next_off = max_blk.checked_add(1)?.checked_mul(block_size)?;
-            if !self.recent_prefetches.contains(&next_off) {
-                return Some(next_off);
-            }
+            return max_blk.checked_add(1)?.checked_mul(block_size);
         }
         None
     }
 
-    /// Leap (USENIX ATC) Boyer-Moore Majority Vote stride detection over the last 16 non-zero
-    /// block deltas. Detects linear (`+1`), strided game-archive (`+2`, `+4`, ...), and reverse
-    /// (`-1`, ...) access patterns while tolerating minor interleaved noise.
     fn detect_leap_stride(&self, block_size: u64, threshold_bytes: u64) -> Option<i64> {
         if block_size == 0 || self.offsets.len() < 3 {
             return None;
@@ -184,7 +158,6 @@ impl FileAccessTracker {
             return None;
         }
 
-        // Boyer-Moore Majority Vote candidate selection
         let mut candidate: i64 = 0;
         let mut balance: i32 = 0;
         for &d in &deltas[..num_deltas] {
@@ -214,29 +187,25 @@ impl FileAccessTracker {
     }
 
     fn detect_sequential(&self, block_size: u64, threshold_bytes: u64) -> bool {
-        let window: Vec<u64> = self.offsets.iter().cloned().collect();
-        if window.len() < 2 {
+        if self.offsets.len() < 2 {
             return false;
         }
 
         let mut contiguous_bytes: u64 = 0;
         let mut max_contiguous: u64 = 0;
+        let mut iter = self.offsets.iter().copied();
+        let mut prev = iter.next().unwrap();
 
-        for i in 1..window.len() {
-            let prev = window[i - 1];
-            let curr = window[i];
-
-            if curr == prev + block_size {
-                contiguous_bytes += block_size;
-            } else if curr > prev && curr <= prev + block_size * 4 {
+        for curr in iter {
+            if curr == prev + block_size || (curr > prev && curr <= prev + block_size * 4) {
                 contiguous_bytes += block_size;
             } else {
                 contiguous_bytes = 0;
             }
-
             if contiguous_bytes > max_contiguous {
                 max_contiguous = contiguous_bytes;
             }
+            prev = curr;
         }
 
         max_contiguous >= threshold_bytes
@@ -244,21 +213,16 @@ impl FileAccessTracker {
 }
 
 pub struct PrefetchEngine {
-    trackers: HashMap<String, FileAccessTracker>,
+    trackers: FxHashMap<FileKey, FileAccessTracker>,
     block_size: u64,
     sequential_threshold_bytes: u64,
-    /// Current adaptive window size in bytes.
     prefetch_ahead_bytes: u64,
-    /// Minimum window size in bytes.
     min_window_bytes: u64,
-    /// Maximum window size in bytes.
     max_window_bytes: u64,
-    /// Rolling effectiveness tracking: how many of the last N prefetches were useful.
     effectiveness_window: VecDeque<bool>,
-    /// Total prefetches initiated.
-    prefetch_count: AtomicU64,
-    /// Total sequential detections.
-    sequential_count: AtomicU64,
+    feedback_since_adapt: u32,
+    prefetch_count: u64,
+    sequential_count: u64,
 }
 
 impl PrefetchEngine {
@@ -270,15 +234,16 @@ impl PrefetchEngine {
         max_window_mb: u32,
     ) -> Self {
         Self {
-            trackers: HashMap::new(),
+            trackers: FxHashMap::default(),
             block_size: block_size_bytes,
             sequential_threshold_bytes: sequential_threshold_kb as u64 * 1024,
             prefetch_ahead_bytes: prefetch_ahead_mb as u64 * 1024 * 1024,
-            min_window_bytes: min_window_mb as u64 * 1024 * 1024,
-            max_window_bytes: max_window_mb as u64 * 1024 * 1024,
+            min_window_bytes: min_window_mb.max(1) as u64 * 1024 * 1024,
+            max_window_bytes: max_window_mb.max(min_window_mb.max(1)) as u64 * 1024 * 1024,
             effectiveness_window: VecDeque::with_capacity(EFFECTIVENESS_WINDOW),
-            prefetch_count: AtomicU64::new(0),
-            sequential_count: AtomicU64::new(0),
+            feedback_since_adapt: 0,
+            prefetch_count: 0,
+            sequential_count: 0,
         }
     }
 
@@ -287,55 +252,64 @@ impl PrefetchEngine {
             64 * 1024,
             DEFAULT_SEQUENTIAL_THRESHOLD_KB,
             DEFAULT_PREFETCH_AHEAD_MB,
-            1,   // min 1 MB
-            64,  // max 64 MB
+            1,
+            64,
         )
     }
 
-    /// Update configuration at runtime (e.g., from IPC).
-    pub fn reconfigure(&mut self, threshold_kb: u32, ahead_mb: u32, min_window_mb: u32, max_window_mb: u32) {
+    pub fn reconfigure(
+        &mut self,
+        threshold_kb: u32,
+        ahead_mb: u32,
+        min_window_mb: u32,
+        max_window_mb: u32,
+    ) {
         self.sequential_threshold_bytes = threshold_kb as u64 * 1024;
-        self.prefetch_ahead_bytes = ahead_mb as u64 * 1024 * 1024;
-        self.min_window_bytes = min_window_mb as u64 * 1024 * 1024;
-        self.max_window_bytes = max_window_mb as u64 * 1024 * 1024;
+        self.prefetch_ahead_bytes = ahead_mb.max(1) as u64 * 1024 * 1024;
+        self.min_window_bytes = min_window_mb.max(1) as u64 * 1024 * 1024;
+        self.max_window_bytes = max_window_mb.max(min_window_mb.max(1)) as u64 * 1024 * 1024;
     }
 
-    /// Report whether a prefetched block was actually consumed by the application.
-    /// Call this from the consumer loop when a block matched a prefetch.
     pub fn report_useful(&mut self) {
         self.effectiveness_window.push_back(true);
         if self.effectiveness_window.len() > EFFECTIVENESS_WINDOW {
             self.effectiveness_window.pop_front();
         }
-        self.adapt_window();
+        self.feedback_since_adapt += 1;
+        if self.feedback_since_adapt >= ADAPT_INTERVAL {
+            self.feedback_since_adapt = 0;
+            self.adapt_window();
+        }
     }
 
-    /// Report that a prefetched block was evicted or never consumed.
     pub fn report_wasted(&mut self) {
         self.effectiveness_window.push_back(false);
         if self.effectiveness_window.len() > EFFECTIVENESS_WINDOW {
             self.effectiveness_window.pop_front();
         }
-        self.adapt_window();
+        self.feedback_since_adapt += 1;
+        if self.feedback_since_adapt >= ADAPT_INTERVAL {
+            self.feedback_since_adapt = 0;
+            self.adapt_window();
+        }
     }
 
-    /// Scale the prefetch window based on recent effectiveness.
     fn adapt_window(&mut self) {
         if self.effectiveness_window.len() < 10 {
-            return; // Not enough data yet
+            return;
         }
         let useful = self.effectiveness_window.iter().filter(|&&b| b).count();
         let ratio = useful as f64 / self.effectiveness_window.len() as f64;
 
-        let current_mb = self.prefetch_ahead_bytes / (1024 * 1024);
+        let current_mb = (self.prefetch_ahead_bytes / (1024 * 1024)).max(1);
+        let min_mb = (self.min_window_bytes / (1024 * 1024)).max(1);
+        let max_mb = (self.max_window_bytes / (1024 * 1024)).max(min_mb);
         let new_mb = if ratio > 0.5 {
-            // High effectiveness: increase window (up to max)
-            (current_mb * 2).min(self.max_window_bytes / (1024 * 1024))
+            (current_mb.saturating_mul(2)).min(max_mb)
         } else if ratio < 0.1 {
-            // Low effectiveness: shrink window (down to min)
-            (current_mb / 2).max(self.min_window_bytes / (1024 * 1024))
+            (current_mb / 2).max(min_mb)
         } else {
-            current_mb // Stable: keep current size
+            current_mb
         };
 
         if new_mb != current_mb {
@@ -347,9 +321,7 @@ impl PrefetchEngine {
             );
         }
 
-        // Also adapt sequential threshold
         if ratio < 0.05 && self.sequential_threshold_bytes < 1024 * 1024 {
-            // Very low effectiveness: raise threshold to reduce false positives
             let new_threshold = (self.sequential_threshold_bytes * 2).min(4 * 1024 * 1024);
             self.sequential_threshold_bytes = new_threshold;
             debug!(
@@ -357,7 +329,6 @@ impl PrefetchEngine {
                 new_threshold / 1024
             );
         } else if ratio > 0.7 && self.sequential_threshold_bytes > 64 * 1024 {
-            // High effectiveness: lower threshold to prefetch more aggressively
             let new_threshold = (self.sequential_threshold_bytes / 2).max(64 * 1024);
             self.sequential_threshold_bytes = new_threshold;
             debug!(
@@ -367,20 +338,38 @@ impl PrefetchEngine {
         }
     }
 
+    fn evict_stale_trackers(&mut self) {
+        let now = Instant::now();
+        self.trackers
+            .retain(|_, t| now.saturating_duration_since(t.last_access) < Duration::from_secs(120));
+        if self.trackers.len() >= MAX_TRACKERS {
+            let target = MAX_TRACKERS / 2;
+            let mut ages: Vec<(Instant, FileKey)> = self
+                .trackers
+                .iter()
+                .map(|(&k, t)| (t.last_access, k))
+                .collect();
+            ages.sort_unstable_by_key(|&(ts, _)| ts);
+            for (_, k) in ages.into_iter().take(self.trackers.len().saturating_sub(target)) {
+                self.trackers.remove(&k);
+            }
+        }
+    }
+
     pub fn record_read_with_reason(
         &mut self,
-        file_name: &str,
+        key: FileKey,
         offset: u64,
     ) -> Result<PrefetchRequest, LeapRejectReason> {
-        let tracker = self
-            .trackers
-            .entry(file_name.to_string())
-            .or_insert_with(FileAccessTracker::new);
+        if self.trackers.len() >= MAX_TRACKERS && !self.trackers.contains_key(&key) {
+            self.evict_stale_trackers();
+        }
+        let tracker = self.trackers.entry(key).or_insert_with(FileAccessTracker::new);
 
         let (prefetch_start, stride_bytes) =
             tracker.record_read(offset, self.block_size, self.sequential_threshold_bytes)?;
 
-        self.sequential_count.fetch_add(1, Ordering::Relaxed);
+        self.sequential_count += 1;
 
         let prefetch_blocks =
             (self.prefetch_ahead_bytes / self.block_size).max(MIN_PREFETCH_BLOCKS) as usize;
@@ -391,19 +380,9 @@ impl PrefetchEngine {
             prefetch_start
         };
 
-        debug!(
-            "Prefetch triggered for {} at offset 0x{:X} (stride={}B, {} blocks ahead, {}MB window)",
-            file_name,
-            prefetch_start,
-            stride_bytes,
-            prefetch_blocks,
-            self.prefetch_ahead_bytes / (1024 * 1024)
-        );
-
-        self.prefetch_count.fetch_add(1, Ordering::Relaxed);
+        self.prefetch_count += 1;
 
         Ok(PrefetchRequest {
-            file_name: file_name.to_string(),
             start_offset: prefetch_start,
             end_offset,
             block_size: self.block_size,
@@ -412,16 +391,16 @@ impl PrefetchEngine {
         })
     }
 
-    pub fn record_read(&mut self, file_name: &str, offset: u64) -> Option<PrefetchRequest> {
-        self.record_read_with_reason(file_name, offset).ok()
+    pub fn record_read(&mut self, key: FileKey, offset: u64) -> Option<PrefetchRequest> {
+        self.record_read_with_reason(key, offset).ok()
     }
 
     pub fn prefetch_count(&self) -> u64 {
-        self.prefetch_count.load(Ordering::Relaxed)
+        self.prefetch_count
     }
 
     pub fn sequential_count(&self) -> u64 {
-        self.sequential_count.load(Ordering::Relaxed)
+        self.sequential_count
     }
 
     pub fn tracked_files(&self) -> usize {
@@ -438,15 +417,15 @@ impl PrefetchEngine {
 
     pub fn reset(&mut self) {
         self.trackers.clear();
-        self.prefetch_count.store(0, Ordering::Relaxed);
-        self.sequential_count.store(0, Ordering::Relaxed);
+        self.prefetch_count = 0;
+        self.sequential_count = 0;
+        self.feedback_since_adapt = 0;
         self.effectiveness_window.clear();
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct PrefetchRequest {
-    pub file_name: String,
     pub start_offset: u64,
     pub end_offset: u64,
     pub block_size: u64,
@@ -503,20 +482,16 @@ mod tests {
     #[test]
     fn test_prefetch_request_block_offsets() {
         let req = PrefetchRequest {
-            file_name: "test.bin".into(),
             start_offset: 0,
             end_offset: 64 * 1024 * 4,
             block_size: 64 * 1024,
             stride_bytes: 64 * 1024,
             count: 4,
         };
-
-        let offsets = req.block_offsets();
-        assert_eq!(offsets.len(), 4);
-        assert_eq!(offsets[0], 0);
-        assert_eq!(offsets[1], 64 * 1024);
-        assert_eq!(offsets[2], 128 * 1024);
-        assert_eq!(offsets[3], 192 * 1024);
+        assert_eq!(
+            req.block_offsets(),
+            vec![0, 64 * 1024, 128 * 1024, 192 * 1024]
+        );
     }
 
     #[test]
@@ -524,8 +499,7 @@ mod tests {
         let mut engine = PrefetchEngine::new(64 * 1024, 128, 16, 1, 64);
         let mut prefetches = Vec::new();
         for i in 0..20 {
-            let offset = i * 64 * 1024;
-            if let Some(req) = engine.record_read("test.bin", offset) {
+            if let Some(req) = engine.record_read((1, 100), i * 64 * 1024) {
                 prefetches.push(req);
             }
         }
@@ -537,60 +511,48 @@ mod tests {
     fn test_random_access_no_prefetch() {
         let mut engine = PrefetchEngine::new(64 * 1024, 512, 16, 1, 64);
         let offsets = [0, 1_000_000, 500_000, 2_000_000, 100_000, 3_000_000];
-        let mut prefetch_count = 0;
-        for &offset in &offsets {
-            if engine.record_read("random.bin", offset).is_some() {
-                prefetch_count += 1;
-            }
-        }
-        assert!(
-            prefetch_count < 3,
-            "Random access should not trigger prefetches: got {}",
-            prefetch_count
-        );
+        let count = offsets
+            .iter()
+            .filter(|&&off| engine.record_read((1, 200), off).is_some())
+            .count();
+        assert!(count < 3);
     }
 
     #[test]
     fn test_empty_tracker_no_sequential() {
         let mut engine = PrefetchEngine::new(64 * 1024, 512, 16, 1, 64);
-        let result = engine.record_read("file.bin", 0);
-        assert!(result.is_none());
+        assert!(engine.record_read((1, 300), 0).is_none());
     }
 
     #[test]
     fn test_prefetch_debounce() {
         let mut engine = PrefetchEngine::new(64 * 1024, 128, 16, 1, 64);
         for i in 0..5 {
-            engine.record_read("debounce.bin", i * 64 * 1024);
+            engine.record_read((1, 400), i * 64 * 1024);
         }
-        let r1 = engine.record_read("debounce.bin", 5 * 64 * 1024);
-        let r2 = engine.record_read("debounce.bin", 6 * 64 * 1024);
-        let triggered = [r1, r2].iter().filter(|r| r.is_some()).count();
-        assert!(triggered <= 1);
+        let r1 = engine.record_read((1, 400), 5 * 64 * 1024);
+        let r2 = engine.record_read((1, 400), 6 * 64 * 1024);
+        assert!([r1, r2].iter().filter(|r| r.is_some()).count() <= 1);
     }
 
     #[test]
     fn test_adaptive_window() {
         let mut engine = PrefetchEngine::new(64 * 1024, 128, 16, 1, 64);
         let initial = engine.current_window_mb();
-        // Report high effectiveness
         for _ in 0..80 {
             engine.report_useful();
         }
         for _ in 0..20 {
             engine.report_wasted();
         }
-        assert!(
-            engine.current_window_mb() >= initial,
-            "Window should grow with high effectiveness"
-        );
+        assert!(engine.current_window_mb() >= initial);
     }
 
     #[test]
     fn test_reset() {
         let mut engine = PrefetchEngine::new(64 * 1024, 512, 16, 1, 64);
         for i in 0..10 {
-            engine.record_read("file.bin", i * 64 * 1024);
+            engine.record_read((1, 500), i * 64 * 1024);
         }
         assert!(engine.tracked_files() > 0);
         engine.reset();
@@ -605,7 +567,7 @@ mod tests {
             let mut engine = PrefetchEngine::new(bs, 128, 1, 1, 64);
             let mut req_opt = None;
             for i in 0..6u64 {
-                if let Some(r) = engine.record_read("archive.pak", i * stride_blocks as u64 * bs) {
+                if let Some(r) = engine.record_read((1, 600), i * stride_blocks as u64 * bs) {
                     req_opt = Some(r);
                     break;
                 }
@@ -622,11 +584,10 @@ mod tests {
     fn test_leap_noisy_majority_detection() {
         let bs = 64 * 1024;
         let mut engine = PrefetchEngine::new(bs, 128, 1, 1, 64);
-        // Stride +2 with one random outlier jump in the middle
         let pattern = [0u64, 2, 4, 25, 27, 29, 31];
         let mut req_opt = None;
         for blk in pattern {
-            if let Some(r) = engine.record_read("noisy.pak", blk * bs) {
+            if let Some(r) = engine.record_read((1, 700), blk * bs) {
                 req_opt = Some(r);
                 break;
             }
@@ -642,7 +603,7 @@ mod tests {
         let pattern = [10u64, 9, 8, 7, 6];
         let mut req_opt = None;
         for blk in pattern {
-            if let Some(r) = engine.record_read("rev.bin", blk * bs) {
+            if let Some(r) = engine.record_read((1, 800), blk * bs) {
                 req_opt = Some(r);
                 break;
             }
@@ -650,54 +611,41 @@ mod tests {
         let req = req_opt.expect("Expected reverse stride prefetch");
         assert_eq!(req.stride_bytes, -(bs as i64));
 
-        // Verify clamping when starting near offset 0
         let clamp_req = PrefetchRequest {
-            file_name: "rev.bin".into(),
             start_offset: 2 * bs,
             end_offset: 2 * bs,
             block_size: bs,
             stride_bytes: -(bs as i64),
             count: 8,
         };
-        let offsets = clamp_req.block_offsets();
-        assert_eq!(offsets, vec![2 * bs, bs, 0]);
+        assert_eq!(clamp_req.block_offsets(), vec![2 * bs, bs, 0]);
     }
 
     #[test]
     fn test_adaptive_window_shrinks_on_waste() {
         let mut engine = PrefetchEngine::new(64 * 1024, 128, 16, 1, 64);
         let initial = engine.current_window_mb();
-        for _ in 0..20 {
+        for _ in 0..24 {
             engine.report_wasted();
         }
-        assert!(
-            engine.current_window_mb() < initial,
-            "Window should shrink on wasted prefetches: initial={}, now={}",
-            initial,
-            engine.current_window_mb()
-        );
+        assert!(engine.current_window_mb() < initial);
     }
 
     #[test]
     fn test_leap_reject_reasons() {
         let bs = 64 * 1024;
         let mut engine = PrefetchEngine::new(bs, 128, 1, 1, 64);
-
-        // First read has no pattern yet
         assert_eq!(
-            engine.record_read_with_reason("seq.bin", 0).unwrap_err(),
+            engine.record_read_with_reason((1, 900), 0).unwrap_err(),
             LeapRejectReason::NoPattern
         );
-        // Second read (1 delta) still lacks threshold/majority
         assert_eq!(
-            engine.record_read_with_reason("seq.bin", bs).unwrap_err(),
+            engine.record_read_with_reason((1, 900), bs).unwrap_err(),
             LeapRejectReason::NoPattern
         );
-        // Third read detects +1 pattern and triggers immediately (streak >= 1)
-        assert!(engine.record_read_with_reason("seq.bin", 2 * bs).is_ok());
-        // Immediate fourth read is debounced (40ms window)
+        assert!(engine.record_read_with_reason((1, 900), 2 * bs).is_ok());
         assert_eq!(
-            engine.record_read_with_reason("seq.bin", 3 * bs).unwrap_err(),
+            engine.record_read_with_reason((1, 900), 3 * bs).unwrap_err(),
             LeapRejectReason::Debounced
         );
     }
@@ -708,7 +656,7 @@ mod tests {
         let mut engine = PrefetchEngine::new(bs, 128, 1, 1, 64);
         let mut triggered = None;
         for blk in [0u64, 2, 1, 3] {
-            if let Ok(req) = engine.record_read_with_reason("bundle.bin", blk * bs) {
+            if let Ok(req) = engine.record_read_with_reason((1, 1000), blk * bs) {
                 triggered = Some(req);
                 break;
             }
@@ -716,5 +664,14 @@ mod tests {
         let req = triggered.expect("Expected local cluster prefetch on out-of-order bundle reads");
         assert_eq!(req.stride_bytes, bs as i64);
         assert!(req.start_offset >= 3 * bs);
+    }
+
+    #[test]
+    fn test_tracker_map_is_bounded() {
+        let mut engine = PrefetchEngine::new(64 * 1024, 128, 1, 1, 64);
+        for i in 0..(MAX_TRACKERS as u64 + 64) {
+            let _ = engine.record_read((1, i), 0);
+        }
+        assert!(engine.tracked_files() <= MAX_TRACKERS);
     }
 }

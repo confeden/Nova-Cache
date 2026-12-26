@@ -1,37 +1,19 @@
-//! NTFS USN Change Journal delta validator for power-loss-safe warm L2 recovery.
-//!
-//! At checkpoint time we record `(usn_journal_id, next_usn)` per cached volume.
-//! After a reboot or hard power loss we read only the delta records since `next_usn`
-//! and drop cached blocks for any modified/deleted/renamed `FileReferenceNumber`
-//! (which equals kernel `FILE_INTERNAL_INFORMATION.IndexNumber.QuadPart`).
-//! Every untouched file remains warmly cached across reboots.
-
 use anyhow::{bail, Result};
+use rustc_hash::FxHashSet;
 use std::collections::HashSet;
 
-#[allow(dead_code)]
 const FSCTL_QUERY_USN_JOURNAL: u32 = 0x0009_00F4;
-#[allow(dead_code)]
 const FSCTL_READ_USN_JOURNAL: u32 = 0x0009_00BB;
 
-#[allow(dead_code)]
 const USN_REASON_DATA_OVERWRITE: u32 = 0x0000_0001;
-#[allow(dead_code)]
 const USN_REASON_DATA_EXTEND: u32 = 0x0000_0002;
-#[allow(dead_code)]
 const USN_REASON_DATA_TRUNCATION: u32 = 0x0000_0004;
-#[allow(dead_code)]
 const USN_REASON_FILE_DELETE: u32 = 0x0000_0200;
-#[allow(dead_code)]
 const USN_REASON_RENAME_OLD_NAME: u32 = 0x0000_1000;
-#[allow(dead_code)]
 const USN_REASON_RENAME_NEW_NAME: u32 = 0x0000_2000;
-#[allow(dead_code)]
 const USN_REASON_BASIC_INFO_CHANGE: u32 = 0x0000_8000;
-#[allow(dead_code)]
 const USN_REASON_REPARSE_POINT_CHANGE: u32 = 0x0010_0000;
 
-#[allow(dead_code)]
 const MONITORED_REASON_MASK: u32 = USN_REASON_DATA_OVERWRITE
     | USN_REASON_DATA_EXTEND
     | USN_REASON_DATA_TRUNCATION
@@ -57,7 +39,6 @@ struct UsnJournalDataV0 {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 struct ReadUsnJournalDataV0 {
     start_usn: i64,
     reason_mask: u32,
@@ -84,9 +65,14 @@ pub enum UsnDeltaResult {
     Unverified(String),
 }
 
-/// Parse a `FSCTL_READ_USN_JOURNAL` response buffer (leading 8-byte `next_usn`
-/// followed by packed `USN_RECORD_V2` entries). Returns `(next_usn, record_count)`.
 pub fn parse_usn_v2_buffer(buf: &[u8], out_file_ids: &mut HashSet<u64>) -> Result<(i64, usize)> {
+    let mut fx = FxHashSet::default();
+    let res = parse_usn_v2_buffer_fx(buf, &mut fx)?;
+    out_file_ids.extend(fx);
+    Ok(res)
+}
+
+fn parse_usn_v2_buffer_fx(buf: &[u8], out_file_ids: &mut FxHashSet<u64>) -> Result<(i64, usize)> {
     if buf.len() < 8 {
         bail!("USN buffer too short ({} bytes)", buf.len());
     }
@@ -100,19 +86,10 @@ pub fn parse_usn_v2_buffer(buf: &[u8], out_file_ids: &mut HashSet<u64>) -> Resul
             break;
         }
         let major = u16::from_le_bytes(buf[off + 4..off + 6].try_into().unwrap());
-        if major == 2 {
+        if major == 2 || (major == 3 && rec_len >= 76) {
             let file_ref = u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap());
-            // Mask off NTFS sequence number (upper 16 bits) only if comparing 48-bit IDs;
-            // keep full 64-bit FileReferenceNumber because kernel FileInternalInformation
-            // returns the full 64-bit IndexNumber (seq << 48 | mft_index).
             out_file_ids.insert(file_ref);
-            // Also insert the 48-bit MFT index form in case FS omits sequence bits
             out_file_ids.insert(file_ref & 0x0000_FFFF_FFFF_FFFF);
-        } else if major == 3 && rec_len >= 76 {
-            // USN_RECORD_V3 stores a 128-bit FILE_ID_128; low 64 bits match NTFS FileId
-            let file_ref_lo = u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap());
-            out_file_ids.insert(file_ref_lo);
-            out_file_ids.insert(file_ref_lo & 0x0000_FFFF_FFFF_FFFF);
         }
         off += rec_len;
         count += 1;
@@ -122,14 +99,27 @@ pub fn parse_usn_v2_buffer(buf: &[u8], out_file_ids: &mut HashSet<u64>) -> Resul
 }
 
 #[cfg(windows)]
-pub fn query_usn_journal(drive_letter: char) -> Result<UsnJournalInfo> {
+struct OwnedHandle(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_volume_handle(drive_letter: char) -> Result<OwnedHandle> {
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
         FILE_SHARE_WRITE, OPEN_EXISTING,
     };
-    use windows::Win32::System::IO::DeviceIoControl;
 
     let ch = drive_letter.to_ascii_uppercase();
     let path = format!("\\\\.\\{}:\0", ch);
@@ -137,7 +127,7 @@ pub fn query_usn_journal(drive_letter: char) -> Result<UsnJournalInfo> {
     let handle = unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
-            FILE_READ_ATTRIBUTES.0 | 0x8000_0000, // GENERIC_READ
+            FILE_READ_ATTRIBUTES.0 | 0x8000_0000,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             None,
             OPEN_EXISTING,
@@ -148,10 +138,19 @@ pub fn query_usn_journal(drive_letter: char) -> Result<UsnJournalInfo> {
     if handle.is_invalid() || handle == INVALID_HANDLE_VALUE {
         bail!("Failed to open volume {}:\\ for USN query", ch);
     }
+    Ok(OwnedHandle(handle))
+}
+
+#[cfg(windows)]
+fn query_usn_on_handle(
+    handle: windows::Win32::Foundation::HANDLE,
+    ch: char,
+) -> Result<UsnJournalInfo> {
+    use windows::Win32::System::IO::DeviceIoControl;
 
     let mut data = UsnJournalDataV0::default();
     let mut returned = 0u32;
-    let res = unsafe {
+    unsafe {
         DeviceIoControl(
             handle,
             FSCTL_QUERY_USN_JOURNAL,
@@ -162,19 +161,26 @@ pub fn query_usn_journal(drive_letter: char) -> Result<UsnJournalInfo> {
             Some(&mut returned),
             None,
         )
-    };
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-    res?;
+    }?;
     if (returned as usize) < std::mem::size_of::<UsnJournalDataV0>() {
-        bail!("Short FSCTL_QUERY_USN_JOURNAL response ({} bytes)", returned);
+        bail!(
+            "Short FSCTL_QUERY_USN_JOURNAL response on {}:\\ ({} bytes)",
+            ch,
+            returned
+        );
     }
     Ok(UsnJournalInfo {
         journal_id: data.usn_journal_id,
         first_usn: data.first_usn,
         next_usn: data.next_usn,
     })
+}
+
+#[cfg(windows)]
+pub fn query_usn_journal(drive_letter: char) -> Result<UsnJournalInfo> {
+    let ch = drive_letter.to_ascii_uppercase();
+    let handle = open_volume_handle(ch)?;
+    query_usn_on_handle(handle.0, ch)
 }
 
 #[cfg(not(windows))]
@@ -188,15 +194,14 @@ pub fn collect_modified_files_since(
     saved_journal_id: u64,
     saved_usn: i64,
 ) -> UsnDeltaResult {
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    };
     use windows::Win32::System::IO::DeviceIoControl;
 
     let ch = drive_letter.to_ascii_uppercase();
-    let current = match query_usn_journal(ch) {
+    let handle = match open_volume_handle(ch) {
+        Ok(h) => h,
+        Err(e) => return UsnDeltaResult::Unverified(format!("Open {}:\\ failed: {}", ch, e)),
+    };
+    let current = match query_usn_on_handle(handle.0, ch) {
         Ok(info) => info,
         Err(e) => return UsnDeltaResult::Unverified(format!("USN query failed on {}:\\: {}", ch, e)),
     };
@@ -221,25 +226,7 @@ pub fn collect_modified_files_since(
         };
     }
 
-    let path = format!("\\\\.\\{}:\0", ch);
-    let wide: Vec<u16> = path.encode_utf16().collect();
-    let handle = match unsafe {
-        CreateFileW(
-            PCWSTR(wide.as_ptr()),
-            0x8000_0000, // GENERIC_READ
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            None,
-        )
-    } {
-        Ok(h) if !h.is_invalid() && h != INVALID_HANDLE_VALUE => h,
-        Ok(_) => return UsnDeltaResult::Unverified(format!("Invalid handle for {}:\\", ch)),
-        Err(e) => return UsnDeltaResult::Unverified(format!("Open {}:\\ failed: {:?}", ch, e)),
-    };
-
-    let mut modified_file_ids = HashSet::new();
+    let mut modified_fx = FxHashSet::default();
     let mut cursor = saved_usn;
     let mut scanned = 0usize;
     let mut buf = vec![0u8; 64 * 1024];
@@ -256,7 +243,7 @@ pub fn collect_modified_files_since(
         let mut returned = 0u32;
         let ok = unsafe {
             DeviceIoControl(
-                handle,
+                handle.0,
                 FSCTL_READ_USN_JOURNAL,
                 Some(&req as *const _ as *const _),
                 std::mem::size_of::<ReadUsnJournalDataV0>() as u32,
@@ -267,29 +254,19 @@ pub fn collect_modified_files_since(
             )
         };
         if let Err(e) = ok {
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
             return UsnDeltaResult::Unverified(format!(
                 "FSCTL_READ_USN_JOURNAL failed on {}:\\: {:?}",
                 ch, e
             ));
         }
 
-        let (next_cursor, count) = match parse_usn_v2_buffer(&buf[..returned as usize], &mut modified_file_ids) {
-            Ok(v) => v,
-            Err(e) => {
-                unsafe {
-                    let _ = CloseHandle(handle);
-                }
-                return UsnDeltaResult::Unverified(format!("USN parse failed: {}", e));
-            }
-        };
+        let (next_cursor, count) =
+            match parse_usn_v2_buffer_fx(&buf[..returned as usize], &mut modified_fx) {
+                Ok(v) => v,
+                Err(e) => return UsnDeltaResult::Unverified(format!("USN parse failed: {}", e)),
+            };
         scanned += count;
         if scanned > MAX_USN_RECORDS_SCAN {
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
             return UsnDeltaResult::Unverified(format!(
                 "Too many offline USN changes on {}:\\ (> {})",
                 ch, MAX_USN_RECORDS_SCAN
@@ -301,12 +278,8 @@ pub fn collect_modified_files_since(
         cursor = next_cursor;
     }
 
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-
     UsnDeltaResult::Verified {
-        modified_file_ids,
+        modified_file_ids: modified_fx.into_iter().collect(),
         journal_id: current.journal_id,
         next_usn: current.next_usn,
     }
@@ -328,16 +301,14 @@ mod tests {
     #[test]
     fn test_parse_usn_v2_synthetic_records() {
         let mut buf = Vec::new();
-        buf.extend_from_slice(&4096i64.to_le_bytes()); // next_usn
+        buf.extend_from_slice(&4096i64.to_le_bytes());
 
-        // Record 1: V2, len=64, file_ref=0x0002_0000_0001_2345
         let mut rec1 = [0u8; 64];
         rec1[0..4].copy_from_slice(&64u32.to_le_bytes());
         rec1[4..6].copy_from_slice(&2u16.to_le_bytes());
         rec1[8..16].copy_from_slice(&0x0002_0000_0001_2345u64.to_le_bytes());
         buf.extend_from_slice(&rec1);
 
-        // Record 2: V3, len=80, file_ref_lo=0x0003_0000_0000_ABCD
         let mut rec2 = [0u8; 80];
         rec2[0..4].copy_from_slice(&80u32.to_le_bytes());
         rec2[4..6].copy_from_slice(&3u16.to_le_bytes());
