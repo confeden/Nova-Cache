@@ -180,6 +180,7 @@ pub enum IpcCommand {
     FormatL2Drive { drive: String },
     DetachL2,
     ReattachL2,
+    Disconnect,
     Shutdown,
 }
 
@@ -277,16 +278,26 @@ pub fn run_ipc_worker(
     auto_launch_service: bool,
 ) {
     let service_launched = Arc::new(AtomicBool::new(!auto_launch_service));
+    let mut reconnect_pause_until: Option<Instant> = None;
 
     loop {
-        while let Ok(cmd) = command_rx.try_recv() {
-            match cmd {
-                IpcCommand::RetryLaunchService => {
+        loop {
+            match command_rx.try_recv() {
+                Ok(IpcCommand::RetryLaunchService) => {
+                    reconnect_pause_until = None;
                     service_launched.store(false, Ordering::Relaxed);
                 }
-                IpcCommand::Shutdown => return,
-                _ => {}
+                Ok(IpcCommand::Disconnect) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return;
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
             }
+        }
+
+        if reconnect_pause_until.is_some_and(|until| Instant::now() < until) {
+            thread::sleep(Duration::from_millis(200));
+            continue;
         }
 
         let mut pipe = match OpenOptions::new().read(true).write(true).open(PIPE_NAME) {
@@ -362,8 +373,13 @@ pub fn run_ipc_worker(
         let mut last_query = Instant::now() - Duration::from_secs(1);
         let mut last_flush_query = Instant::now() - Duration::from_secs(3);
 
-        loop {
-            while let Ok(cmd) = command_rx.try_recv() {
+        'connected: loop {
+            loop {
+                let cmd = match command_rx.try_recv() {
+                    Ok(cmd) => cmd,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                };
                 match cmd {
                     IpcCommand::RetryLaunchService => {}
                     IpcCommand::SetConfig { l1, l2 } => {
@@ -374,7 +390,7 @@ pub fn run_ipc_worker(
                         if send_and_handle(&mut pipe, &mut reader, &mut response_line, &req, &state)
                             .is_err()
                         {
-                            break;
+                            break 'connected;
                         }
                         let _ = query_config(&mut pipe, &mut reader, &mut response_line, &state);
                     }
@@ -384,7 +400,7 @@ pub fn run_ipc_worker(
                         if send_and_handle(&mut pipe, &mut reader, &mut response_line, &req, &state)
                             .is_err()
                         {
-                            break;
+                            break 'connected;
                         }
                         let _ = query_config(&mut pipe, &mut reader, &mut response_line, &state);
                         let mut lock = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -397,7 +413,7 @@ pub fn run_ipc_worker(
                         if send_and_handle(&mut pipe, &mut reader, &mut response_line, &req, &state)
                             .is_err()
                         {
-                            break;
+                            break 'connected;
                         }
                         let _ = query_config(&mut pipe, &mut reader, &mut response_line, &state);
                         let _ = query_l2_backends(&mut pipe, &mut reader, &mut response_line, &state);
@@ -413,7 +429,7 @@ pub fn run_ipc_worker(
                         if send_and_handle(&mut pipe, &mut reader, &mut response_line, &req, &state)
                             .is_err()
                         {
-                            break;
+                            break 'connected;
                         }
                         let _ = query_config(&mut pipe, &mut reader, &mut response_line, &state);
                         let _ = query_l2_backends(&mut pipe, &mut reader, &mut response_line, &state);
@@ -429,7 +445,7 @@ pub fn run_ipc_worker(
                         if send_and_handle(&mut pipe, &mut reader, &mut response_line, &req, &state)
                             .is_err()
                         {
-                            break;
+                            break 'connected;
                         }
                         let _ = query_config(&mut pipe, &mut reader, &mut response_line, &state);
                         let _ = query_l2_backends(&mut pipe, &mut reader, &mut response_line, &state);
@@ -439,7 +455,7 @@ pub fn run_ipc_worker(
                         if send_and_handle(&mut pipe, &mut reader, &mut response_line, &req, &state)
                             .is_err()
                         {
-                            break;
+                            break 'connected;
                         }
                         let _ = query_l2_backends(&mut pipe, &mut reader, &mut response_line, &state);
                     }
@@ -448,7 +464,7 @@ pub fn run_ipc_worker(
                         if send_and_handle(&mut pipe, &mut reader, &mut response_line, &req, &state)
                             .is_err()
                         {
-                            break;
+                            break 'connected;
                         }
                         let _ = query_l2_backends(&mut pipe, &mut reader, &mut response_line, &state);
                     }
@@ -460,7 +476,7 @@ pub fn run_ipc_worker(
                         if send_and_handle(&mut pipe, &mut reader, &mut response_line, &req, &state)
                             .is_err()
                         {
-                            break;
+                            break 'connected;
                         }
                         let _ = query_volumes(&mut pipe, &mut reader, &mut response_line, &state);
                     }
@@ -469,7 +485,7 @@ pub fn run_ipc_worker(
                         if send_and_handle(&mut pipe, &mut reader, &mut response_line, &req, &state)
                             .is_err()
                         {
-                            break;
+                            break 'connected;
                         }
                         let _ = query_volumes(&mut pipe, &mut reader, &mut response_line, &state);
                     }
@@ -478,7 +494,7 @@ pub fn run_ipc_worker(
                         if send_and_handle(&mut pipe, &mut reader, &mut response_line, &req, &state)
                             .is_err()
                         {
-                            break;
+                            break 'connected;
                         }
                         let _ = query_volumes(&mut pipe, &mut reader, &mut response_line, &state);
                     }
@@ -487,7 +503,7 @@ pub fn run_ipc_worker(
                         if send_and_handle(&mut pipe, &mut reader, &mut response_line, &req, &state)
                             .is_err()
                         {
-                            break;
+                            break 'connected;
                         }
                         last_flush_query = Instant::now() - Duration::from_secs(3);
                     }
@@ -551,10 +567,27 @@ pub fn run_ipc_worker(
                             }
                         }
                     }
-                    IpcCommand::Shutdown => {
-                        tracing::info!("Sending shutdown command to service");
-                        let _ = send_request(&mut pipe, &IpcRequest::Shutdown);
+                    IpcCommand::Disconnect => {
                         return;
+                    }
+                    IpcCommand::Shutdown => {
+                        tracing::info!("Sending explicit shutdown command to service");
+                        let _ = send_request(&mut pipe, &IpcRequest::Shutdown);
+                        response_line.clear();
+                        let _ = reader.read_line(&mut response_line);
+                        service_launched.store(true, Ordering::Relaxed);
+                        reconnect_pause_until = Some(Instant::now() + Duration::from_secs(4));
+                        let mut lock = state.lock().unwrap_or_else(|e| e.into_inner());
+                        lock.connected = false;
+                        lock.status_msg = Some((
+                            "Service stop requested — flushing and stopping background service."
+                                .into(),
+                            false,
+                        ));
+                        lock.error_msg = Some(
+                            "Service stopped. Click 'Start Service' to launch it again.".into(),
+                        );
+                        break 'connected;
                     }
                 }
             }

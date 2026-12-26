@@ -17,6 +17,8 @@ pub struct DirtyBlock {
     pub journal_sequence: u64,
     pub backend_id: u32,
     pub slot_id: u32,
+    pub write_gen: u64,
+    pub file_gen: u64,
 }
 
 pub struct FlushThread {
@@ -32,6 +34,7 @@ pub struct FlushThread {
     l2_sync_interval_ms: u64,
     shared_ring: Arc<SharedMemoryRing>,
     l2_index_map: Arc<dashmap::DashMap<u64, crate::orchestrator::L2ResidentEntry>>,
+    state: Arc<crate::orchestrator::ServiceStateShared>,
 }
 
 impl FlushThread {
@@ -46,6 +49,7 @@ impl FlushThread {
         block_size: usize,
         shared_ring: Arc<SharedMemoryRing>,
         l2_index_map: Arc<dashmap::DashMap<u64, crate::orchestrator::L2ResidentEntry>>,
+        state: Arc<crate::orchestrator::ServiceStateShared>,
     ) -> Self {
         Self {
             dirty_blocks,
@@ -60,6 +64,7 @@ impl FlushThread {
             l2_sync_interval_ms: 30000,
             shared_ring,
             l2_index_map,
+            state,
         }
     }
 
@@ -104,6 +109,7 @@ impl FlushThread {
         let l2_sync_ms = self.l2_sync_interval_ms;
         let shared_ring = self.shared_ring.clone();
         let l2_index_map = self.l2_index_map.clone();
+        let state = self.state.clone();
 
         std::thread::Builder::new()
             .name("nova-flush".to_string())
@@ -169,10 +175,18 @@ impl FlushThread {
                         continue;
                     }
 
-                    // 2. Clone blocks for flushing (dirty_blocks retains ownership)
+                    // 2. Clone blocks for flushing and mark them in-flight so orchestrator
+                    //    never frees their L2 slot while flush_batch_to_disk writes to SSD.
                     let batch: Vec<DirtyBlock> = {
                         let map = dirty_blocks.lock();
-                        keys.iter().filter_map(|k| map.get(k).cloned()).collect()
+                        let b: Vec<DirtyBlock> =
+                            keys.iter().filter_map(|k| map.get(k).cloned()).collect();
+                        for blk in &b {
+                            state
+                                .flushing_dirty_blocks
+                                .insert((blk.block_id, blk.journal_sequence));
+                        }
+                        b
                     };
 
                     if batch.is_empty() {
@@ -180,6 +194,11 @@ impl FlushThread {
                     }
 
                     if !l2_pool.read().is_healthy() {
+                        for blk in &batch {
+                            state
+                                .flushing_dirty_blocks
+                                .remove(&(blk.block_id, blk.journal_sequence));
+                        }
                         continue;
                     }
 
@@ -205,64 +224,94 @@ impl FlushThread {
                                 flushed_sequences.len()
                             );
                         }
-                        // Update L2 directory and remove from dirty_blocks atomically under lock
-                        // ONLY if no INVALIDATE or newer write replaced the block while flushing.
-                        let mut l2_updated: usize = 0;
-                        {
-                            let mut map = dirty_blocks.lock();
-                            for block in &batch {
-                                if !failed_ids.contains(&block.block_id) {
-                                    let is_current = map
-                                        .get(&block.block_id)
-                                        .map(|cur| cur.journal_sequence)
-                                        == Some(block.journal_sequence);
-                                    if is_current {
-                                        l2_index_map.insert(
-                                            block.block_id,
-                                            crate::orchestrator::L2ResidentEntry {
-                                                slot: nova_cache_core::l2_pool::L2Slot::raw(
-                                                    block.backend_id,
-                                                    block.slot_id,
-                                                ),
-                                                volume_id: block.volume_id,
-                                                offset: block.offset,
-                                                file_object: block.file_object as u64,
-                                            },
-                                        );
-                                        shared_ring.insert_l2_cache_entry(
-                                            block.volume_id,
-                                            block.offset,
-                                            block.file_object,
-                                            block.backend_id as u8,
-                                            block.slot_id,
-                                            0,
-                                            true,
-                                        );
-                                        map.remove(&block.block_id);
-                                        l2_updated += 1;
-                                    }
-                                }
-                            }
-                            // Re-queue failed blocks only if no newer entry exists
-                            for block in &batch {
-                                if failed_ids.contains(&block.block_id) {
-                                    map.entry(block.block_id).or_insert_with(|| block.clone());
-                                }
-                            }
-                        }
-                        if l2_updated > 0 {
-                            info!("Flush thread: updated L2 directory for {} blocks", l2_updated);
-                        }
-                    } else {
+                    }
+
+                    // 4. Single-owner finalize per block under coherency_lock:
+                    //    - If flushed AND still current AND generation matches -> publish to L2 dir.
+                    //    - If superseded or invalidated mid-flush -> free its L2 slot right here (no UAF/leak).
+                    //    - If failed AND still current -> keep in dirty_blocks for retry.
+                    let mut l2_updated: usize = 0;
+                    for block in &batch {
+                        let failed = failed_ids.contains(&block.block_id);
+                        let _cg = state.coherency_lock(block.block_id);
                         let mut map = dirty_blocks.lock();
-                        for block in &batch {
-                            if failed_ids.contains(&block.block_id) {
-                                map.entry(block.block_id).or_insert_with(|| block.clone());
+                        let is_current = map
+                            .get(&block.block_id)
+                            .map(|cur| cur.journal_sequence)
+                            == Some(block.journal_sequence);
+                        let gen_matches = state.snapshot_gen(
+                            block.block_id,
+                            block.volume_id,
+                            block.file_object as u64,
+                        ) == (block.write_gen, block.file_gen);
+
+                        if !failed && is_current && gen_matches {
+                            if let Some(wal) = state
+                                .l2_meta_wals
+                                .get(&(block.backend_id as u8))
+                                .map(|v| v.value().clone())
+                            {
+                                let data_crc = nova_cache_core::persistence::crc32_ieee(&block.data);
+                                let _ = wal.append_put(
+                                    block.slot_id,
+                                    0,
+                                    block.volume_id,
+                                    block.block_id,
+                                    block.offset,
+                                    block.file_object as u64,
+                                    data_crc,
+                                    block.data.len() as u32,
+                                );
                             }
+                            l2_index_map.insert(
+                                block.block_id,
+                                crate::orchestrator::L2ResidentEntry {
+                                    slot: nova_cache_core::l2_pool::L2Slot::raw(
+                                        block.backend_id,
+                                        block.slot_id,
+                                    ),
+                                    volume_id: block.volume_id,
+                                    offset: block.offset,
+                                    file_object: block.file_object as u64,
+                                },
+                            );
+                            shared_ring.insert_l2_cache_entry(
+                                block.volume_id,
+                                block.offset,
+                                block.file_object,
+                                block.backend_id as u8,
+                                block.slot_id,
+                                0,
+                                true,
+                            );
+                            map.remove(&block.block_id);
+                            l2_updated += 1;
+                        } else if !is_current || !gen_matches {
+                            // Superseded or invalidated during flush — single-owner slot reclamation.
+                            let slot = nova_cache_core::l2_pool::L2Slot::raw(
+                                block.backend_id,
+                                block.slot_id,
+                            );
+                            state.l2_priority.clear_slot_on(block.backend_id, block.slot_id);
+                            l2_pool.read().free(&slot);
+                            if is_current {
+                                map.remove(&block.block_id);
+                            }
+                        } else {
+                            // Failed write and still current: ensure present for retry.
+                            map.entry(block.block_id).or_insert_with(|| block.clone());
                         }
+                        drop(map);
+                        state
+                            .flushing_dirty_blocks
+                            .remove(&(block.block_id, block.journal_sequence));
+                    }
+                    if l2_updated > 0 {
+                        info!("Flush thread: updated L2 directory for {} blocks", l2_updated);
                     }
 
                     let remaining = dirty_blocks.lock().len();
+                    shared_ring.set_dirty_count(remaining as u32);
                     if remaining > 0 {
                         info!("Flush thread: {} blocks still dirty", remaining);
                     } else if journal.file_size() > 1024 * 1024 {

@@ -388,12 +388,25 @@ pub struct PrefetchTelemetry {
     path_cache: Mutex<HashMap<(u32, u64), Option<String>>>,
     output_path: PathBuf,
     max_file_bytes: u64,
+    write_to_disk: bool,
     writer_lock: Mutex<()>,
 }
 
 impl PrefetchTelemetry {
     pub fn new(output_path: PathBuf) -> Self {
         Self::with_max_file_bytes(output_path, DEFAULT_MAX_JSONL_BYTES)
+    }
+
+    pub fn with_disk_logging(output_path: PathBuf, write_to_disk: bool) -> Self {
+        Self {
+            inner: Mutex::new(TelemetryInner::default()),
+            inflight: DashMap::new(),
+            path_cache: Mutex::new(HashMap::new()),
+            output_path,
+            max_file_bytes: DEFAULT_MAX_JSONL_BYTES,
+            write_to_disk,
+            writer_lock: Mutex::new(()),
+        }
     }
 
     pub fn with_max_file_bytes(output_path: PathBuf, max_file_bytes: u64) -> Self {
@@ -403,6 +416,7 @@ impl PrefetchTelemetry {
             path_cache: Mutex::new(HashMap::new()),
             output_path,
             max_file_bytes: max_file_bytes.max(128),
+            write_to_disk: true,
             writer_lock: Mutex::new(()),
         }
     }
@@ -419,6 +433,9 @@ impl PrefetchTelemetry {
     }
 
     fn append_jsonl(&self, value: &Value) {
+        if !self.write_to_disk {
+            return;
+        }
         let _guard = self.writer_lock.lock();
         if let Some(parent) = self.output_path.parent() {
             let _ = create_dir_all(parent);
@@ -1293,5 +1310,14 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&prev);
+    }
+
+    #[test]
+    fn test_disabled_disk_logging_creates_no_file() {
+        let path = temp_jsonl("disabled");
+        let _ = std::fs::remove_file(&path);
+        let tel = PrefetchTelemetry::with_disk_logging(path.clone(), false);
+        tel.write_session_start(64, true, 1024, vec![]);
+        assert!(!path.exists(), "disabled disk logging must not create JSONL file");
     }
 }

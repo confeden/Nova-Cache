@@ -145,6 +145,14 @@ jobs:
             throw "Novacache.sys missing after build"
           }
 
+      - name: Run workspace tests
+        shell: pwsh
+        run: |
+          cargo test --workspace
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo test --workspace failed"
+          }
+
       - name: Build Rust release binaries
         shell: pwsh
         run: |
@@ -153,13 +161,43 @@ jobs:
             throw "cargo build --release failed"
           }
 
-      - name: Sign driver and executables online
+      - name: Locate Inno Setup (ISCC.exe)
+        id: inno
+        shell: pwsh
+        run: |
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+            "D:\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            Write-Host "Inno Setup not found; installing via Chocolatey..."
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to install Inno Setup"
+            }
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "ISCC.exe still not found after install"
+          }
+          Write-Host "ISCC: $iscc"
+          "iscc=$iscc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Sign binaries, build packages, and sign installer online
         shell: pwsh
         env:
           NOVA_SIGN_PFX_BASE64: ${{ secrets.NOVA_SIGN_PFX_BASE64 }}
           NOVA_SIGN_PFX_PASSWORD: ${{ secrets.NOVA_SIGN_PFX_PASSWORD }}
         run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $appVer = if ($tag -match '^v?(\d+\.\d+(\.\d+)?)') { $Matches[1] } else { "1.0.0" }
           $signtool = "${{ steps.toolchain.outputs.signtool }}"
+          $iscc = "${{ steps.inno.outputs.iscc }}"
           $certOutDir = Join-Path $env:RUNNER_TEMP "nova_signing"
           New-Item -ItemType Directory -Path $certOutDir -Force | Out-Null
           $cerPath = Join-Path $certOutDir "NovaCache.cer"
@@ -187,109 +225,88 @@ jobs:
             $signAuth = @("/sha1", $cert.Thumbprint)
           }
 
-          $targets = @(
-            "driver\novacache\Release\Novacache.sys",
-            "target\release\nova-cache-service.exe",
-            "target\release\nova-cache-gui.exe"
-          )
-
-          foreach ($t in $targets) {
-            Write-Host "Signing $t..."
-            & $signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 @signAuth $t
+          function Sign-File([string]$path) {
+            Write-Host "Signing $path online..."
+            & $signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 @signAuth $path
             if ($LASTEXITCODE -ne 0) {
-              Write-Warning "Timestamped signing failed for $t; retrying without timestamp..."
-              & $signtool sign /fd SHA256 @signAuth $t
+              Write-Warning "Timestamped signing failed for $path; retrying without timestamp..."
+              & $signtool sign /fd SHA256 @signAuth $path
               if ($LASTEXITCODE -ne 0) {
-                throw "signtool sign failed for $t"
+                throw "signtool sign failed for $path"
               }
             }
-            $sig = Get-AuthenticodeSignature $t
+            $sig = Get-AuthenticodeSignature $path
             if (-not $sig.SignerCertificate) {
-              throw "Signature missing on $t (Status=$($sig.Status))"
+              throw "Signature missing on $path (Status=$($sig.Status))"
             }
-            Write-Host "Signed $t -> Thumbprint=$($sig.SignerCertificate.Thumbprint) Status=$($sig.Status)"
+            Write-Host "Signed $path -> Thumbprint=$($sig.SignerCertificate.Thumbprint) Status=$($sig.Status) Timestamp=$($null -ne $sig.TimeStamperCertificate)"
           }
 
-          Copy-Item $cerPath "NovaCache.cer" -Force
-          if (Test-Path $certOutDir) {
-            # Remove private key PFX immediately
+          try {
+            $targets = @(
+              "driver\novacache\Release\Novacache.sys",
+              "target\release\nova-cache-service.exe",
+              "target\release\nova-cache-gui.exe"
+            )
+            foreach ($t in $targets) { Sign-File $t }
+
+            Copy-Item $cerPath "NovaCache.cer" -Force
+
+            # Stage English-only, zero-telemetry package directory
+            $pkgDir = Join-Path $env:RUNNER_TEMP "NovaCache-$tag-win64"
+            if (Test-Path $pkgDir) { Remove-Item $pkgDir -Recurse -Force }
+            New-Item -ItemType Directory -Path "$pkgDir\driver\novacache\Release" -Force | Out-Null
+            New-Item -ItemType Directory -Path "$pkgDir\config" -Force | Out-Null
+
+            Copy-Item "target\release\nova-cache-gui.exe" "$pkgDir\" -Force
+            Copy-Item "target\release\nova-cache-service.exe" "$pkgDir\" -Force
+            Copy-Item "target\release\nova-bench.exe" "$pkgDir\" -Force
+            Copy-Item "target\release\memtest.exe" "$pkgDir\" -Force
+            Copy-Item "driver\novacache\Release\Novacache.sys" "$pkgDir\driver\novacache\Release\" -Force
+            Copy-Item "NovaCache.cer" "$pkgDir\" -Force
+            Copy-Item "NovaCache.cer" "$pkgDir\driver\novacache\Release\" -Force
+            Copy-Item "scripts\Uninstall-NovaCache.cmd" "$pkgDir\" -Force
+            Copy-Item "LICENSE" "$pkgDir\" -Force
+            Copy-Item "README.md" "$pkgDir\" -Force
+            Copy-Item "installer\default_nova_cache.toml" "$pkgDir\config\nova_cache.toml" -Force
+
+            # Package portable ZIP
+            $zipPath = "NovaCache-$tag-win64.zip"
+            Compress-Archive -Path "$pkgDir\*" -DestinationPath $zipPath -Force
+            Write-Host "Packaged $zipPath"
+
+            # Compile and online-sign Inno Setup installer
+            $setupBase = "NovaCache-$tag-Setup"
+            $outDir = (Get-Location).Path
+            & $iscc "/DMyAppVersion=$appVer" "/DMySourceDir=$pkgDir" "/DMyOutputDir=$outDir" "/DMyOutputBaseFilename=$setupBase" "installer\NovaCache.iss"
+            if ($LASTEXITCODE -ne 0) {
+              throw "ISCC installer build failed"
+            }
+            $setupExe = "$setupBase.exe"
+            if (-not (Test-Path $setupExe)) {
+              throw "$setupExe missing after ISCC build"
+            }
+            Sign-File $setupExe
+          } finally {
             $pfx = Join-Path $certOutDir "nova_sign.pfx"
             if (Test-Path $pfx) { Remove-Item $pfx -Force }
           }
 
-      - name: Package release ZIP
-        shell: pwsh
-        run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $pkgDir = Join-Path $env:RUNNER_TEMP "NovaCache-$tag-win64"
-          New-Item -ItemType Directory -Path "$pkgDir\driver\novacache\Release" -Force | Out-Null
-          New-Item -ItemType Directory -Path "$pkgDir\config" -Force | Out-Null
-
-          Copy-Item "target\release\nova-cache-gui.exe" "$pkgDir\" -Force
-          Copy-Item "target\release\nova-cache-service.exe" "$pkgDir\" -Force
-          Copy-Item "target\release\nova-bench.exe" "$pkgDir\" -Force
-          Copy-Item "target\release\memtest.exe" "$pkgDir\" -Force
-          Copy-Item "driver\novacache\Release\Novacache.sys" "$pkgDir\driver\novacache\Release\" -Force
-          Copy-Item "NovaCache.cer" "$pkgDir\" -Force
-          Copy-Item "NovaCache.cer" "$pkgDir\driver\novacache\Release\" -Force
-          Copy-Item "scripts\Uninstall-NovaCache.cmd" "$pkgDir\" -Force
-
-          @"
-          [general]
-          log_level = "info"
-          auto_start = true
-          log_path = 'C:\ProgramData\NovaCache\nova_cache.log'
-
-          [cache]
-          l1_size_mb = 512
-          block_size_kb = 64
-          algorithm = "s3fifo"
-          flush_interval_ms = 500
-          flush_interval_max_ms = 5000
-          flush_dirty_threshold = 128
-          max_dirty_blocks = 4096
-
-          [cache.l2]
-          enable = false
-          path = ''
-          size_gb = 0
-          backends = []
-          cache_sequential = true
-
-          [game_mode]
-          enabled = true
-          priority_boost = 2.0
-          detect_games = true
-          custom_games = []
-          game_directories = []
-
-          [prefetch]
-          enabled = true
-          sequential_threshold_kb = 512
-          prefetch_ahead_mb = 16
-          fragment_aware = true
-          worker_threads = 4
-          prefetch_min_window_mb = 1
-          prefetch_max_window_mb = 64
-          max_block_metadata = 100000
-
-          [driver]
-          auto_load_driver = true
-          "@ | Set-Content -Path "$pkgDir\config\nova_cache.toml" -Encoding utf8
-
-          $zipPath = "NovaCache-$tag-win64.zip"
-          Compress-Archive -Path "$pkgDir\*" -DestinationPath $zipPath -Force
-          Write-Host "Packaged $zipPath"
-
-      - name: Upload workflow artifact
+      - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
           name: NovaCache-${{ steps.meta.outputs.tag }}-win64
-          path: NovaCache-${{ steps.meta.outputs.tag }}-win64.zip
+          path: |
+            NovaCache-${{ steps.meta.outputs.tag }}-Setup.exe
+            NovaCache-${{ steps.meta.outputs.tag }}-win64.zip
 
-      - name: Publish GitHub Release
+      - name: Create Draft GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: NovaCache-${{ steps.meta.outputs.tag }}-win64.zip
+          name: Release ${{ steps.meta.outputs.tag }}
+          draft: true
           generate_release_notes: true
+          files: |
+            NovaCache-${{ steps.meta.outputs.tag }}-Setup.exe
+            NovaCache-${{ steps.meta.outputs.tag }}-win64.zip

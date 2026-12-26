@@ -61,6 +61,9 @@ pub struct TinyLFU {
     pub rejected: AtomicU64,
 }
 
+/// Maximum dynamic admission threshold when L2 is under pressure.
+pub const MAX_ADMISSION_THRESHOLD: u64 = 3;
+
 impl TinyLFU {
     /// Create a new TinyLFU filter sized for `estimated_entries`.
     ///
@@ -158,6 +161,27 @@ impl TinyLFU {
         } else if hit_rate < 0.5 && current > 1 {
             self.threshold.store(current - 1, Ordering::Relaxed);
         }
+    }
+
+    /// Dynamically adjust the L2 admission threshold accounting for L2 utilization.
+    ///
+    /// While L2 has ample free capacity (`< 70%`), stay at pure Reject-First (`1`) so
+    /// repeated `Normal` blocks are not starved out of an almost-empty SSD cache.
+    /// Above 70% utilization, scale threshold within `1..=MAX_ADMISSION_THRESHOLD`.
+    pub fn adjust_threshold_with_utilization(&self, hit_rate: f64, l2_util_pct: f64) {
+        if l2_util_pct < 70.0 {
+            self.threshold.store(1, Ordering::Relaxed);
+            return;
+        }
+        let current = self.threshold.load(Ordering::Relaxed);
+        let next = if hit_rate > 0.8 {
+            (current + 1).clamp(1, MAX_ADMISSION_THRESHOLD)
+        } else if hit_rate < 0.6 && current > 1 {
+            (current - 1).clamp(1, MAX_ADMISSION_THRESHOLD)
+        } else {
+            current.clamp(1, MAX_ADMISSION_THRESHOLD)
+        };
+        self.threshold.store(next, Ordering::Relaxed);
     }
 
     /// Standard W-TinyLFU aging: halve every 4-bit counter in the sketch and clear the doorkeeper.
@@ -357,6 +381,33 @@ mod tests {
         filter.threshold.store(1, Ordering::Relaxed);
         filter.adjust_threshold(0.1);
         assert_eq!(filter.threshold(), 1);
+    }
+
+    #[test]
+    fn test_tinylfu_adjust_threshold_with_utilization() {
+        let filter = TinyLFU::new(1024);
+        filter.threshold.store(15, Ordering::Relaxed);
+
+        // Low utilization (< 70%) resets pinned threshold straight to 1 even at 95% hit rate.
+        filter.adjust_threshold_with_utilization(0.95, 10.0);
+        assert_eq!(filter.threshold(), 1);
+
+        // High utilization (>= 70%) steps up on high hit rate, capped at MAX_ADMISSION_THRESHOLD (3).
+        filter.adjust_threshold_with_utilization(0.90, 85.0);
+        assert_eq!(filter.threshold(), 2);
+        filter.adjust_threshold_with_utilization(0.90, 85.0);
+        assert_eq!(filter.threshold(), 3);
+        filter.adjust_threshold_with_utilization(0.90, 85.0);
+        assert_eq!(filter.threshold(), 3);
+
+        // Low hit rate steps down under high utilization.
+        filter.adjust_threshold_with_utilization(0.50, 85.0);
+        assert_eq!(filter.threshold(), 2);
+
+        // Clamps pre-existing high threshold immediately on neutral hit rate.
+        filter.threshold.store(15, Ordering::Relaxed);
+        filter.adjust_threshold_with_utilization(0.70, 85.0);
+        assert_eq!(filter.threshold(), 3);
     }
 
     #[test]

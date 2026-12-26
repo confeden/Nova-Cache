@@ -20,8 +20,33 @@ use tracing_subscriber::FmtSubscriber;
 
 fn set_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
-        let _ = std::fs::write("panic.txt", format!("{}", info));
+        let msg = format!("{}", info);
+        if std::fs::write("panic.txt", &msg).is_err() {
+            let pd = std::path::PathBuf::from(r"C:\ProgramData\NovaCache");
+            let _ = std::fs::create_dir_all(&pd);
+            let _ = std::fs::write(pd.join("panic.txt"), msg);
+        }
     }));
+}
+
+fn open_service_log_file() -> std::fs::File {
+    let local_dir = std::path::PathBuf::from("temp");
+    if std::fs::create_dir_all(&local_dir).is_ok() {
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(local_dir.join("log.txt"))
+        {
+            return f;
+        }
+    }
+    let pd_dir = std::path::PathBuf::from(r"C:\ProgramData\NovaCache");
+    let _ = std::fs::create_dir_all(&pd_dir);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(pd_dir.join("nova_cache.log"))
+        .expect("Failed to open log file in temp/ or ProgramData")
 }
 
 fn load_configured_cached_volumes() -> Vec<char> {
@@ -113,19 +138,11 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let log_dir = std::path::PathBuf::from("temp");
-    let _ = std::fs::create_dir_all(&log_dir);
-
+    let log_file = open_service_log_file();
     let file_subscriber = FmtSubscriber::builder()
         .with_max_level(Level::INFO)
         .with_ansi(false)
-        .with_writer(std::sync::Mutex::new(
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(log_dir.join("log.txt"))
-                .expect("Failed to open log file"),
-        ))
+        .with_writer(std::sync::Mutex::new(log_file))
         .finish();
     tracing::subscriber::set_global_default(file_subscriber)
         .expect("setting default subscriber failed");

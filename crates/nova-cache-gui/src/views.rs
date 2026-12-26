@@ -33,7 +33,7 @@ pub fn render_app(
         .frame(
             egui::Frame::NONE
                 .fill(p.bg_canvas)
-                .inner_margin(Margin::symmetric(24, 20)),
+                .inner_margin(Margin::symmetric(14, 9)),
         )
         .show(ctx, |ui| {
             if let Some((msg, is_error, _)) = app.toast.clone() {
@@ -73,32 +73,33 @@ pub fn render_app(
                     NavTab::Storage => render_storage(app, ui, p, snapshot),
                     NavTab::Volumes => render_volumes(app, ui, p, snapshot),
                     NavTab::Diagnostics => render_diagnostics(app, ui, p, snapshot),
+                    NavTab::Settings => render_settings(app, ui, p, snapshot),
                 });
         });
 }
 
 fn render_top_bar(app: &mut NovaCacheApp, ctx: &egui::Context, p: &Palette, snap: &UiSnapshot) {
     egui::TopBottomPanel::top("top_header")
-        .exact_height(58.0)
+        .exact_height(45.0)
         .frame(
             egui::Frame::NONE
                 .fill(p.bg_sidebar)
-                .inner_margin(Margin::symmetric(18, 10))
+                .inner_margin(Margin::symmetric(12, 6))
                 .stroke(Stroke::NONE),
         )
         .show(ctx, |ui| {
             let rect = ui.max_rect();
             ui.painter().line_segment(
                 [
-                    Pos2::new(rect.left() - 18.0, rect.bottom() + 10.0),
-                    Pos2::new(rect.right() + 18.0, rect.bottom() + 10.0),
+                    Pos2::new(rect.left() - 12.0, rect.bottom() + 6.0),
+                    Pos2::new(rect.right() + 12.0, rect.bottom() + 6.0),
                 ],
                 Stroke::new(1.0, p.border_subtle),
             );
 
             ui.horizontal_centered(|ui| {
-                // Brand mark + title + version capsule
-                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                // Brand mark and title (version is shown only in native title bar)
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
                 let icon_bg = if p.is_dark {
                     Color32::from_rgb(14, 21, 37)
                 } else {
@@ -124,11 +125,10 @@ fn render_top_bar(app: &mut NovaCacheApp, ctx: &egui::Context, p: &Palette, snap
 
                 ui.add_space(4.0);
                 ui.label(theme::heading_text("Nova Cache", 18.0, p.text_primary));
-                theme::pill_badge(ui, "v1.0", p.accent_cyan, p.tint_cyan);
 
                 // Right controls: Theme Switcher + Status pills
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.spacing_mut().item_spacing.x = 6.0;
 
                     if theme::theme_switcher(ui, p, &mut app.theme_mode) {
                         app.applied_dark = None;
@@ -151,7 +151,7 @@ fn render_top_bar(app: &mut NovaCacheApp, ctx: &egui::Context, p: &Palette, snap
                                             ),
                                         ))
                                         .corner_radius(CornerRadius::same(15))
-                                        .min_size(Vec2::new(0.0, 30.0)),
+                                        .min_size(Vec2::new(0.0, 26.0)),
                                 )
                                 .clicked()
                             {
@@ -200,19 +200,19 @@ fn render_nav_rail(app: &mut NovaCacheApp, ctx: &egui::Context, p: &Palette, sna
             || snap.config.l2_size_gb == 0);
 
     egui::SidePanel::left("nav_rail")
-        .exact_width(226.0)
+        .exact_width(162.0)
         .resizable(false)
         .frame(
             egui::Frame::NONE
                 .fill(p.bg_sidebar)
-                .inner_margin(Margin::symmetric(14, 16)),
+                .inner_margin(Margin::symmetric(9, 11)),
         )
         .show(ctx, |ui| {
             let rect = ui.max_rect();
             ui.painter().line_segment(
                 [
-                    Pos2::new(rect.right() + 14.0, rect.top() - 16.0),
-                    Pos2::new(rect.right() + 14.0, rect.bottom() + 16.0),
+                    Pos2::new(rect.right() + 9.0, rect.top() - 11.0),
+                    Pos2::new(rect.right() + 9.0, rect.bottom() + 11.0),
                 ],
                 Stroke::new(1.0, p.border_subtle),
             );
@@ -235,18 +235,19 @@ fn render_nav_rail(app: &mut NovaCacheApp, ctx: &egui::Context, p: &Palette, sna
                     NavIconKind::Diagnostics,
                     false,
                 ),
+                (NavTab::Settings, "Settings", NavIconKind::Settings, false),
             ];
 
             for (tab, label, icon_kind, show_dot) in items {
                 let selected = app.active_tab == tab;
-                let desired = Vec2::new(ui.available_width(), 40.0);
+                let desired = Vec2::new(ui.available_width(), 34.0);
                 let (btn_rect, resp) = ui.allocate_exact_size(desired, Sense::click());
 
                 if resp.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
 
-                let pill_r = CornerRadius::same(20);
+                let pill_r = CornerRadius::same(17);
                 if selected {
                     ui.painter().rect_filled(btn_rect, pill_r, p.tint_cyan);
                     ui.painter().rect_stroke(
@@ -277,23 +278,23 @@ fn render_nav_rail(app: &mut NovaCacheApp, ctx: &egui::Context, p: &Palette, sna
                 let icon_col = if selected { p.accent_cyan } else { fg };
 
                 let icon_r = Rect::from_center_size(
-                    Pos2::new(btn_rect.left() + 22.0, btn_rect.center().y),
-                    Vec2::splat(17.0),
+                    Pos2::new(btn_rect.left() + 16.0, btn_rect.center().y),
+                    Vec2::splat(15.0),
                 );
                 theme::paint_nav_icon(ui.painter(), icon_r, icon_kind, icon_col);
 
                 ui.painter().text(
-                    theme::snap_pos(ui, Pos2::new(btn_rect.left() + 42.0, btn_rect.center().y)),
+                    theme::snap_pos(ui, Pos2::new(btn_rect.left() + 30.0, btn_rect.center().y)),
                     egui::Align2::LEFT_CENTER,
                     label,
-                    theme::bold_font(14.0),
+                    theme::bold_font(13.0),
                     fg,
                 );
 
                 if show_dot {
                     ui.painter().circle_filled(
-                        Pos2::new(btn_rect.right() - 14.0, btn_rect.center().y),
-                        4.0,
+                        Pos2::new(btn_rect.right() - 9.0, btn_rect.center().y),
+                        3.0,
                         p.accent_cyan,
                     );
                 }
@@ -304,7 +305,7 @@ fn render_nav_rail(app: &mut NovaCacheApp, ctx: &egui::Context, p: &Palette, sna
                 ui.add_space(2.0);
             }
 
-            // Pin footer links & ACTIVE CONFIG card cleanly to the bottom of the rail
+            // Pin footer links cleanly to the bottom of the rail
             ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
@@ -316,52 +317,13 @@ fn render_nav_rail(app: &mut NovaCacheApp, ctx: &egui::Context, p: &Palette, sna
                         crate::open_url("https://t.me/nova_txt");
                     }
                 });
-                ui.add_space(8.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 148.0),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        theme::subtle_card_frame(p).show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.label(theme::bold_text("ACTIVE CONFIG", 11.0, p.text_muted));
-                            ui.add_space(6.0);
-                            let l1_txt = if snap.config.l1_size_mb > 0 {
-                                format!("{} MB", snap.config.l1_size_mb)
-                            } else {
-                                "—".into()
-                            };
-                            let l2_txt = if snap.config.l2_size_gb > 0 {
-                                format!("{} GB", snap.config.l2_size_gb)
-                            } else {
-                                "—".into()
-                            };
-                            let blk_txt = if snap.config.block_size_kb > 0 {
-                                format!("{} KB", snap.config.block_size_kb)
-                            } else {
-                                "64 KB".into()
-                            };
-                            kv_mini_row(ui, p, "L1 RAM", &l1_txt, p.emerald);
-                            kv_mini_row(ui, p, "L2 Tier", &l2_txt, p.accent_cyan);
-                            kv_mini_row(ui, p, "Block Size", &blk_txt, p.text_primary);
-                        });
-                    },
-                );
             });
         });
 }
 
-fn kv_mini_row(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, value_col: Color32) {
-    ui.horizontal(|ui| {
-        ui.label(theme::semibold_text(label, 12.5, p.text_muted));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(theme::bold_text(value, 13.0, value_col));
-        });
-    });
-}
-
 fn muted_link(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
     let resp = ui.add(
-        egui::Label::new(theme::bold_text(text, 12.5, p.text_secondary)).sense(Sense::click()),
+        egui::Label::new(theme::bold_text(text, 11.0, p.text_secondary)).sense(Sense::click()),
     );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -475,275 +437,115 @@ fn render_overview(
 
     let stats = &snap.stats;
     let config = &snap.config;
-    let total_requests = stats.hits_t1 + stats.hits_t2 + stats.misses;
-    let hit_rate = if total_requests > 0 {
-        ((stats.hits_t1 + stats.hits_t2) as f64 / total_requests as f64) * 100.0
+    let total_reads = stats.driver_cache_hits.saturating_add(stats.driver_total_reads);
+    let total_io = total_reads.saturating_add(stats.driver_total_writes);
+    let hit_rate = if total_reads > 0 {
+        (stats.driver_cache_hits as f64 / total_reads as f64) * 100.0
     } else {
         0.0
     };
 
-    ui.label(theme::heading_text("Overview", 26.0, p.text_primary));
-    ui.add_space(2.0);
+    // Keep every metric visible even at the supported 960x620 minimum.
+    // At normal heights retain the slightly more generous console spacing.
+    let short_viewport = ui.ctx().screen_rect().height() <= 640.0;
+    let section_gap = if short_viewport { 1.0 } else { 3.0 };
+    let chart_height = if short_viewport { 66.0 } else { 82.0 };
+    if short_viewport {
+        ui.spacing_mut().item_spacing.y = 2.0;
+    }
+    ui.label(theme::heading_text("Overview", 22.0, p.text_primary));
     ui.label(theme::semibold_text(
         "Live three-tier cache telemetry and acceleration metrics",
-        13.5,
+        12.0,
         p.text_secondary,
     ));
-    ui.add_space(16.0);
+    ui.add_space(section_gap);
 
-    // Hero KPI Strip — ui.columns(4) eliminates staircase completely
-    let boost_col = if stats.perf_multiplier > 1.01 {
-        p.emerald
-    } else if stats.perf_multiplier < 0.99 {
-        p.coral
-    } else {
-        p.text_primary
-    };
-
+    let boost_col = if stats.perf_multiplier > 1.01 { p.emerald }
+                    else if stats.perf_multiplier < 0.99 { p.coral }
+                    else { p.text_primary };
     let (kpi4_label, kpi4_val, kpi4_col, kpi4_sub) = if stats.l2_compressed_blocks > 0 {
-        (
-            "LZ4 COMPRESSION",
-            format!("{:.1} MB", stats.l2_bytes_saved as f64 / 1_048_576.0),
-            p.violet,
-            format!(
-                "{} blocks compressed",
-                theme::format_count(stats.l2_compressed_blocks)
-            ),
-        )
+        ("LZ4 COMPRESSION", format!("{:.1} MB", stats.l2_bytes_saved as f64 / 1_048_576.0), p.violet,
+         format!("{} blocks compressed", theme::format_count(stats.l2_compressed_blocks)))
     } else {
-        (
-            "MISSES / EVICTIONS",
-            theme::format_count(stats.misses),
-            p.text_primary,
-            format!("{} evicted blocks", theme::format_count(stats.evictions)),
-        )
+        ("MISSES / EVICTIONS", theme::format_count(stats.misses), p.text_primary,
+         format!("{} evicted blocks", theme::format_count(stats.evictions)))
     };
-
-    ui.columns(4, |cols| {
-        theme::kpi_card(
-            &mut cols[0],
-            p,
-            "CACHE HIT RATE",
-            &format!("{:.1}%", hit_rate),
-            p.emerald,
-            &format!(
-                "T1: {}  ·  T2: {}",
-                theme::format_count(stats.hits_t1),
-                theme::format_count(stats.hits_t2)
-            ),
-        );
-        theme::kpi_card(
-            &mut cols[1],
-            p,
-            "SPEED BOOST",
-            &format!("x{:.2}", stats.perf_multiplier),
-            boost_col,
-            &format!(
-                "L1 {} · HDD {} us",
-                stats.l1_read_latency_us.round() as u64,
-                stats.hdd_read_latency_us.round() as u64
-            ),
-        );
-        theme::kpi_card(
-            &mut cols[2],
-            p,
-            "TOTAL I/O REQUESTS",
-            &theme::format_count(total_requests),
-            p.text_primary,
-            &format!(
-                "Hits: {} / {}",
-                theme::format_count(stats.driver_cache_hits),
-                theme::format_count(stats.driver_total_reads)
-            ),
-        );
-        theme::kpi_card(&mut cols[3], p, kpi4_label, &kpi4_val, kpi4_col, &kpi4_sub);
+    let metrics = [
+        ("CACHE HIT RATE", format!("{:.1}%", hit_rate), p.emerald,
+         format!("Cache: {}  ·  HDD: {}", theme::format_count(stats.driver_cache_hits), theme::format_count(stats.driver_total_reads))),
+        ("SPEED BOOST", format!("x{:.2}", stats.perf_multiplier), boost_col,
+         format!("L1 {} · HDD {} us", stats.l1_read_latency_us.round() as u64, stats.hdd_read_latency_us.round() as u64)),
+        ("TOTAL I/O REQUESTS", theme::format_count(total_io), p.text_primary,
+         format!("Reads: {}  ·  Writes: {}", theme::format_count(total_reads), theme::format_count(stats.driver_total_writes))),
+        (kpi4_label, kpi4_val, kpi4_col, kpi4_sub),
+    ];
+    theme::card_frame(p).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        let gap = 20.0;
+        ui.spacing_mut().item_spacing.x = gap;
+        let start = ui.cursor().min;
+        let w = (ui.available_width() - 3.0 * gap) / 4.0;
+        ui.columns(4, |cols| {
+            for (col, (label, value, value_color, subtitle)) in cols.iter_mut().zip(&metrics) {
+                theme::kpi_cell(col, p, label, value, *value_color, subtitle);
+            }
+        });
+        let end_y = ui.min_rect().bottom();
+        for i in 1..4 {
+            let x = start.x + i as f32 * (w + gap) - gap * 0.5;
+            ui.painter().line_segment([Pos2::new(x, start.y + 2.0), Pos2::new(x, end_y - 2.0)], Stroke::new(1.0, p.border_subtle));
+        }
     });
 
-    ui.add_space(16.0);
-
-    // Three-Tier Cache Architecture Card — ui.columns(3) for razor alignment
+    ui.add_space(section_gap);
     theme::card_frame(p).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(theme::bold_text(
-                "Three-Tier Cache Architecture",
-                16.0,
-                p.text_primary,
-            ));
+            ui.label(theme::bold_text("Three-Tier Cache Architecture", 14.0, p.text_primary));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(theme::semibold_text(
-                    "L1 RAM  →  L2 SSD/USB  →  HDD",
-                    12.5,
-                    p.text_muted,
-                ));
+                ui.label(theme::semibold_text("L1 RAM  →  L2 SSD/USB  →  HDD", 11.0, p.text_muted));
             });
         });
-        ui.add_space(12.0);
-
         let l1_pct = if stats.l1_total_blocks > 0 {
             (stats.l1_block_count as f32 / stats.l1_total_blocks as f32).min(1.0)
-        } else {
-            0.0
-        };
+        } else { 0.0 };
         let l2_pct = if stats.l2_total_blocks > 0 {
             (stats.l2_block_count as f32 / stats.l2_total_blocks as f32).min(1.0)
-        } else {
-            0.0
-        };
+        } else { 0.0 };
+        let l2_bar_col = if l2_pct > 0.85 { p.amber } else { p.accent_cyan };
+        let l2_desc = if stats.l2_media_kind.is_empty() {
+            format!("State: {}", stats.l2_state)
+        } else { format!("{} · {}", stats.l2_media_kind, stats.l2_state) };
         let active_vols = snap.volumes.iter().filter(|v| v.enabled).count();
-        let tier_h = 122.0;
+        let (wb_txt, wb_col) = if snap.flush_status.write_back_enabled {
+            ("Write-Back: ON", p.amber)
+        } else { ("Write-Through", p.text_secondary) };
 
-        ui.columns(3, |cols| {
-            // L1 RAM Tier
-            theme::subtle_card_frame(p).show(&mut cols[0], |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.set_min_height(tier_h);
-                ui.horizontal(|ui| {
-                    theme::pill_badge(ui, "L1", p.emerald, p.tint_emerald);
-                    ui.label(theme::bold_text("RAM", 14.0, p.text_primary));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(theme::bold_text(
-                            format!("{} MB", config.l1_size_mb),
-                            13.0,
-                            p.emerald,
-                        ));
-                    });
-                });
-                ui.add_space(12.0);
-                theme::progress_bar(ui, p, l1_pct, p.emerald, 9.0);
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(theme::semibold_text(
-                        format!("{:.1}% full", l1_pct * 100.0),
-                        12.5,
-                        p.text_secondary,
-                    ));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(theme::semibold_text(
-                            format!(
-                                "{} / {} blk",
-                                theme::format_count(stats.l1_block_count),
-                                theme::format_count(stats.l1_total_blocks)
-                            ),
-                            12.0,
-                            p.text_muted,
-                        ));
-                    });
-                });
-                ui.add_space(4.0);
-                ui.label(theme::semibold_text(
-                    format!("Read latency: {} us", stats.l1_read_latency_us.round() as u64),
-                    12.0,
-                    p.text_muted,
-                ));
-            });
-
-            // L2 SSD/USB Tier
-            theme::subtle_card_frame(p).show(&mut cols[1], |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.set_min_height(tier_h);
-                let l2_bar_col = if l2_pct > 0.85 {
-                    p.amber
-                } else {
-                    p.accent_cyan
-                };
-                ui.horizontal(|ui| {
-                    theme::pill_badge(ui, "L2", p.accent_cyan, p.tint_cyan);
-                    ui.label(theme::bold_text("SSD / USB", 14.0, p.text_primary));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(theme::bold_text(
-                            format!("{} GB", config.l2_size_gb),
-                            13.0,
-                            p.accent_cyan,
-                        ));
-                    });
-                });
-                ui.add_space(12.0);
-                theme::progress_bar(ui, p, l2_pct, l2_bar_col, 9.0);
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(theme::semibold_text(
-                        format!("{:.1}% full", l2_pct * 100.0),
-                        12.5,
-                        p.text_secondary,
-                    ));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(theme::semibold_text(
-                            format!(
-                                "{} / {} blk",
-                                theme::format_count(stats.l2_block_count),
-                                theme::format_count(stats.l2_total_blocks)
-                            ),
-                            12.0,
-                            p.text_muted,
-                        ));
-                    });
-                });
-                ui.add_space(4.0);
-                let l2_desc = if stats.l2_media_kind.is_empty() {
-                    format!("State: {}", stats.l2_state)
-                } else {
-                    format!("{} · {}", stats.l2_media_kind, stats.l2_state)
-                };
-                ui.label(theme::semibold_text(l2_desc, 12.0, p.text_muted));
-            });
-
-            // Backend Volumes Tier (compact title prevents badge collision)
-            theme::subtle_card_frame(p).show(&mut cols[2], |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.set_min_height(tier_h);
-                ui.horizontal(|ui| {
-                    theme::pill_badge(ui, "HDD", p.text_secondary, p.tint_slate);
-                    ui.label(theme::bold_text("Volumes", 14.0, p.text_primary));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        theme::pill_badge(
-                            ui,
-                            &format!("{} active", active_vols),
-                            p.text_secondary,
-                            p.bg_input,
-                        );
-                    });
-                });
-                ui.add_space(10.0);
-                let (wb_txt, wb_col) = if snap.flush_status.write_back_enabled {
-                    ("Write-Back: ON", p.amber)
-                } else {
-                    ("Write-Through", p.text_secondary)
-                };
-                ui.label(theme::bold_text(wb_txt, 13.0, wb_col));
-                ui.add_space(6.0);
-                ui.label(theme::semibold_text(
-                    format!(
-                        "Read: {} us  ·  Write: {} us",
-                        stats.hdd_read_latency_us.round() as u64,
-                        stats.hdd_write_latency_us.round() as u64
-                    ),
-                    12.5,
-                    p.text_secondary,
-                ));
-                ui.add_space(4.0);
-                ui.label(theme::semibold_text(
-                    format!(
-                        "Dirty: {}  ·  Journal: {}",
-                        snap.flush_status.dirty_blocks, snap.flush_status.journal_uncommitted
-                    ),
-                    12.0,
-                    p.text_muted,
-                ));
-            });
-        });
+        ui.spacing_mut().item_spacing.y = 0.0;
+        tier_row(ui, p, "L1", "RAM", p.emerald, p.tint_emerald,
+            &format!("{} MB", config.l1_size_mb),
+            Some((l1_pct, p.emerald, format!("{} / {} blk", theme::format_count(stats.l1_block_count), theme::format_count(stats.l1_total_blocks)))), "", p.text_secondary,
+            &format!("Read latency: {} us", stats.l1_read_latency_us.round() as u64), "", p.text_secondary);
+        ui.separator();
+        tier_row(ui, p, "L2", "SSD / USB", p.accent_cyan, p.tint_cyan,
+            &format!("{} GB", config.l2_size_gb),
+            Some((l2_pct, l2_bar_col, format!("{} / {} blk", theme::format_count(stats.l2_block_count), theme::format_count(stats.l2_total_blocks)))), "", p.text_secondary,
+            &l2_desc, "", p.text_secondary);
+        ui.separator();
+        tier_row(ui, p, "HDD", "Volumes", p.text_secondary, p.tint_slate,
+            &format!("{} active", active_vols), None, wb_txt, wb_col,
+            &format!("Read: {} us · Write: {} us", stats.hdd_read_latency_us.round() as u64, stats.hdd_write_latency_us.round() as u64),
+            &format!("Dirty: {} · Journal: {}", snap.flush_status.dirty_blocks, snap.flush_status.journal_uncommitted), p.text_secondary);
     });
-
-    ui.add_space(16.0);
+    ui.add_space(section_gap);
 
     // Live Telemetry Charts — ui.columns(2) eliminates staircase
-    let chart_card_h = 172.0;
     ui.columns(2, |cols| {
         theme::card_frame(p).show(&mut cols[0], |ui| {
             ui.set_min_width(ui.available_width());
-            ui.set_min_height(chart_card_h);
             ui.horizontal(|ui| {
-                ui.label(theme::bold_text("Hit Rate Trend", 15.0, p.text_primary));
+                ui.label(theme::bold_text("Hit Rate Trend", 13.0, p.text_primary));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(theme::bold_text(
                         format!("{:.1}%", hit_rate),
@@ -752,29 +554,28 @@ fn render_overview(
                     ));
                 });
             });
-            ui.add_space(8.0);
+            ui.add_space(1.0);
             theme::sparkline_chart(
                 ui,
                 p,
                 &app.hit_rate_history,
                 Some(100.0),
                 p.emerald,
-                130.0,
+                chart_height,
                 "%",
             );
         });
 
         theme::card_frame(p).show(&mut cols[1], |ui| {
             ui.set_min_width(ui.available_width());
-            ui.set_min_height(chart_card_h);
             ui.horizontal(|ui| {
-                ui.label(theme::bold_text("Latency Comparison", 15.0, p.text_primary));
+                ui.label(theme::bold_text("Latency Comparison", 13.0, p.text_primary));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     theme::pill_badge(ui, "L1", p.emerald, p.tint_emerald);
                     theme::pill_badge(ui, "HDD", p.amber, p.tint_amber);
                 });
             });
-            ui.add_space(8.0);
+            ui.add_space(1.0);
             theme::dual_sparkline_chart(
                 ui,
                 p,
@@ -782,19 +583,19 @@ fn render_overview(
                 p.amber,
                 &app.l1_lat_history,
                 p.emerald,
-                130.0,
+                chart_height,
                 "us",
             );
         });
     });
 
-    ui.add_space(16.0);
+    ui.add_space(section_gap);
 
     // Detailed Counters Card
     theme::card_frame(p).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.label(theme::bold_text("Detailed Counters", 16.0, p.text_primary));
-        ui.add_space(10.0);
+        ui.label(theme::bold_text("Detailed Counters", 14.0, p.text_primary));
+        ui.add_space(1.0);
         ui.columns(2, |cols| {
             counter_row(
                 &mut cols[0],
@@ -806,7 +607,7 @@ fn render_overview(
             counter_row(
                 &mut cols[0],
                 p,
-                "Driver Reads / Writes",
+                "HDD Misses / Writes",
                 &format!(
                     "{} / {}",
                     stats.driver_total_reads, stats.driver_total_writes
@@ -842,25 +643,83 @@ fn render_overview(
     });
 }
 
+/// A cache tier is a compact four-column row: kind, configured capacity, live usage/mode, telemetry.
+#[allow(clippy::too_many_arguments)]
+fn tier_row(
+    ui: &mut egui::Ui, p: &Palette, badge: &str, label: &str, accent: Color32, tint: Color32,
+    capacity: &str, usage: Option<(f32, Color32, String)>, mode: &str, mode_color: Color32,
+    detail: &str, detail_secondary: &str, detail_color: Color32,
+) {
+    let width = ui.available_width();
+    let (row, response) = ui.allocate_exact_size(Vec2::new(width, 38.0), Sense::hover());
+    let painter = ui.painter();
+    let left = row.left() + 1.0;
+    let first = 130.0;
+    let second = 83.0;
+    let detail_w = (width * 0.34).max(184.0);
+    let detail_left = row.right() - detail_w;
+    let usage_left = left + first + second;
+    let usage_right = detail_left - 12.0;
+    let badge_rect = Rect::from_center_size(Pos2::new(left + 22.0, row.center().y), Vec2::new(44.0, 22.0));
+    theme::paint_pill_badge(ui, badge_rect, badge, accent, tint);
+    painter.text(theme::snap_pos(ui, Pos2::new(left + 51.0, row.center().y)), egui::Align2::LEFT_CENTER,
+        label, theme::bold_font(12.0), p.text_primary);
+    painter.text(theme::snap_pos(ui, Pos2::new(left + first + second - 12.0, row.center().y)),
+        egui::Align2::RIGHT_CENTER, capacity, theme::bold_font(12.0), accent);
+    let usage_center = (usage_left + usage_right) * 0.5;
+    let middle = Rect::from_min_max(Pos2::new(usage_left, row.top()), Pos2::new(usage_right, row.bottom()));
+    let detail_rect = Rect::from_min_max(Pos2::new(detail_left, row.top()), row.right_bottom());
+    if let Some((fraction, fill, blocks)) = usage {
+        let percent = format!("{:.1}% full", fraction * 100.0);
+        let track = Rect::from_min_size(Pos2::new(usage_left, row.top() + 6.0), Vec2::new((usage_right - usage_left).max(1.0), 6.0));
+        let bg = if p.is_dark { p.bg_input } else { p.border_subtle };
+        painter.rect_filled(track, CornerRadius::same(3), bg);
+        if fraction > 0.005 {
+            let filled = Rect::from_min_size(track.min, Vec2::new((track.width() * fraction.clamp(0.0, 1.0)).max(4.0).min(track.width()), track.height()));
+            painter.rect_filled(filled, CornerRadius::same(3), fill);
+        }
+        let middle_painter = painter.with_clip_rect(middle.intersect(ui.clip_rect()));
+        middle_painter.text(theme::snap_pos(ui, Pos2::new(usage_left, row.top() + 25.0)), egui::Align2::LEFT_CENTER,
+            &percent, theme::bold_font(11.0), p.text_secondary);
+        middle_painter.text(theme::snap_pos(ui, Pos2::new(usage_right, row.top() + 25.0)), egui::Align2::RIGHT_CENTER,
+            &blocks, theme::bold_font(11.0), p.text_muted);
+        response.on_hover_text(format!("{} · {} · {} · {} · {}", label, capacity, percent, blocks, detail));
+    } else {
+        let mode_galley = painter.layout_no_wrap(mode.to_string(), theme::bold_font(11.0), mode_color);
+        let mode_rect = Rect::from_center_size(Pos2::new(usage_center, row.center().y), Vec2::new((mode_galley.size().x + 16.0).min(middle.width()), 22.0));
+        theme::paint_pill_badge(ui, mode_rect, mode, mode_color, if mode_color == p.amber { p.tint_amber } else { p.tint_slate });
+        response.on_hover_text(format!("{} · {} · {} · {} · {}", label, capacity, mode, detail, detail_secondary));
+    }
+    let detail_painter = painter.with_clip_rect(detail_rect.intersect(ui.clip_rect()));
+    let y = if detail_secondary.is_empty() { row.center().y } else { row.top() + 12.0 };
+    detail_painter.text(theme::snap_pos(ui, Pos2::new(detail_left, y)), egui::Align2::LEFT_CENTER, detail,
+        theme::bold_font(11.0), detail_color);
+    if !detail_secondary.is_empty() {
+        detail_painter.text(theme::snap_pos(ui, Pos2::new(detail_left, row.top() + 26.0)), egui::Align2::LEFT_CENTER, detail_secondary,
+            theme::bold_font(11.0), p.text_muted);
+    }
+}
+
 fn counter_row(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.label(theme::semibold_text(label, 13.0, p.text_secondary));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                egui::RichText::new(value)
-                    .size(14.0)
-                    .color(p.text_primary)
-                    .monospace(),
-            );
-        });
-    });
-    ui.add_space(4.0);
+    let (row, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 17.0), Sense::hover());
+    let painter = ui.painter();
+    let value_galley = painter.layout_no_wrap(value.to_string(), FontId::monospace(12.0), p.text_primary);
+    let value_width = value_galley.size().x.min(row.width() * 0.55);
+    let label_rect = Rect::from_min_max(row.min, Pos2::new(row.right() - value_width - 8.0, row.bottom()));
+    let value_rect = Rect::from_min_max(Pos2::new(row.right() - value_width, row.top()), row.max);
+    painter.with_clip_rect(label_rect.intersect(ui.clip_rect())).text(
+        theme::snap_pos(ui, Pos2::new(row.left(), row.center().y)), egui::Align2::LEFT_CENTER,
+        label, theme::bold_font(11.0), p.text_secondary);
+    painter.with_clip_rect(value_rect.intersect(ui.clip_rect())).text(
+        theme::snap_pos(ui, Pos2::new(row.right(), row.center().y)), egui::Align2::RIGHT_CENTER,
+        value, FontId::monospace(12.0), p.text_primary);
+    response.on_hover_text(format!("{}: {}", label, value));
 }
 
 fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: &UiSnapshot) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.label(theme::heading_text("Storage & Cache", 26.0, p.text_primary));
+            ui.label(theme::heading_text("Storage & Cache", 22.0, p.text_primary));
             ui.label(theme::semibold_text(
                 "Configure L1 RAM pool, write-back flushing, and L2 SSD/USB backends",
                 13.5,
@@ -874,9 +733,9 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
             }
         });
     });
-    ui.add_space(16.0);
+    ui.add_space(8.0);
 
-    let card_inner_h = 200.0;
+    let card_inner_h = 145.0;
     ui.columns(2, |cols| {
         // L1 Cache Card
         theme::card_frame(p).show(&mut cols[0], |ui| {
@@ -893,14 +752,14 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                     theme::pill_badge(ui, &active_lbl, p.emerald, p.tint_emerald);
                 });
             });
-            ui.add_space(10.0);
+            ui.add_space(5.0);
             ui.horizontal(|ui| {
                 ui.label(theme::semibold_text("Size (MB)", 13.0, p.text_secondary));
                 ui.add(
                     egui::TextEdit::singleline(&mut app.l1_input)
                         .desired_width(110.0)
                         .font(FontId::proportional(14.0))
-                        .margin(Margin::symmetric(12, 6))
+                        .margin(Margin::symmetric(9, 4))
                         .background_color(p.bg_input)
                         .text_color(p.text_primary)
                         .hint_text("512"),
@@ -937,7 +796,7 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                     }
                 }
             });
-            ui.add_space(10.0);
+            ui.add_space(5.0);
             let l1_pct = if snap.stats.l1_total_blocks > 0 {
                 (snap.stats.l1_block_count as f32 / snap.stats.l1_total_blocks as f32).min(1.0)
             } else {
@@ -983,7 +842,7 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                 12.5,
                 p.text_secondary,
             ));
-            ui.add_space(10.0);
+            ui.add_space(5.0);
             ui.horizontal_wrapped(|ui| {
                 kv_chip(
                     ui,
@@ -1007,7 +866,7 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                     p.text_secondary,
                 );
             });
-            ui.add_space(12.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(
@@ -1022,7 +881,7 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
         });
     });
 
-    ui.add_space(16.0);
+    ui.add_space(8.0);
 
     // Full-Width L2 Cache Card
     theme::card_frame(p).show(ui, |ui| {
@@ -1050,7 +909,7 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
             });
         });
 
-        ui.add_space(12.0);
+        ui.add_space(6.0);
 
         // Live smart rebalancer progress indicator (shown while promoting / re-striping)
         if snap.rebalance.active {
@@ -1079,7 +938,7 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                 ui.add_space(4.0);
                 theme::progress_bar(ui, p, frac, p.accent_cyan, 6.0);
             });
-            ui.add_space(10.0);
+            ui.add_space(5.0);
         }
 
         // Per-backend heterogeneous L2 topology list (speed, latency, role, share %, actions)
@@ -1248,7 +1107,7 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                 egui::TextEdit::singleline(&mut app.l2_input)
                     .desired_width(105.0)
                     .font(FontId::proportional(14.0))
-                    .margin(Margin::symmetric(12, 6))
+                    .margin(Margin::symmetric(9, 4))
                     .background_color(p.bg_input)
                     .text_color(p.text_primary)
                     .hint_text("20"),
@@ -1476,7 +1335,7 @@ fn kv_chip(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, value_col: 
 fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: &UiSnapshot) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.label(theme::heading_text("Volumes", 26.0, p.text_primary));
+            ui.label(theme::heading_text("Volumes", 22.0, p.text_primary));
             ui.label(theme::semibold_text(
                 "Select which disk volumes are accelerated by Nova Cache",
                 13.5,
@@ -1490,7 +1349,7 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
             }
         });
     });
-    ui.add_space(16.0);
+    ui.add_space(8.0);
 
     theme::card_frame(p).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
@@ -1503,7 +1362,7 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                 p.tint_cyan,
             );
         });
-        ui.add_space(12.0);
+        ui.add_space(6.0);
 
         if snap.volumes.is_empty() {
             theme::subtle_card_frame(p).show(ui, |ui| {
@@ -1639,12 +1498,12 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
         }
     });
 
-    ui.add_space(16.0);
+    ui.add_space(8.0);
 
     theme::card_frame(p).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.label(theme::bold_text("Available System Drives", 16.0, p.text_primary));
-        ui.add_space(12.0);
+        ui.add_space(6.0);
 
         let configured: Vec<String> = snap
             .volumes
@@ -1723,7 +1582,7 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
         }
     });
 
-    ui.add_space(12.0);
+    ui.add_space(6.0);
     theme::warning_card_frame(p, p.accent_cyan).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.label(theme::semibold_text(
@@ -1742,7 +1601,7 @@ fn render_diagnostics(
 ) {
     ui.label(theme::heading_text(
         "Diagnostics & Benchmarks",
-        26.0,
+        22.0,
         p.text_primary,
     ));
     ui.label(theme::semibold_text(
@@ -1750,10 +1609,10 @@ fn render_diagnostics(
         13.5,
         p.text_secondary,
     ));
-    ui.add_space(16.0);
+    ui.add_space(8.0);
 
     let running = app.bench_rx.is_some();
-    let diag_h = 122.0;
+    let diag_h = 98.0;
 
     ui.columns(2, |cols| {
         theme::card_frame(p).show(&mut cols[0], |ui| {
@@ -1766,7 +1625,7 @@ fn render_diagnostics(
                 13.0,
                 p.text_secondary,
             ));
-            ui.add_space(12.0);
+            ui.add_space(6.0);
             let btn_label = if running && app.test_mode == TestMode::Performance {
                 "Checking Drives..."
             } else {
@@ -1790,7 +1649,7 @@ fn render_diagnostics(
                 13.0,
                 p.text_secondary,
             ));
-            ui.add_space(12.0);
+            ui.add_space(6.0);
             let btn_label = if running && app.test_mode == TestMode::Benchmark {
                 "Benchmark Running..."
             } else {
@@ -1805,7 +1664,7 @@ fn render_diagnostics(
         });
     });
 
-    ui.add_space(16.0);
+    ui.add_space(8.0);
 
     theme::card_frame(p).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
@@ -1831,14 +1690,14 @@ fn render_diagnostics(
                 }
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(5.0);
 
         theme::terminal_frame(p).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.set_min_height(260.0);
+            ui.set_min_height(210.0);
             if app.bench_output.is_empty() {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(100.0);
+                    ui.add_space(75.0);
                     ui.label(theme::semibold_text(
                         "Select 'Check All Drives' or 'Benchmark L2 Speed' above to start.",
                         13.5,
@@ -1881,11 +1740,8 @@ fn render_diagnostics(
         });
     });
 
-    ui.add_space(16.0);
-    render_system_driver_mode_card(app, ui, p);
-
     if !app.corrupted_drives.is_empty() {
-        ui.add_space(16.0);
+        ui.add_space(8.0);
         theme::warning_card_frame(p, p.coral).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             let list = app
@@ -1991,7 +1847,7 @@ fn render_test_mode_banner(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palett
         });
 
         if app.confirm_test_mode_action == Some(TestModeAction::EnableAndReboot) {
-            ui.add_space(10.0);
+            ui.add_space(5.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(theme::semibold_text(
@@ -2031,7 +1887,16 @@ fn render_test_mode_banner(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palett
     });
 }
 
-fn render_system_driver_mode_card(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette) {
+fn render_system_driver_mode_card(
+    app: &mut NovaCacheApp,
+    ui: &mut egui::Ui,
+    p: &Palette,
+    snap: &UiSnapshot,
+) {
+    if !snap.connected && app.confirm_test_mode_action == Some(TestModeAction::StopService) {
+        app.confirm_test_mode_action = None;
+    }
+
     theme::card_frame(p).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -2042,10 +1907,17 @@ fn render_system_driver_mode_card(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: 
                 }
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(5.0);
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
+            let (svc_txt, svc_col) = if snap.connected {
+                ("Running", p.emerald)
+            } else {
+                ("Stopped", p.coral)
+            };
+            kv_chip(ui, p, "Service", svc_txt, svc_col);
+
             let (tm_txt, tm_col) = if app.system_mode.test_mode {
                 ("Active (Persistent)", p.emerald)
             } else {
@@ -2068,16 +1940,27 @@ fn render_system_driver_mode_card(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: 
             kv_chip(ui, p, "Managed by Nova Cache", mg_txt, p.text_secondary);
         });
 
-        ui.add_space(12.0);
+        ui.add_space(6.0);
         ui.label(theme::semibold_text(
             "Windows stores Test Mode permanently in BCD until disabled here or uninstalled via Uninstall-NovaCache.cmd.",
             12.5,
             p.text_muted,
         ));
-        ui.add_space(10.0);
+        ui.add_space(5.0);
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
+            if snap.connected {
+                if ui
+                    .add(theme::danger_outline_button_enabled(p, "Stop Service", true))
+                    .clicked()
+                {
+                    app.confirm_test_mode_action = Some(TestModeAction::StopService);
+                }
+            } else if ui.add(theme::primary_button(p, "Start Service")).clicked() {
+                let _ = app.command_tx.send(IpcCommand::RetryLaunchService);
+                app.show_toast("Requesting service startup (UAC)...", false);
+            }
             if !app.system_mode.test_mode {
                 if ui
                     .add_enabled(
@@ -2113,8 +1996,32 @@ fn render_system_driver_mode_card(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: 
         });
 
         match app.confirm_test_mode_action {
+            Some(TestModeAction::StopService) => {
+                ui.add_space(5.0);
+                theme::warning_card_frame(p, p.amber).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(theme::semibold_text(
+                        "Stop the Nova Cache background service? Dirty write-back blocks will be flushed and checkpoints saved; caching pauses until started again. (Closing the GUI window alone leaves the service running.)",
+                        13.0,
+                        p.text_primary,
+                    ));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(theme::danger_button(p, "Confirm Stop Service"))
+                            .clicked()
+                        {
+                            let _ = app.command_tx.send(IpcCommand::Shutdown);
+                            app.confirm_test_mode_action = None;
+                        }
+                        if ui.add(theme::secondary_button(p, "Cancel")).clicked() {
+                            app.confirm_test_mode_action = None;
+                        }
+                    });
+                });
+            }
             Some(TestModeAction::DisableAndReboot) => {
-                ui.add_space(10.0);
+                ui.add_space(5.0);
                 theme::warning_card_frame(p, p.amber).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(theme::semibold_text(
@@ -2151,7 +2058,7 @@ fn render_system_driver_mode_card(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: 
                 });
             }
             Some(TestModeAction::Uninstall) => {
-                ui.add_space(10.0);
+                ui.add_space(5.0);
                 theme::warning_card_frame(p, p.coral).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(theme::semibold_text(
@@ -2175,7 +2082,7 @@ fn render_system_driver_mode_card(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: 
                 });
             }
             Some(TestModeAction::EnableAndReboot) => {
-                ui.add_space(10.0);
+                ui.add_space(5.0);
                 theme::warning_card_frame(p, p.amber).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(theme::semibold_text(
@@ -2214,4 +2121,98 @@ fn render_system_driver_mode_card(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: 
             None => {}
         }
     });
+}
+
+fn render_settings(
+    app: &mut NovaCacheApp,
+    ui: &mut egui::Ui,
+    p: &Palette,
+    snap: &UiSnapshot,
+) {
+    ui.label(theme::heading_text("Settings", 22.0, p.text_primary));
+    ui.label(theme::semibold_text(
+        "Startup behavior, appearance, and Windows kernel driver mode",
+        13.5,
+        p.text_secondary,
+    ));
+    ui.add_space(10.0);
+
+    theme::card_frame(p).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(theme::bold_text("Startup & Appearance", 16.0, p.text_primary));
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(theme::semibold_text(
+                        "Launch Nova Cache on Windows startup",
+                        14.0,
+                        p.text_primary,
+                    ));
+                    if app.startup_enabled {
+                        theme::pill_badge(ui, "Enabled", p.emerald, p.tint_emerald);
+                    } else {
+                        theme::pill_badge(ui, "Disabled", p.text_secondary, p.tint_slate);
+                    }
+                });
+                ui.add_space(2.0);
+                ui.label(theme::semibold_text(
+                    "Creates or removes Nova Cache.lnk in your Windows Startup folder (zero background telemetry).",
+                    12.5,
+                    p.text_muted,
+                ));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let target_state = !app.startup_enabled;
+                let btn = if app.startup_enabled {
+                    theme::secondary_button(p, "Disable Auto-Start")
+                } else {
+                    theme::primary_button(p, "Enable Auto-Start")
+                };
+                if ui.add(btn).clicked() {
+                    match crate::system_mode::set_startup_shortcut_enabled(target_state) {
+                        Ok(()) => {
+                            app.startup_enabled = target_state;
+                            if target_state {
+                                app.show_toast(
+                                    "Added Nova Cache.lnk to Windows Startup folder.",
+                                    false,
+                                );
+                            } else {
+                                app.show_toast(
+                                    "Removed Nova Cache.lnk from Windows Startup folder.",
+                                    false,
+                                );
+                            }
+                        }
+                        Err(e) => app.show_toast(e, true),
+                    }
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(theme::semibold_text("Color Theme", 14.0, p.text_primary));
+                ui.add_space(2.0);
+                ui.label(theme::semibold_text(
+                    "Switch between Light, System default, and Dark interface themes.",
+                    12.5,
+                    p.text_muted,
+                ));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let _ = theme::theme_switcher(ui, p, &mut app.theme_mode);
+            });
+        });
+    });
+
+    ui.add_space(8.0);
+    render_system_driver_mode_card(app, ui, p, snap);
 }

@@ -41,6 +41,7 @@ pub struct BackendMetrics {
     pub total_slots: usize,
     pub online: bool,
     pub draining: bool,
+    pub removable: bool,
 }
 
 impl BackendMetrics {
@@ -53,7 +54,7 @@ impl BackendMetrics {
             250.0
         };
         let eff = if self.live_read_latency_us > 0.0 {
-            0.7 * base + 0.3 * self.live_read_latency_us
+            0.8 * base + 0.2 * self.live_read_latency_us
         } else {
             base
         };
@@ -186,12 +187,18 @@ pub fn compute_placement_plan(
             .then_with(|| a.backend_id.cmp(&b.backend_id))
     });
 
+    let any_fixed = active.iter().any(|m| !m.removable);
+
     let mut hot_group: Vec<&BackendMetrics> = Vec::new();
     let mut overflow_group: Vec<&BackendMetrics> = Vec::new();
     let mut current_makespan = f64::INFINITY;
     let mut current_counts: Vec<usize> = Vec::new();
 
     for cand in active {
+        if any_fixed && cand.removable {
+            overflow_group.push(cand);
+            continue;
+        }
         if hot_group.is_empty() {
             let (ms, counts) = solve_water_filling(&[cand], n_chunks);
             hot_group.push(cand);
@@ -422,6 +429,7 @@ mod tests {
             total_slots: 1000,
             online: true,
             draining: false,
+            removable: false,
         }
     }
 
@@ -539,5 +547,35 @@ mod tests {
         assert_eq!(plan.best_warm_overflow_backend(6_800.0, |id| id != 1), None);
         // Against a fast 0.5 ms backing drive -> USB 3.0 is rejected
         assert_eq!(plan.best_warm_overflow_backend(500.0, |_| true), None);
+    }
+
+    #[test]
+    fn test_removable_never_joins_hot_stripe_when_fixed_online() {
+        let mut h = mk(0, 460.0, 257.0);
+        h.live_read_latency_us = 6_000.0;
+        let mut i = mk(3, 323.0, 429.0);
+        i.live_read_latency_us = 8_000.0;
+        let mut g = mk(1, 101.0, 1257.0);
+        g.removable = true;
+
+        let plan = compute_placement_plan(&[h, i, g], 16);
+        assert_eq!(plan.role_of(0), BackendTierRole::HotStripe);
+        assert_eq!(plan.role_of(3), BackendTierRole::HotStripe);
+        assert_eq!(plan.role_of(1), BackendTierRole::ColdOverflow);
+        assert_eq!(plan.weight_of(1).unwrap().share_pct, 0.0);
+    }
+
+    #[test]
+    fn test_removable_only_pool_still_stripes() {
+        let mut g = mk(1, 100.0, 1200.0);
+        g.removable = true;
+        let mut f = mk(2, 34.0, 2400.0);
+        f.removable = true;
+
+        let plan = compute_placement_plan(&[g, f], 16);
+        assert_eq!(plan.role_of(1), BackendTierRole::HotStripe);
+        assert_eq!(plan.role_of(2), BackendTierRole::HotStripe);
+        assert!(plan.weight_of(1).unwrap().share_pct > 0.0);
+        assert!(plan.weight_of(2).unwrap().share_pct > 0.0);
     }
 }

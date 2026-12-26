@@ -15,9 +15,17 @@ pub struct L2WriteJob {
     pub is_sequential: bool,
     pub initial_score: u32,
     pub retried: bool,
+    pub expected_block_gen: u64,
+    pub expected_file_gen: u64,
 }
 
 fn ensure_l1_backup(state: &Arc<crate::orchestrator::ServiceStateShared>, job: &L2WriteJob) {
+    let _cg = state.coherency_lock(job.block_id);
+    if state.snapshot_gen(job.block_id, job.volume_id, job.file_object as u64)
+        != (job.expected_block_gen, job.expected_file_gen)
+    {
+        return;
+    }
     let _ = state.shared_ring.read().insert_l1_cache(
         job.volume_id,
         job.offset,
@@ -31,11 +39,15 @@ fn process_job(
     state: &Arc<crate::orchestrator::ServiceStateShared>,
     is_drain: bool,
 ) {
-    // Single-owner cancellation check: if the block was overwritten/invalidated while queued,
-    // l2_writer owns this slot and reclaims it exactly once (no double-free).
-    if state.cancelled_l2_writes.remove(&job.block_id).is_some()
+    // Single-owner cancellation & generation check: if the block was overwritten/invalidated
+    // while queued, l2_writer owns this slot and reclaims it exactly once (no double-free).
+    let gen_ok = state.snapshot_gen(job.block_id, job.volume_id, job.file_object as u64)
+        == (job.expected_block_gen, job.expected_file_gen);
+    if !gen_ok
+        || state.cancelled_l2_writes.remove(&job.block_id).is_some()
         || !state.block_metadata_map.contains_key(&job.block_id)
     {
+        state.cancelled_l2_writes.remove(&job.block_id);
         state.l2_comp_len_map.remove(&job.block_id);
         state.l2_pool.read().free(&job.slot);
         state.l2_priority.clear_slot_on(job.slot.backend, job.slot.slot);
@@ -139,73 +151,82 @@ fn process_job(
                         .or_insert(1);
                 }
             }
-            let still_valid = state.cancelled_l2_writes.remove(&job.block_id).is_none()
-                && state.block_metadata_map.contains_key(&job.block_id);
-            if still_valid {
-                state
-                    .stats
-                    .l2_block_count
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if did_comp && slot.comp_len > 0 {
-                    state.l2_comp_len_map.insert(job.block_id, slot.comp_len);
-                    let saved = (job.data.len() as u64)
-                        .saturating_sub((slot.comp_len as u64 + 4095) & !4095);
+            let still_valid = {
+                let _cg = state.coherency_lock(job.block_id);
+                let gen_match =
+                    state.snapshot_gen(job.block_id, job.volume_id, job.file_object as u64)
+                        == (job.expected_block_gen, job.expected_file_gen);
+                let cancelled = state.cancelled_l2_writes.remove(&job.block_id).is_some();
+                let meta_ok = state.block_metadata_map.contains_key(&job.block_id);
+                if gen_match && !cancelled && meta_ok {
                     state
                         .stats
-                        .l2_compressed_blocks
+                        .l2_block_count
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    state
-                        .stats
-                        .l2_bytes_saved
-                        .fetch_add(saved, std::sync::atomic::Ordering::Relaxed);
-                } else {
-                    state.l2_comp_len_map.remove(&job.block_id);
-                }
+                    if did_comp && slot.comp_len > 0 {
+                        state.l2_comp_len_map.insert(job.block_id, slot.comp_len);
+                        let saved = (job.data.len() as u64)
+                            .saturating_sub((slot.comp_len as u64 + 4095) & !4095);
+                        state
+                            .stats
+                            .l2_compressed_blocks
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        state
+                            .stats
+                            .l2_bytes_saved
+                            .fetch_add(saved, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        state.l2_comp_len_map.remove(&job.block_id);
+                    }
 
-                if let Some(wal) = state.l2_meta_wals.get(&backend_id).map(|v| v.value().clone()) {
-                    let _ = wal.append_put(
+                    if let Some(wal) = state.l2_meta_wals.get(&backend_id).map(|v| v.value().clone()) {
+                        let _ = wal.append_put(
+                            slot.slot,
+                            slot.comp_len,
+                            job.volume_id,
+                            job.block_id,
+                            job.offset,
+                            job.file_object as u64,
+                            data_crc,
+                            slot.valid_len,
+                        );
+                    }
+
+                    state.register_l2_resident(
+                        job.block_id,
+                        crate::orchestrator::L2ResidentEntry {
+                            slot: slot.clone(),
+                            volume_id: job.volume_id,
+                            offset: job.offset,
+                            file_object: job.file_object as u64,
+                        },
+                    );
+                    state.l2_priority.insert_baleen_vol_on(
+                        slot.backend,
+                        slot.slot,
+                        job.block_id,
+                        job.volume_id,
+                        job.file_object as u64,
+                        job.initial_score,
+                        job.is_sequential,
+                    );
+                    state.shared_ring.read().insert_l2_cache_entry_with_len(
+                        job.volume_id,
+                        job.offset,
+                        job.file_object,
+                        backend_id,
                         slot.slot,
                         slot.comp_len,
-                        job.volume_id,
-                        job.block_id,
-                        job.offset,
-                        job.file_object as u64,
-                        data_crc,
                         slot.valid_len,
+                        true,
                     );
+                    true
+                } else {
+                    false
                 }
-
-                state.register_l2_resident(
-                    job.block_id,
-                    crate::orchestrator::L2ResidentEntry {
-                        slot: slot.clone(),
-                        volume_id: job.volume_id,
-                        offset: job.offset,
-                        file_object: job.file_object as u64,
-                    },
-                );
-                state.l2_priority.insert_baleen_vol_on(
-                    slot.backend,
-                    slot.slot,
-                    job.block_id,
-                    job.volume_id,
-                    job.file_object as u64,
-                    job.initial_score,
-                    job.is_sequential,
-                );
-                state.shared_ring.read().insert_l2_cache_entry_with_len(
-                    job.volume_id,
-                    job.offset,
-                    job.file_object,
-                    backend_id,
-                    slot.slot,
-                    slot.comp_len,
-                    slot.valid_len,
-                    true,
-                );
-            } else {
-                // Block was invalidated while async L2 write was in flight — reclaim slot
-                state.remove_l2_resident(job.block_id);
+            };
+            if !still_valid {
+                // Block was invalidated/overwritten while async L2 write was in flight — reclaim slot without publishing.
                 state.l2_comp_len_map.remove(&job.block_id);
                 state.l2_pool.read().free(&slot);
                 state.l2_priority.clear_slot_on(slot.backend, slot.slot);

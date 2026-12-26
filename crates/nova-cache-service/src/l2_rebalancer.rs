@@ -37,6 +37,10 @@ pub struct RebalanceProgress {
     pub reason: String,
 }
 
+fn should_restripe_hot_tier(trigger: &RebalanceTrigger) -> bool {
+    matches!(trigger, RebalanceTrigger::TopologyChanged(_))
+}
+
 pub fn start_l2_rebalancer(
     rx: crossbeam::channel::Receiver<RebalanceTrigger>,
     state: Arc<ServiceStateShared>,
@@ -50,11 +54,12 @@ pub fn start_l2_rebalancer(
             while !state.shutdown_requested.load(Ordering::Relaxed) {
                 match rx.recv_timeout(Duration::from_millis(750)) {
                     Ok(trigger) => {
+                        let is_topology_change = should_restripe_hot_tier(&trigger);
                         let reason = match trigger {
                             RebalanceTrigger::TopologyChanged(r) => r,
                             RebalanceTrigger::PeriodicCheck => "periodic optimization".to_string(),
                         };
-                        run_rebalance_pass(&state, &reason);
+                        run_rebalance_pass(&state, &reason, is_topology_change);
                     }
                     Err(crossbeam::channel::RecvTimeoutError::Timeout) => {}
                     Err(crossbeam::channel::RecvTimeoutError::Disconnected) => break,
@@ -65,7 +70,7 @@ pub fn start_l2_rebalancer(
         .expect("Failed to spawn L2 rebalancer thread")
 }
 
-fn run_rebalance_pass(state: &Arc<ServiceStateShared>, reason: &str) {
+fn run_rebalance_pass(state: &Arc<ServiceStateShared>, reason: &str, is_topology_change: bool) {
     let (plan, block_size, online_ids) = {
         let pool = state.l2_pool.read();
         let online = pool.online_backend_ids();
@@ -153,6 +158,10 @@ fn run_rebalance_pass(state: &Arc<ServiceStateShared>, reason: &str) {
             let promote_ok = if slow_role == BackendTierRole::ColdOverflow {
                 // Hysteresis: only promote from ColdOverflow when HotStripe is < 80% full.
                 fastest_util_pct < 80
+            } else if !is_topology_change {
+                // Periodic passes only promote ColdOverflow -> HotStripe so steady-state
+                // ticks never fight LatencyCritical placement during gameplay.
+                false
             } else {
                 plan.role_of(fastest_id) == BackendTierRole::HotStripe && fastest_free > 64
             };
@@ -199,8 +208,8 @@ fn run_rebalance_pass(state: &Arc<ServiceStateShared>, reason: &str) {
         }
     }
 
-    // Pass 2: Weighted multi-device re-striping across HotStripe backends
-    if plan.hot_order.len() >= 2 {
+    // Pass 2: Weighted multi-device re-striping across HotStripe backends (topology changes only)
+    if is_topology_change && plan.hot_order.len() >= 2 {
         let mut stripe_budget = 512usize;
         for &src_id in &plan.hot_order {
             if stripe_budget == 0 {
@@ -296,6 +305,10 @@ fn run_rebalance_pass(state: &Arc<ServiceStateShared>, reason: &str) {
             continue;
         };
 
+        if state.paused_volume_usn.contains_key(&meta.volume_id) {
+            continue;
+        }
+
         let comp_len = state
             .l2_comp_len_map
             .get(&block_id)
@@ -312,6 +325,10 @@ fn run_rebalance_pass(state: &Arc<ServiceStateShared>, reason: &str) {
             comp_len,
             valid_len,
         };
+
+        // Snapshot per-block & per-file write generations BEFORE reading src_slot
+        let (expected_bg, expected_fg) =
+            state.snapshot_gen(block_id, meta.volume_id, meta.file_object);
 
         // Step 1: Read raw payload from source (zero recompression)
         let mut payload = Vec::new();
@@ -350,70 +367,95 @@ fn run_rebalance_pass(state: &Arc<ServiceStateShared>, reason: &str) {
         }
 
         let data_crc = crc32_ieee(&pinned);
-        if let Some(wal) = state.l2_meta_wals.get(&dst_id).map(|v| v.value().clone()) {
-            let _ = wal.append_put(
-                dst_slot.slot,
-                dst_slot.comp_len,
-                meta.volume_id,
-                block_id,
-                meta.offset,
-                meta.file_object,
-                data_crc,
-                dst_slot.valid_len,
-            );
-        }
 
-        // Step 3: Atomically swap metadata, l2_index_map & kernel L2 directory entry to target
-        state.register_l2_resident(
-            block_id,
-            crate::orchestrator::L2ResidentEntry {
-                slot: dst_slot.clone(),
-                volume_id: meta.volume_id,
-                offset: meta.offset,
-                file_object: meta.file_object,
-            },
-        );
-        let arc = state.arc_cache.read().clone();
-        if let Some(existing) = arc.get(&block_id) {
-            let new_slot_loc = match existing.slot {
-                SlotLocation::Ssd(_) => SlotLocation::Ssd(dst_slot.clone()),
-                SlotLocation::Pool(p) => SlotLocation::Pool(p),
-            };
-            let _ = arc.insert(
-                block_id,
-                CachedBlockData {
-                    size: existing.size,
-                    slot: new_slot_loc,
-                    l2_persistent: Some(dst_slot.clone()),
-                },
-            );
-        }
-        state.l2_priority.insert_baleen_vol_on(
-            dst_id as u32,
-            dst_slot.slot,
-            block_id,
-            meta.volume_id,
-            file_id,
-            target_score,
-            false,
-        );
-        state.l2_priority.clear_slot_on(src_id as u32, src_slot_id);
-        state.shared_ring.read().insert_l2_cache_entry_with_len(
-            meta.volume_id,
-            meta.offset,
-            meta.file_object as usize,
-            dst_id,
-            dst_slot.slot,
-            comp_len,
-            dst_slot.valid_len,
-            true,
-        );
+        // Step 3: Under coherency lock, verify no write/invalidation/replacement occurred
+        // mid-move before publishing dst_slot or freeing src_slot.
+        let committed = {
+            let _cg = state.coherency_lock(block_id);
+            let gen_ok = state.snapshot_gen(block_id, meta.volume_id, meta.file_object)
+                == (expected_bg, expected_fg);
+            let src_still_owner = state
+                .l2_index_map
+                .get(&block_id)
+                .map(|e| (e.slot.backend as u8, e.slot.slot))
+                == Some((src_id, src_slot_id));
+            let busy = state.pending_l2_writes.contains(&block_id)
+                || state.dirty_blocks.lock().contains_key(&block_id);
+            if !gen_ok || !src_still_owner || busy {
+                false
+            } else {
+                if let Some(wal) = state.l2_meta_wals.get(&dst_id).map(|v| v.value().clone()) {
+                    let _ = wal.append_put(
+                        dst_slot.slot,
+                        dst_slot.comp_len,
+                        meta.volume_id,
+                        block_id,
+                        meta.offset,
+                        meta.file_object,
+                        data_crc,
+                        dst_slot.valid_len,
+                    );
+                }
 
-        // Step 4: WAL Delete BEFORE freeing source slot so slot can never be reallocated first
-        if let Some(wal) = state.l2_meta_wals.get(&src_id).map(|v| v.value().clone()) {
-            let _ = wal.append_delete(src_slot_id, block_id);
+                state.register_l2_resident(
+                    block_id,
+                    crate::orchestrator::L2ResidentEntry {
+                        slot: dst_slot.clone(),
+                        volume_id: meta.volume_id,
+                        offset: meta.offset,
+                        file_object: meta.file_object,
+                    },
+                );
+                let arc = state.arc_cache.read().clone();
+                if let Some(existing) = arc.get(&block_id) {
+                    let new_slot_loc = match existing.slot {
+                        SlotLocation::Ssd(_) => SlotLocation::Ssd(dst_slot.clone()),
+                        SlotLocation::Pool(p) => SlotLocation::Pool(p),
+                    };
+                    let _ = arc.insert(
+                        block_id,
+                        CachedBlockData {
+                            size: existing.size,
+                            slot: new_slot_loc,
+                            l2_persistent: Some(dst_slot.clone()),
+                        },
+                    );
+                }
+                state.l2_priority.insert_baleen_vol_on(
+                    dst_id as u32,
+                    dst_slot.slot,
+                    block_id,
+                    meta.volume_id,
+                    file_id,
+                    target_score,
+                    false,
+                );
+                state.l2_priority.clear_slot_on(src_id as u32, src_slot_id);
+                state.shared_ring.read().insert_l2_cache_entry_with_len(
+                    meta.volume_id,
+                    meta.offset,
+                    meta.file_object as usize,
+                    dst_id,
+                    dst_slot.slot,
+                    comp_len,
+                    dst_slot.valid_len,
+                    true,
+                );
+
+                // WAL Delete BEFORE freeing source slot so slot can never be reallocated first
+                if let Some(wal) = state.l2_meta_wals.get(&src_id).map(|v| v.value().clone()) {
+                    let _ = wal.append_delete(src_slot_id, block_id);
+                }
+                state.l2_pool.read().free(&src_slot);
+                true
+            }
+        };
+
+        if !committed {
+            state.l2_pool.read().free(&dst_slot);
+            state.inflight_l2_blocks.remove(&block_id);
+            continue;
         }
-        state.l2_pool.read().free(&src_slot);
         state.inflight_l2_blocks.remove(&block_id);
 
         moved += 1;
@@ -433,5 +475,18 @@ fn run_rebalance_pass(state: &Arc<ServiceStateShared>, reason: &str) {
         info!("L2 rebalancer pass ({}) complete: moved {} blocks", reason, moved);
     } else {
         debug!("L2 rebalancer pass ({}): 0 blocks moved", reason);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_periodic_check_skips_hot_stripe_restripe_flag() {
+        assert!(!should_restripe_hot_tier(&RebalanceTrigger::PeriodicCheck));
+        assert!(should_restripe_hot_tier(&RebalanceTrigger::TopologyChanged(
+            "hot-add".to_string()
+        )));
     }
 }

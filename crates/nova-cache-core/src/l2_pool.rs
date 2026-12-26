@@ -69,6 +69,7 @@ pub struct L2Backend {
     pub seq_write_mbps: f64,
     pub rand_read_latency_us: f64,
     live_read_latency_us: AtomicU64,
+    removable: AtomicBool,
     draining: AtomicBool,
 }
 
@@ -93,12 +94,12 @@ impl L2Backend {
     }
 
     fn record_read_latency(&self, elapsed_us: u64) {
-        let sample = elapsed_us.clamp(1, 500_000);
+        let sample = elapsed_us.clamp(1, 100_000);
         let prev = self.live_read_latency_us.load(Ordering::Relaxed);
         let next = if prev == 0 {
             sample
         } else {
-            ((prev as u128 * 7 + sample as u128) / 8) as u64
+            ((prev as u128 * 15 + sample as u128) / 16) as u64
         };
         self.live_read_latency_us.store(next, Ordering::Relaxed);
     }
@@ -114,6 +115,7 @@ impl L2Backend {
             total_slots: self.tier.total_slots(),
             online: self.tier.is_healthy(),
             draining: self.is_draining(),
+            removable: self.removable.load(Ordering::Relaxed),
         }
     }
 }
@@ -391,6 +393,7 @@ impl L2Pool {
             seq_write_mbps: bench.seq_write_mbps,
             rand_read_latency_us: bench.rand_read_latency_us,
             live_read_latency_us: AtomicU64::new(0),
+            removable: AtomicBool::new(false),
             draining: AtomicBool::new(false),
         });
         self.recompute_plan();
@@ -457,8 +460,15 @@ impl L2Pool {
         }
     }
 
+    pub fn set_backend_removable(&mut self, id: u8, removable: bool) {
+        if let Some(Some(b)) = self.backends.get(id as usize) {
+            b.removable.store(removable, Ordering::Relaxed);
+            self.recompute_plan();
+        }
+    }
+
     /// Decay live latencies and recompute the placement plan.
-    /// Returns `true` if any backend changed tier role or shifted stripe share by >= 5%.
+    /// Returns `true` if any backend changed tier role or shifted stripe share by >= 12%.
     pub fn refresh_placement_plan(&mut self) -> bool {
         self.decay_live_latencies();
         let prev: Vec<(u8, crate::l2_placement::BackendTierRole, f64)> = self
@@ -474,7 +484,7 @@ impl L2Pool {
         for w in &self.plan.weights {
             match prev.iter().find(|&&(id, _, _)| id == w.backend_id) {
                 Some(&(_, old_role, old_share)) => {
-                    if old_role != w.role || (old_share - w.share_pct).abs() >= 5.0 {
+                    if old_role != w.role || (old_share - w.share_pct).abs() >= 12.0 {
                         return true;
                     }
                 }
@@ -1113,6 +1123,56 @@ mod tests {
             }
         }
         assert!(recovered, "backend 1 should recover to HotStripe after decay");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_set_backend_removable_excludes_usb_from_hot_stripe() {
+        use crate::l2_placement::BackendTierRole;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nova_l2_rem_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p0 = dir.join("ssd0.dat");
+        let p1 = dir.join("usb1.dat");
+        let bs = 65_536usize;
+        let b0 = Some(DeviceBench {
+            seq_read_mbps: 450.0,
+            seq_write_mbps: 400.0,
+            rand_read_latency_us: 250.0,
+        });
+        let b1 = Some(DeviceBench {
+            seq_read_mbps: 100.0,
+            seq_write_mbps: 60.0,
+            rand_read_latency_us: 1250.0,
+        });
+        let mut pool = L2Pool::new_from_specs_with_bench(
+            &[
+                (0, 1, p0, (bs * 4) as u64, b0),
+                (1, 2, p1, (bs * 4) as u64, b1),
+            ],
+            bs,
+        )
+        .unwrap();
+        pool.set_backend_removable(1, true);
+        assert_eq!(pool.placement_plan().role_of(0), BackendTierRole::HotStripe);
+        assert_eq!(pool.placement_plan().role_of(1), BackendTierRole::ColdOverflow);
+
+        // Even with a 6 ms live latency spike on fixed SSD 0, removable USB 1 must stay ColdOverflow.
+        pool.backends[0]
+            .as_ref()
+            .unwrap()
+            .live_read_latency_us
+            .store(6_000, Ordering::Relaxed);
+        pool.refresh_placement_plan();
+        assert_eq!(pool.placement_plan().role_of(0), BackendTierRole::HotStripe);
+        assert_eq!(pool.placement_plan().role_of(1), BackendTierRole::ColdOverflow);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -171,3 +171,113 @@ pub fn request_disable_test_mode(reboot: bool) -> Result<(), String> {
 pub fn request_uninstall() -> Result<(), String> {
     launch_service_admin_args("--uninstall")
 }
+
+pub fn startup_shortcut_path() -> Option<std::path::PathBuf> {
+    let appdata = std::env::var_os("APPDATA")?;
+    Some(
+        std::path::PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Startup")
+            .join("Nova Cache.lnk"),
+    )
+}
+
+pub fn is_startup_shortcut_enabled() -> bool {
+    startup_shortcut_path().map(|p| p.exists()).unwrap_or(false)
+}
+
+fn ps_quote(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+pub fn set_startup_shortcut_at(
+    lnk_path: &std::path::Path,
+    target_exe: &std::path::Path,
+    work_dir: &std::path::Path,
+    enable: bool,
+) -> Result<(), String> {
+    if !enable {
+        if lnk_path.exists() {
+            std::fs::remove_file(lnk_path)
+                .map_err(|e| format!("Failed to remove startup shortcut: {}", e))?;
+        }
+        return Ok(());
+    }
+
+    if let Some(parent) = lnk_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create Startup folder: {}", e))?;
+    }
+
+    let lnk = ps_quote(&lnk_path.to_string_lossy().replace("\\\\?\\", ""));
+    let tgt = ps_quote(&target_exe.to_string_lossy().replace("\\\\?\\", ""));
+    let cwd = ps_quote(&work_dir.to_string_lossy().replace("\\\\?\\", ""));
+    let script = format!(
+        "$ws = New-Object -ComObject WScript.Shell; \
+         $sc = $ws.CreateShortcut('{lnk}'); \
+         $sc.TargetPath = '{tgt}'; \
+         $sc.WorkingDirectory = '{cwd}'; \
+         $sc.IconLocation = '{tgt},0'; \
+         $sc.Description = 'Nova Cache'; \
+         $sc.Save()"
+    );
+
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let status = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("Failed to invoke PowerShell: {}", e))?;
+    if !status.success() || !lnk_path.exists() {
+        return Err("Failed to create Windows startup shortcut.".to_string());
+    }
+    Ok(())
+}
+
+pub fn set_startup_shortcut_enabled(enable: bool) -> Result<(), String> {
+    let lnk_path = startup_shortcut_path()
+        .ok_or_else(|| "APPDATA environment variable is not set.".to_string())?;
+    let exe_path = std::env::current_exe()
+        .map_err(|e| format!("Failed to determine GUI executable path: {}", e))?;
+    let clean_exe = std::path::PathBuf::from(exe_path.to_string_lossy().replace("\\\\?\\", ""));
+    let work_dir = find_project_root()
+        .or_else(|| clean_exe.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    set_startup_shortcut_at(&lnk_path, &clean_exe, &work_dir, enable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_startup_shortcut_create_and_remove_in_temp() {
+        let dir = std::env::temp_dir().join("nova_cache_startup_lnk_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lnk = dir.join("Nova Cache.lnk");
+        let target = std::env::current_exe().unwrap();
+
+        set_startup_shortcut_at(&lnk, &target, &dir, true).unwrap();
+        assert!(lnk.exists(), "startup shortcut should be created");
+
+        set_startup_shortcut_at(&lnk, &target, &dir, false).unwrap();
+        assert!(!lnk.exists(), "startup shortcut should be removed");
+
+        // Removing again when already absent must stay Ok
+        set_startup_shortcut_at(&lnk, &target, &dir, false).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

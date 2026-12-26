@@ -343,6 +343,10 @@ pub struct PrefetchConfig {
     /// Maximum entries in the block metadata map before cleanup.
     #[serde(default = "default_max_block_metadata")]
     pub max_block_metadata: usize,
+
+    /// Optional local JSONL prefetch profiling log (off by default — zero disk telemetry).
+    #[serde(default)]
+    pub telemetry_jsonl: bool,
 }
 
 fn default_prefetch_workers() -> usize {
@@ -372,6 +376,7 @@ impl Default for PrefetchConfig {
             prefetch_min_window_mb: default_prefetch_min_window_mb(),
             prefetch_max_window_mb: default_prefetch_max_window_mb(),
             max_block_metadata: default_max_block_metadata(),
+            telemetry_jsonl: false,
         }
     }
 }

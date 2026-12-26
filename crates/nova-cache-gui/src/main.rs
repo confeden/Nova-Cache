@@ -33,6 +33,8 @@ use views::UiSnapshot;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_HISTORY_SAMPLES: usize = 60;
+const FIXED_WINDOW_WIDTH: f32 = 960.0;
+const FIXED_WINDOW_HEIGHT: f32 = 672.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
@@ -40,6 +42,7 @@ pub enum NavTab {
     Storage,
     Volumes,
     Diagnostics,
+    Settings,
 }
 
 #[derive(PartialEq)]
@@ -54,6 +57,7 @@ pub enum TestModeAction {
     EnableAndReboot,
     DisableAndReboot,
     Uninstall,
+    StopService,
 }
 
 pub struct NovaCacheApp {
@@ -68,6 +72,7 @@ pub struct NovaCacheApp {
     pub toast: Option<(String, bool, Instant)>,
     pub system_drives: Vec<DriveInfo>,
     pub system_mode: system_mode::SystemDriverMode,
+    pub startup_enabled: bool,
     pub confirm_test_mode_action: Option<TestModeAction>,
     pub window_rect: (f32, f32, f32, f32),
     pub bench_rx: Option<Receiver<String>>,
@@ -85,17 +90,9 @@ pub struct NovaCacheApp {
 
 impl Drop for NovaCacheApp {
     fn drop(&mut self) {
-        save_gui_state(
-            self.window_rect.0,
-            self.window_rect.1,
-            self.window_rect.2,
-            self.window_rect.3,
-            self.theme_mode,
-        );
-        let _ = self.command_tx.send(IpcCommand::FlushNow);
-        thread::sleep(Duration::from_millis(100));
-        let _ = self.command_tx.send(IpcCommand::Shutdown);
-        thread::sleep(Duration::from_millis(50));
+        save_gui_state(self.window_rect.0, self.window_rect.1, self.theme_mode);
+        // Closing the GUI only disconnects from IPC; the background service keeps running.
+        let _ = self.command_tx.send(IpcCommand::Disconnect);
     }
 }
 
@@ -142,6 +139,7 @@ impl NovaCacheApp {
             toast: None,
             system_drives: enumerate_drives(),
             system_mode: system_mode::query_system_driver_mode(),
+            startup_enabled: system_mode::is_startup_shortcut_enabled(),
             confirm_test_mode_action: None,
             window_rect,
             bench_rx: None,
@@ -293,9 +291,12 @@ impl eframe::App for NovaCacheApp {
         }
 
         if snapshot.connected && self.last_sample_at.elapsed() >= Duration::from_millis(500) {
-            let total = snapshot.stats.hits_t1 + snapshot.stats.hits_t2 + snapshot.stats.misses;
-            let hit_rate = if total > 0 {
-                ((snapshot.stats.hits_t1 + snapshot.stats.hits_t2) as f32 / total as f32) * 100.0
+            let total_reads = snapshot
+                .stats
+                .driver_cache_hits
+                .saturating_add(snapshot.stats.driver_total_reads);
+            let hit_rate = if total_reads > 0 {
+                (snapshot.stats.driver_cache_hits as f32 / total_reads as f32) * 100.0
             } else {
                 0.0
             };
@@ -420,8 +421,6 @@ fn load_gui_state() -> (f32, f32, f32, f32, ThemeMode) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
             let x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(100.0) as f32;
             let y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(80.0) as f32;
-            let w = val.get("width").and_then(|v| v.as_f64()).unwrap_or(1200.0) as f32;
-            let h = val.get("height").and_then(|v| v.as_f64()).unwrap_or(780.0) as f32;
             let theme = val
                 .get("theme")
                 .and_then(|v| v.as_str())
@@ -430,16 +429,22 @@ fn load_gui_state() -> (f32, f32, f32, f32, ThemeMode) {
             return (
                 x.max(0.0),
                 y.max(0.0),
-                w.clamp(960.0, 3000.0),
-                h.clamp(620.0, 2000.0),
+                FIXED_WINDOW_WIDTH,
+                FIXED_WINDOW_HEIGHT,
                 theme,
             );
         }
     }
-    (100.0, 80.0, 1200.0, 780.0, ThemeMode::System)
+    (
+        100.0,
+        80.0,
+        FIXED_WINDOW_WIDTH,
+        FIXED_WINDOW_HEIGHT,
+        ThemeMode::System,
+    )
 }
 
-fn save_gui_state(x: f32, y: f32, width: f32, height: f32, theme: ThemeMode) {
+fn save_gui_state(x: f32, y: f32, theme: ThemeMode) {
     let path = gui_state_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -447,8 +452,8 @@ fn save_gui_state(x: f32, y: f32, width: f32, height: f32, theme: ThemeMode) {
     let json = serde_json::json!({
         "x": x.max(0.0),
         "y": y.max(0.0),
-        "width": width.clamp(960.0, 3000.0),
-        "height": height.clamp(620.0, 2000.0),
+        "width": FIXED_WINDOW_WIDTH,
+        "height": FIXED_WINDOW_HEIGHT,
         "theme": theme.as_str(),
     });
     let _ = std::fs::write(
@@ -495,9 +500,11 @@ fn main() -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("Nova Cache v1.0")
             .with_icon(app_icon)
-            .with_inner_size([win_w, win_h])
-            .with_min_inner_size([960.0, 620.0])
-            .with_resizable(true)
+            .with_inner_size([FIXED_WINDOW_WIDTH, FIXED_WINDOW_HEIGHT])
+            .with_min_inner_size([FIXED_WINDOW_WIDTH, FIXED_WINDOW_HEIGHT])
+            .with_max_inner_size([FIXED_WINDOW_WIDTH, FIXED_WINDOW_HEIGHT])
+            .with_resizable(false)
+            .with_maximize_button(false)
             .with_position([pos_x, pos_y]),
         ..Default::default()
     };
@@ -518,4 +525,259 @@ fn main() -> Result<()> {
     .map_err(|e| anyhow!("Eframe running error: {:?}", e))?;
 
     Ok(())
+}
+
+
+#[cfg(test)]
+mod gui_layout_tests {
+    use super::*;
+
+    /// No IPC worker, system queries, command execution, or GUI-state writes.
+    /// This fixture exercises the actual render path using sample telemetry only.
+    fn fixture(ctx: &egui::Context, mode: ThemeMode) -> std::mem::ManuallyDrop<NovaCacheApp> {
+        theme::init_fonts(ctx);
+        let (command_tx, _command_rx) = mpsc::channel();
+        std::mem::ManuallyDrop::new(NovaCacheApp {
+            shared_state: Arc::new(Mutex::new(SharedAppState {
+                connected: true,
+                stats: AppStats::default(),
+                config: AppConfig::default(),
+                volumes: Vec::new(),
+                flush_status: AppFlushStatus::default(),
+                l2_topology: Vec::new(),
+                estimated_makespan_us: 0.0,
+                rebalance: ipc_client::RebalanceStatus::default(),
+                error_msg: None,
+                status_msg: None,
+            })),
+            command_tx,
+            active_tab: NavTab::Overview,
+            theme_mode: mode,
+            applied_dark: None,
+            l1_input: "2048".to_owned(),
+            l2_input: "337".to_owned(),
+            backend_size_inputs: std::collections::HashMap::new(),
+            toast: None,
+            system_drives: Vec::new(),
+            system_mode: system_mode::SystemDriverMode { test_mode: true, ..Default::default() },
+            startup_enabled: false,
+            confirm_test_mode_action: None,
+            window_rect: (0.0, 0.0, 1024.0, 684.0),
+            bench_rx: None,
+            bench_output: Vec::new(),
+            test_mode: TestMode::None,
+            corrupted_drives: Vec::new(),
+            needs_reboot: false,
+            confirm_format_drive: None,
+            hit_rate_history: [2.0, 3.5, 3.1].into_iter().collect(),
+            hdd_lat_history: [52000.0, 53000.0, 52684.0].into_iter().collect(),
+            l1_lat_history: [1.0, 2.0, 1.0].into_iter().collect(),
+            last_sample_at: Instant::now(),
+            last_sys_mode_check: Instant::now(),
+        })
+    }
+
+    fn sample() -> UiSnapshot {
+        UiSnapshot {
+            connected: true,
+            stats: AppStats {
+                hits_t1: 11282, hits_t2: 7866, misses: 599542, evictions: 75413,
+                ghost_hits_b1: 28359, perf_multiplier: 2.48,
+                hdd_read_latency_us: 52684.0, hdd_write_latency_us: 22029.0,
+                l1_read_latency_us: 1.0, driver_cache_hits: 259261,
+                driver_total_reads: 178824, driver_total_writes: 73808,
+                l1_total_blocks: 32768, l1_block_count: 32768,
+                l2_total_blocks: 5521408, l2_block_count: 185800,
+                l2_state: "online".into(), l2_media_kind: "sata_ssd".into(),
+                l2_compressed_blocks: 1856, l2_bytes_saved: 63858278,
+                ..Default::default()
+            },
+            config: AppConfig { l1_size_mb: 2048, l2_size_gb: 337, block_size_kb: 64, ..Default::default() },
+            volumes: vec![ipc_client::VolumeInfo { volume: "D:".into(), enabled: true, ..Default::default() }],
+            flush_status: AppFlushStatus { write_back_enabled: true, ..Default::default() },
+            l2_topology: Vec::new(),
+            estimated_makespan_us: 0.0,
+            rebalance: ipc_client::RebalanceStatus::default(),
+            error_msg: None,
+        }
+    }
+
+    #[test]
+    fn compact_overview_renders_all_key_sections_at_supported_sizes() {
+        for mode in [ThemeMode::Light, ThemeMode::System, ThemeMode::Dark] {
+            for [width,height] in [[FIXED_WINDOW_WIDTH, FIXED_WINDOW_HEIGHT], [960.0, 620.0]] {
+                let ctx = egui::Context::default();
+                let mut app = fixture(&ctx, mode);
+                let p = Palette::for_dark(theme::resolve_is_dark(&ctx, mode));
+                theme::apply_visuals(&ctx, &p);
+                let snap = sample();
+                let input = || egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width,height))),
+                    ..Default::default()
+                };
+                // First frame settles panel and scroll area allocations.
+                let _ = ctx.run(input(), |ctx| views::render_app(&mut app, ctx, &p, &snap));
+                let output = ctx.run(input(), |ctx| views::render_app(&mut app, ctx, &p, &snap));
+                let mut labels = Vec::new();
+                for shape in &output.shapes {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        labels.push((text.galley.job.text.as_str(), text.galley.mesh_bounds.translate(text.pos.to_vec2()), shape.clip_rect));
+                    }
+                }
+                for label in [
+                    "Overview", "CACHE HIT RATE", "SPEED BOOST", "TOTAL I/O REQUESTS",
+                    "LZ4 COMPRESSION", "Three-Tier Cache Architecture", "RAM", "SSD / USB",
+                    "Volumes", "Hit Rate Trend", "Latency Comparison", "Detailed Counters",
+                    "Journal Uncommitted",
+                ] {
+                    assert!(labels.iter().any(|(t,bounds,clip)| *t == label &&
+                        clip.expand(1.5).contains_rect(*bounds)),
+                        "missing or clipped {label} in {mode:?} {width}x{height}: {labels:?}");
+                }
+                assert!(!labels.iter().any(|(label,_,_)| *label == "v1.0"));
+                assert!(!labels.iter().any(|(label,_,_)| *label == "ACTIVE CONFIG"));
+                let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
+                assert!(!meshes.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn overview_hit_rate_uses_driver_counters() {
+        let ctx = egui::Context::default();
+        let mut app = fixture(&ctx, ThemeMode::Dark);
+        let p = Palette::dark();
+        theme::apply_visuals(&ctx, &p);
+        let snap = sample(); // driver_cache_hits=259261, driver_total_reads=178824 -> 59.2%
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(FIXED_WINDOW_WIDTH, FIXED_WINDOW_HEIGHT),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input(), |ctx| views::render_app(&mut app, ctx, &p, &snap));
+        let output = ctx.run(input(), |ctx| views::render_app(&mut app, ctx, &p, &snap));
+        let texts: Vec<&str> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.contains(&"59.2%"),
+            "expected driver-based hit rate 59.2%, got texts: {texts:?}"
+        );
+        assert!(
+            !texts.contains(&"3.1%"),
+            "overview must not show stale user-mode ARC hit rate 3.1%"
+        );
+    }
+
+    #[test]
+    fn all_pages_and_offline_overview_render_without_ipc() {
+        let ctx = egui::Context::default();
+        let mut app = fixture(&ctx, ThemeMode::Light);
+        let p = Palette::light();
+        theme::apply_visuals(&ctx, &p);
+        let mut snap = sample();
+        for tab in [NavTab::Storage, NavTab::Volumes, NavTab::Diagnostics, NavTab::Overview] {
+            app.active_tab = tab;
+            if tab == NavTab::Overview { snap.connected = false; }
+            let out = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0,620.0))),
+                ..Default::default()
+            }, |ctx| views::render_app(&mut app, ctx, &p, &snap));
+            assert!(!ctx.tessellate(out.shapes, out.pixels_per_point).is_empty());
+        }
+    }
+
+    #[test]
+    fn closing_gui_disconnects_without_stopping_service() {
+        let (command_tx, command_rx) = mpsc::channel();
+        let app = NovaCacheApp {
+            shared_state: Arc::new(Mutex::new(SharedAppState {
+                connected: true,
+                stats: AppStats::default(),
+                config: AppConfig::default(),
+                volumes: Vec::new(),
+                flush_status: AppFlushStatus::default(),
+                l2_topology: Vec::new(),
+                estimated_makespan_us: 0.0,
+                rebalance: ipc_client::RebalanceStatus::default(),
+                error_msg: None,
+                status_msg: None,
+            })),
+            command_tx,
+            active_tab: NavTab::Overview,
+            theme_mode: ThemeMode::System,
+            applied_dark: None,
+            l1_input: String::new(),
+            l2_input: String::new(),
+            backend_size_inputs: std::collections::HashMap::new(),
+            toast: None,
+            system_drives: Vec::new(),
+            system_mode: system_mode::SystemDriverMode::default(),
+            startup_enabled: false,
+            confirm_test_mode_action: None,
+            window_rect: (0.0, 0.0, 1024.0, 684.0),
+            bench_rx: None,
+            bench_output: Vec::new(),
+            test_mode: TestMode::None,
+            corrupted_drives: Vec::new(),
+            needs_reboot: false,
+            confirm_format_drive: None,
+            hit_rate_history: VecDeque::new(),
+            hdd_lat_history: VecDeque::new(),
+            l1_lat_history: VecDeque::new(),
+            last_sample_at: Instant::now(),
+            last_sys_mode_check: Instant::now(),
+        };
+        drop(app);
+        let sent: Vec<IpcCommand> = command_rx.try_iter().collect();
+        assert!(sent.iter().any(|c| matches!(c, IpcCommand::Disconnect)));
+        assert!(!sent.iter().any(|c| matches!(c, IpcCommand::Shutdown | IpcCommand::FlushNow)));
+    }
+
+    #[test]
+    fn settings_tab_renders_startup_and_driver_controls() {
+        let ctx = egui::Context::default();
+        let mut app = fixture(&ctx, ThemeMode::Dark);
+        app.active_tab = NavTab::Settings;
+        let p = Palette::dark();
+        theme::apply_visuals(&ctx, &p);
+        let snap = sample();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(FIXED_WINDOW_WIDTH, FIXED_WINDOW_HEIGHT),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input(), |ctx| views::render_app(&mut app, ctx, &p, &snap));
+        let output = ctx.run(input(), |ctx| views::render_app(&mut app, ctx, &p, &snap));
+        let mut labels = Vec::new();
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                labels.push((
+                    text.galley.job.text.as_str(),
+                    text.galley.mesh_bounds.translate(text.pos.to_vec2()),
+                    shape.clip_rect,
+                ));
+            }
+        }
+        for required in [
+            "Settings",
+            "Launch Nova Cache on Windows startup",
+            "System & Driver Mode",
+        ] {
+            assert!(
+                labels.iter().any(|(t, bounds, clip)| *t == required
+                    && clip.expand(1.5).contains_rect(*bounds)),
+                "missing or clipped '{required}' in Settings tab"
+            );
+        }
+    }
 }

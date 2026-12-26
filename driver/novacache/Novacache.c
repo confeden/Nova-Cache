@@ -58,6 +58,37 @@ SIZE_T gSharedMemViewSize = 0;
 #define NOVACACHE_FILE_FENCE_SLOTS      (NOVACACHE_FILE_FENCE_BUCKETS * NOVACACHE_FILE_FENCE_WAYS)
 #define NOVACACHE_FAST_INVAL_MAX_BLOCKS 4096
 
+#define NOVACACHE_WRITE_BUCKETS         1024
+#define NOVACACHE_MAX_TRACKED_CHUNKS    64
+
+#ifndef FSCTL_SET_ZERO_DATA
+#define FSCTL_SET_ZERO_DATA             0x000980C8
+#endif
+#ifndef FSCTL_DUPLICATE_EXTENTS_TO_FILE
+#define FSCTL_DUPLICATE_EXTENTS_TO_FILE 0x00098344
+#endif
+#ifndef FSCTL_DUPLICATE_EXTENTS_TO_FILE_EX
+#define FSCTL_DUPLICATE_EXTENTS_TO_FILE_EX 0x000983E8
+#endif
+#ifndef FSCTL_OFFLOAD_WRITE
+#define FSCTL_OFFLOAD_WRITE             0x0009826C
+#endif
+#ifndef FSCTL_SET_COMPRESSION
+#define FSCTL_SET_COMPRESSION           0x0009C040
+#endif
+#ifndef FSCTL_FILE_LEVEL_TRIM
+#define FSCTL_FILE_LEVEL_TRIM           0x00098208
+#endif
+
+typedef struct _NOVACACHE_ZERO_DATA_INFO {
+    LARGE_INTEGER FileOffset;
+    LARGE_INTEGER BeyondFinalZero;
+} NOVACACHE_ZERO_DATA_INFO, *PNOVACACHE_ZERO_DATA_INFO;
+
+static volatile LONG gInflightWriteCount[NOVACACHE_WRITE_BUCKETS];
+static volatile LONG gBlockWriteEpoch[NOVACACHE_WRITE_BUCKETS];
+static volatile LONG64 gWriteBucketFenceHead[NOVACACHE_WRITE_BUCKETS];
+
 typedef struct _NOVACACHE_FILE_FENCE_ENTRY {
     ULONG64 FileId;
     ULONG32 VolumeId;
@@ -73,6 +104,10 @@ EX_PUSH_LOCK gRingBufferLock;
 FAST_MUTEX gConnectionLock;
 NPAGED_LOOKASIDE_LIST gL2ReadLookaside;
 BOOLEAN gL2LookasideInitialized = FALSE;
+NPAGED_LOOKASIDE_LIST gReadCtxLookaside;
+BOOLEAN gReadCtxLookasideInitialized = FALSE;
+NPAGED_LOOKASIDE_LIST gWriteCtxLookaside;
+BOOLEAN gWriteCtxLookasideInitialized = FALSE;
 volatile LONG gDroppedCriticalEvents = 0;
 extern POBJECT_TYPE *MmSectionObjectType;
 
@@ -134,7 +169,169 @@ typedef struct _NOVACACHE_STREAM_CONTEXT {
     volatile LONG StreamEpoch;
     volatile LONGLONG CachedEof;
     volatile LONG EofValid;
+    volatile LONG WholeFileActiveWrites;
 } NOVACACHE_STREAM_CONTEXT, *PNOVACACHE_STREAM_CONTEXT;
+
+typedef struct _NOVACACHE_READ_CTX {
+    ULONG64 PreOpTick;
+    ULONG64 FileId;
+    ULONG64 StartChunk;
+    ULONG32 VolumeId;
+    ULONG32 NumChunks;
+    ULONG32 StreamEpochBefore;
+    ULONG32 ChunkEpochs[NOVACACHE_MAX_TRACKED_CHUNKS];
+} NOVACACHE_READ_CTX, *PNOVACACHE_READ_CTX;
+
+typedef struct _NOVACACHE_WRITE_CTX {
+    ULONG64 PreOpTick;
+    ULONG64 FileId;
+    ULONG64 StartChunk;
+    ULONG32 VolumeId;
+    ULONG32 NumChunks;
+    ULONG32 PreEpochFirst;
+    PNOVACACHE_STREAM_CONTEXT StreamCtx;
+    BOOLEAN WholeFile;
+    BOOLEAN IsPagingIo;
+    BOOLEAN IsFsctl;
+} NOVACACHE_WRITE_CTX, *PNOVACACHE_WRITE_CTX;
+
+VOID NovacacheWriteToSharedRing(ULONG32 VolumeId, ULONG64 Offset, ULONG32 Length, ULONG32 Flags, ULONG64 PreOpTick, ULONG64 PostOpTick, PVOID FileObject, ULONG32 StreamEpoch, PVOID Data);
+BOOLEAN NovacacheWriteToSharedRingEx(ULONG32 VolumeId, ULONG64 Offset, ULONG32 Length, ULONG32 Flags, ULONG64 PreOpTick, ULONG64 PostOpTick, PVOID FileObject, ULONG32 StreamEpoch, PVOID Data, BOOLEAN CheckReadEpoch, ULONG32 WriteBucket, ULONG32 ExpectedBlockEpoch, PNOVACACHE_STREAM_CONTEXT StreamCtx, PULONG64 OutWrittenHead);
+FLT_PREOP_CALLBACK_STATUS NovacachePreOperationFsControl(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext);
+FLT_POSTOP_CALLBACK_STATUS NovacachePostOperationFsControl(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID CompletionContext, FLT_POST_OPERATION_FLAGS Flags);
+FLT_POSTOP_CALLBACK_STATUS NovacacheSafePostOperationFsControl(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID CompletionContext, FLT_POST_OPERATION_FLAGS Flags);
+
+static __forceinline VOID
+NovacacheAdvanceBucketFence(
+    _In_ ULONG32 WriteBucket,
+    _In_ ULONG64 NewHead
+    )
+{
+    ULONG32 wb = WriteBucket % NOVACACHE_WRITE_BUCKETS;
+    LONGLONG target = (LONGLONG)NewHead;
+    for (;;) {
+        LONGLONG cur = InterlockedCompareExchange64(&gWriteBucketFenceHead[wb], 0, 0);
+        if ((ULONG64)cur >= NewHead) {
+            break;
+        }
+        if (InterlockedCompareExchange64(&gWriteBucketFenceHead[wb], target, cur) == cur) {
+            break;
+        }
+    }
+}
+
+static __forceinline BOOLEAN
+NovacacheIsBucketFenced(
+    _In_ ULONG32 WriteBucket,
+    _In_ ULONG64 CurTail
+    )
+{
+    ULONG32 wb = WriteBucket % NOVACACHE_WRITE_BUCKETS;
+    LONGLONG fenceHead = InterlockedCompareExchange64(&gWriteBucketFenceHead[wb], 0, 0);
+    return (fenceHead != 0 && CurTail < (ULONG64)fenceHead);
+}
+
+static VOID
+NovacacheInvalidateBlocksKernel(
+    _In_ ULONG32 VolumeId,
+    _In_ ULONG64 FileId,
+    _In_ ULONG64 StartChunk,
+    _In_ ULONG32 NumChunks
+    )
+{
+    PSHARED_MEM_HEADER hdr = gSharedMemHeader;
+    if (hdr == NULL || FileId == 0 || NumChunks == 0) {
+        return;
+    }
+    ULONG32 blockSize = hdr->BlockSize;
+    if (blockSize == 0) {
+        return;
+    }
+    ULONG32 l1Cap = hdr->Capacity;
+    ULONG32 numL1Buckets = l1Cap / 4;
+    PCACHE_DIRECTORY_ENTRY l1Dir = gCacheDirectory;
+    ULONG32 l2Cap = hdr->L2Capacity;
+    ULONG32 numL2Buckets = l2Cap / 4;
+    PCACHE_DIRECTORY_ENTRY l2Dir = gL2CacheDirectory;
+    PVOID fileObject = (PVOID)FileId;
+
+    for (ULONG32 i = 0; i < NumChunks; i++) {
+        ULONG64 b = StartChunk + i;
+        if (l1Dir != NULL && numL1Buckets > 0) {
+            ULONG32 bucket = NovacacheHashBucket(VolumeId, FileId, b, numL1Buckets);
+            ULONG32 base = bucket * 4;
+            for (ULONG32 w = 0; w < 4; w++) {
+                ULONG32 s = base + w;
+                if (s < l1Cap && CACHE_DIR_IS_VALID(l1Dir[s].Valid) &&
+                    l1Dir[s].VolumeId == VolumeId &&
+                    l1Dir[s].FileObject == fileObject &&
+                    (l1Dir[s].Offset / blockSize) == b) {
+                    InterlockedExchange((volatile LONG *)&l1Dir[s].Valid, 0);
+                }
+            }
+        }
+        if (l2Dir != NULL && numL2Buckets > 0) {
+            ULONG32 l2Bucket = NovacacheHashBucket(VolumeId, FileId, b, numL2Buckets);
+            ULONG32 base = l2Bucket * 4;
+            for (ULONG32 w = 0; w < 4; w++) {
+                ULONG32 s = base + w;
+                if (s < l2Cap && CACHE_DIR_IS_VALID(l2Dir[s].Valid) &&
+                    l2Dir[s].VolumeId == VolumeId &&
+                    l2Dir[s].FileObject == fileObject &&
+                    (l2Dir[s].Offset / blockSize) == b) {
+                    InterlockedExchange((volatile LONG *)&l2Dir[s].Valid, 0);
+                }
+            }
+        }
+    }
+}
+
+static VOID
+NovacacheReleaseWriteCtx(
+    _In_ PNOVACACHE_WRITE_CTX Wctx
+    )
+{
+    if (Wctx == NULL) {
+        return;
+    }
+    if (Wctx->WholeFile) {
+        if (Wctx->StreamCtx != NULL) {
+            InterlockedDecrement(&Wctx->StreamCtx->WholeFileActiveWrites);
+            FltReleaseContext(Wctx->StreamCtx);
+            Wctx->StreamCtx = NULL;
+        }
+    } else {
+        for (ULONG32 i = 0; i < Wctx->NumChunks; i++) {
+            ULONG32 wb = NovacacheHashBucket(Wctx->VolumeId, Wctx->FileId, Wctx->StartChunk + i, NOVACACHE_WRITE_BUCKETS);
+            InterlockedIncrement(&gBlockWriteEpoch[wb]);
+            InterlockedDecrement(&gInflightWriteCount[wb]);
+        }
+        if (Wctx->StreamCtx != NULL) {
+            FltReleaseContext(Wctx->StreamCtx);
+            Wctx->StreamCtx = NULL;
+        }
+    }
+    if (gWriteCtxLookasideInitialized) {
+        ExFreeToNPagedLookasideList(&gWriteCtxLookaside, Wctx);
+    } else {
+        ExFreePoolWithTag(Wctx, NOVACACHE_TAG);
+    }
+}
+
+static __forceinline VOID
+NovacacheFreeReadCtx(
+    _In_opt_ PNOVACACHE_READ_CTX Rctx
+    )
+{
+    if (Rctx == NULL) {
+        return;
+    }
+    if (gReadCtxLookasideInitialized) {
+        ExFreeToNPagedLookasideList(&gReadCtxLookaside, Rctx);
+    } else {
+        ExFreePoolWithTag(Rctx, NOVACACHE_TAG);
+    }
+}
 
 static __forceinline VOID
 NovacacheTouchDirEntry(
@@ -220,7 +417,7 @@ NovacacheClassifyFile(
     )
 {
     static const PCWSTR kBypassExts[] = {
-        L"tmp", L"temp", L"crdownload", L"part", L"log", L"etl", L"dmp",
+        L"tmp", L"temp", L"crdownload", L"part", L"log", L"jsonl", L"etl", L"dmp",
         L"!qb", L"bc!", L"utpart", L"aria2", L"download"
     };
     static const PCWSTR kBypassPaths[] = {
@@ -650,6 +847,10 @@ const FLT_OPERATION_REGISTRATION Callbacks[] = {
       0,
       NovacachePreOperationSetInfo,
       NULL },
+    { IRP_MJ_FILE_SYSTEM_CONTROL,
+      0,
+      NovacachePreOperationFsControl,
+      NovacachePostOperationFsControl },
     { IRP_MJ_OPERATION_END }
 };
 
@@ -770,6 +971,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     ExInitializePushLock(&gRingBufferLock);
     ExInitializePushLock(&gFileFenceLock);
     RtlZeroMemory(gFileFence, sizeof(gFileFence));
+    RtlZeroMemory((PVOID)gInflightWriteCount, sizeof(gInflightWriteCount));
+    RtlZeroMemory((PVOID)gBlockWriteEpoch, sizeof(gBlockWriteEpoch));
+    RtlZeroMemory((PVOID)gWriteBucketFenceHead, sizeof(gWriteBucketFenceHead));
     InterlockedExchange(&gActiveFileFences, 0);
     InterlockedExchange(&gFileFenceOverflow, 0);
     ExInitializeFastMutex(&gConnectionLock);
@@ -780,9 +984,21 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     }
     ExInitializeNPagedLookasideList(&gL2ReadLookaside, NULL, NULL, POOL_NX_ALLOCATION, 65536, NOVACACHE_TAG, 0);
     gL2LookasideInitialized = TRUE;
+    ExInitializeNPagedLookasideList(&gReadCtxLookaside, NULL, NULL, POOL_NX_ALLOCATION, sizeof(NOVACACHE_READ_CTX), NOVACACHE_TAG, 0);
+    gReadCtxLookasideInitialized = TRUE;
+    ExInitializeNPagedLookasideList(&gWriteCtxLookaside, NULL, NULL, POOL_NX_ALLOCATION, sizeof(NOVACACHE_WRITE_CTX), NOVACACHE_TAG, 0);
+    gWriteCtxLookasideInitialized = TRUE;
 
     status = FltRegisterFilter(DriverObject, &FilterRegistration, &gFilterHandle);
     if (!NT_SUCCESS(status)) {
+        if (gWriteCtxLookasideInitialized) {
+            ExDeleteNPagedLookasideList(&gWriteCtxLookaside);
+            gWriteCtxLookasideInitialized = FALSE;
+        }
+        if (gReadCtxLookasideInitialized) {
+            ExDeleteNPagedLookasideList(&gReadCtxLookaside);
+            gReadCtxLookasideInitialized = FALSE;
+        }
         if (gL2LookasideInitialized) {
             ExDeleteNPagedLookasideList(&gL2ReadLookaside);
             gL2LookasideInitialized = FALSE;
@@ -814,6 +1030,14 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
 
     if (!NT_SUCCESS(status)) {
         FltUnregisterFilter(gFilterHandle);
+        if (gWriteCtxLookasideInitialized) {
+            ExDeleteNPagedLookasideList(&gWriteCtxLookaside);
+            gWriteCtxLookasideInitialized = FALSE;
+        }
+        if (gReadCtxLookasideInitialized) {
+            ExDeleteNPagedLookasideList(&gReadCtxLookaside);
+            gReadCtxLookasideInitialized = FALSE;
+        }
         if (gL2LookasideInitialized) {
             ExDeleteNPagedLookasideList(&gL2ReadLookaside);
             gL2LookasideInitialized = FALSE;
@@ -825,6 +1049,14 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     if (!NT_SUCCESS(status)) {
         FltCloseCommunicationPort(gServerPort);
         FltUnregisterFilter(gFilterHandle);
+        if (gWriteCtxLookasideInitialized) {
+            ExDeleteNPagedLookasideList(&gWriteCtxLookaside);
+            gWriteCtxLookasideInitialized = FALSE;
+        }
+        if (gReadCtxLookasideInitialized) {
+            ExDeleteNPagedLookasideList(&gReadCtxLookaside);
+            gReadCtxLookasideInitialized = FALSE;
+        }
         if (gL2LookasideInitialized) {
             ExDeleteNPagedLookasideList(&gL2ReadLookaside);
             gL2LookasideInitialized = FALSE;
@@ -844,6 +1076,14 @@ NTSTATUS NovacacheUnload(FLT_FILTER_UNLOAD_FLAGS Flags) {
     if (gFilterHandle) {
         FltUnregisterFilter(gFilterHandle);
         gFilterHandle = NULL;
+    }
+    if (gWriteCtxLookasideInitialized) {
+        ExDeleteNPagedLookasideList(&gWriteCtxLookaside);
+        gWriteCtxLookasideInitialized = FALSE;
+    }
+    if (gReadCtxLookasideInitialized) {
+        ExDeleteNPagedLookasideList(&gReadCtxLookaside);
+        gReadCtxLookasideInitialized = FALSE;
     }
     if (gL2LookasideInitialized) {
         ExDeleteNPagedLookasideList(&gL2ReadLookaside);
@@ -1555,6 +1795,7 @@ NovacacheGetFileId(
                 streamCtx->StreamEpoch = 0;
                 streamCtx->CachedEof = 0;
                 streamCtx->EofValid = 0;
+                streamCtx->WholeFileActiveWrites = 0;
 
                 status = FltSetStreamContext(
                     Instance,
@@ -1743,7 +1984,17 @@ NovacachePreOperationReadWrite(
 
             LARGE_INTEGER perfFreq;
             LARGE_INTEGER preOpTick = KeQueryPerformanceCounter(&perfFreq);
-            *CompletionContext = (PVOID)preOpTick.QuadPart;
+            *CompletionContext = NULL;
+
+            ULONG64 startChunk = offset / CACHE_BLOCK_SIZE;
+            ULONG64 endChunk = (offset + length - 1) / CACHE_BLOCK_SIZE;
+            ULONG numChunks = (ULONG)(endChunk - startChunk + 1);
+            BOOLEAN trackRead = (numChunks <= NOVACACHE_MAX_TRACKED_CHUNKS);
+            ULONG32 chunkEpochs[NOVACACHE_MAX_TRACKED_CHUNKS];
+            ULONG64 missFileId = 0;
+            ULONG32 missStreamEpoch = 0;
+            ULONG missOrigNumChunks = numChunks;
+            BOOLEAN allowMissCallback = FALSE;
 
             if (AcquireSharedMemReference()) {
                 PSHARED_MEM_HEADER hdr = gSharedMemHeader;
@@ -1765,13 +2016,52 @@ NovacachePreOperationReadWrite(
                             return FLT_PREOP_SUCCESS_NO_CALLBACK;
                         }
                         fileObject = (PVOID)fileId;
+                        missFileId = fileId;
+
+                        // Check active whole-file write (large write / FSCTL / truncate)
+                        {
+                            PNOVACACHE_STREAM_CONTEXT sc = NULL;
+                            if (NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject, (PFLT_CONTEXT *)&sc)) && sc != NULL) {
+                                LONG wfActive = InterlockedCompareExchange(&sc->WholeFileActiveWrites, 0, 0);
+                                missStreamEpoch = (ULONG32)InterlockedCompareExchange(&sc->StreamEpoch, 0, 0);
+                                FltReleaseContext(sc);
+                                if (wfActive != 0) {
+                                    ReleaseSharedMemReference();
+                                    FltReleaseContext(ctx);
+                                    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+                                }
+                            }
+                        }
+
+                        if (!trackRead) {
+                            // > 4 MB read: bypass cache & callback safely
+                            ReleaseSharedMemReference();
+                            InterlockedIncrement64(&ctx->ReadOps);
+                            FltReleaseContext(ctx);
+                            return FLT_PREOP_SUCCESS_NO_CALLBACK;
+                        }
 
                         if (numBuckets > 0) {
-                            ULONG64 startChunk = offset / CACHE_BLOCK_SIZE;
-                            ULONG64 endChunk = (offset + length - 1) / CACHE_BLOCK_SIZE;
-                            ULONG numChunks = (ULONG)(endChunk - startChunk + 1);
-                            ULONG32 chunkSlots[64];
-                            BOOLEAN allChunksInL1OrL2 = (numChunks <= 64);
+                            ULONG32 chunkSlots[NOVACACHE_MAX_TRACKED_CHUNKS];
+                            BOOLEAN allChunksInL1OrL2 = TRUE;
+                            ULONG64 curTail = (ULONG64)InterlockedCompareExchange64((volatile LONG64 *)&hdr->Tail, 0, 0);
+                            for (ULONG i = 0; i < numChunks; i++) {
+                                ULONG32 wb = NovacacheHashBucket(volId, fileId, startChunk + i, NOVACACHE_WRITE_BUCKETS);
+                                if (InterlockedCompareExchange(&gInflightWriteCount[wb], 0, 0) != 0) {
+                                    // Active write overlaps this block — bypass cache AND do not fill in PostOp
+                                    ReleaseSharedMemReference();
+                                    InterlockedIncrement64(&ctx->ReadOps);
+                                    FltReleaseContext(ctx);
+                                    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+                                }
+                                chunkEpochs[i] = (ULONG32)InterlockedCompareExchange(&gBlockWriteEpoch[wb], 0, 0);
+                                if (NovacacheIsBucketFenced(wb, curTail)) {
+                                    // Ring still holds an unconsumed write for this bucket — miss to NTFS, allow PostOp epoch-checked fill
+                                    allChunksInL1OrL2 = FALSE;
+                                }
+                            }
+                            allowMissCallback = TRUE;
+
                             if (allChunksInL1OrL2 &&
                                 InterlockedCompareExchange(&gActiveFileFences, 0, 0) > 0 &&
                                 NovacacheIsFileFenced(volId, fileId)) {
@@ -2087,7 +2377,7 @@ NovacachePreOperationReadWrite(
                                                             copySuccess = FALSE;
                                                         } else {
                                                             PVOID srcPayload = l2Buf;
-                                                            ULONG32 payloadLen = blockSize;
+                                                            ULONG32 payloadLen = (ULONG32)((ioStatus.Information < blockSize) ? ioStatus.Information : blockSize);
                                                             if (isComp) {
                                                                 decompFromLookaside = (blockSize == 65536 && gL2LookasideInitialized);
                                                                 decompBuf = decompFromLookaside
@@ -2112,8 +2402,9 @@ NovacachePreOperationReadWrite(
                                                                     copySuccess = FALSE;
                                                                 } else {
                                                                     bytesCopied += (ULONG)copyLen;
-                                                                    if (CACHE_DIR_GET_FREQ(l2Dir[slot].Valid) == 0 && payloadLen == blockSize && l2Dir[slot].Offset == chunkOffset && l2Dir[slot].Length == blockSize) {
-                                                                        NovacacheWriteToSharedRing(volId, chunkOffset, blockSize, l2HitFlags, 0, 0, fileObject, streamEpoch, srcPayload);
+                                                                    ULONG32 entryLen = l2Dir[slot].Length;
+                                                                    if (CACHE_DIR_GET_FREQ(l2Dir[slot].Valid) == 0 && l2Dir[slot].Offset == chunkOffset && entryLen > 0 && entryLen <= payloadLen) {
+                                                                        NovacacheWriteToSharedRing(volId, chunkOffset, entryLen, l2HitFlags, 0, 0, fileObject, streamEpoch, srcPayload);
                                                                     }
                                                                 }
                                                             }
@@ -2327,7 +2618,7 @@ NovacachePreOperationReadWrite(
                                                                     copySuccess = FALSE;
                                                                 } else {
                                                                     PVOID srcPayload = slots[b].Buffer;
-                                                                    ULONG32 payloadLen = blockSize;
+                                                                    ULONG32 payloadLen = (ULONG32)((slots[b].IoStatus.Information < blockSize) ? slots[b].IoStatus.Information : blockSize);
                                                                     if (isComp) {
                                                                         decompFromLookaside = (blockSize == 65536 && gL2LookasideInitialized);
                                                                         decompBuf = decompFromLookaside
@@ -2352,8 +2643,9 @@ NovacachePreOperationReadWrite(
                                                                             copySuccess = FALSE;
                                                                         } else {
                                                                             bytesCopied += exactLen;
-                                                                            if (CACHE_DIR_GET_FREQ(l2Dir[s].Valid) == 0 && payloadLen == blockSize && l2Dir[s].Offset == slots[b].ChunkOffset && l2Dir[s].Length == blockSize) {
-                                                                                NovacacheWriteToSharedRing(volId, slots[b].ChunkOffset, blockSize, l2HitFlags, 0, 0, fileObject, streamEpoch, srcPayload);
+                                                                            ULONG32 entryLen = l2Dir[s].Length;
+                                                                            if (CACHE_DIR_GET_FREQ(l2Dir[s].Valid) == 0 && l2Dir[s].Offset == slots[b].ChunkOffset && entryLen > 0 && entryLen <= payloadLen) {
+                                                                                NovacacheWriteToSharedRing(volId, slots[b].ChunkOffset, entryLen, l2HitFlags, 0, 0, fileObject, streamEpoch, srcPayload);
                                                                             }
                                                                         }
                                                                     }
@@ -2396,6 +2688,35 @@ NovacachePreOperationReadWrite(
                                     }
                                     
                                     if (copySuccess && bytesCopied == length) {
+                                        // Final linearizability re-check: verify no write started/finished
+                                        // or fenced this file/block while we copied from L1/L2.
+                                        if (InterlockedCompareExchange(&gActiveFileFences, 0, 0) > 0 &&
+                                            NovacacheIsFileFenced(volId, fileId)) {
+                                            copySuccess = FALSE;
+                                        }
+                                        if (copySuccess) {
+                                            PNOVACACHE_STREAM_CONTEXT sc = NULL;
+                                            if (NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject, (PFLT_CONTEXT *)&sc)) && sc != NULL) {
+                                                if (InterlockedCompareExchange(&sc->WholeFileActiveWrites, 0, 0) != 0 ||
+                                                    (ULONG32)InterlockedCompareExchange(&sc->StreamEpoch, 0, 0) != missStreamEpoch) {
+                                                    copySuccess = FALSE;
+                                                }
+                                                FltReleaseContext(sc);
+                                            }
+                                        }
+                                        if (copySuccess) {
+                                            for (ULONG i = 0; i < numChunks; i++) {
+                                                ULONG32 wb = NovacacheHashBucket(volId, fileId, startChunk + i, NOVACACHE_WRITE_BUCKETS);
+                                                if (InterlockedCompareExchange(&gInflightWriteCount[wb], 0, 0) != 0 ||
+                                                    (ULONG32)InterlockedCompareExchange(&gBlockWriteEpoch[wb], 0, 0) != chunkEpochs[i]) {
+                                                    copySuccess = FALSE;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (copySuccess && bytesCopied == length) {
                                         for (ULONG i = 0; i < numChunks; i++) {
                                             ULONG32 sid = chunkSlots[i];
                                             BOOLEAN isL2 = (sid & 0x80000000) != 0;
@@ -2425,7 +2746,22 @@ NovacachePreOperationReadWrite(
             InterlockedIncrement64(&ctx->ReadOps);
             FltReleaseContext(ctx);
 
-            return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+            if (allowMissCallback && gReadCtxLookasideInitialized && missOrigNumChunks <= NOVACACHE_MAX_TRACKED_CHUNKS) {
+                PNOVACACHE_READ_CTX rctx = (PNOVACACHE_READ_CTX)ExAllocateFromNPagedLookasideList(&gReadCtxLookaside);
+                if (rctx != NULL) {
+                    rctx->PreOpTick = (ULONG64)preOpTick.QuadPart;
+                    rctx->FileId = missFileId;
+                    rctx->StartChunk = startChunk;
+                    rctx->VolumeId = volId;
+                    rctx->NumChunks = missOrigNumChunks;
+                    rctx->StreamEpochBefore = missStreamEpoch;
+                    RtlCopyMemory(rctx->ChunkEpochs, chunkEpochs, missOrigNumChunks * sizeof(ULONG32));
+                    *CompletionContext = rctx;
+                    return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+                }
+            }
+
+            return FLT_PREOP_SUCCESS_NO_CALLBACK;
         }
 
         InterlockedIncrement64(&ctx->ReadOps);
@@ -2445,15 +2781,20 @@ NovacachePostOperationReadWrite(
     _In_ FLT_POST_OPERATION_FLAGS Flags
     )
 {
+    PNOVACACHE_READ_CTX readCtx = (PNOVACACHE_READ_CTX)CompletionContext;
+
     if (Flags & FLTFL_POST_OPERATION_DRAINING) {
+        NovacacheFreeReadCtx(readCtx);
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
-    if (!NT_SUCCESS(Data->IoStatus.Status) || Data->IoStatus.Information == 0) {
+    if (!NT_SUCCESS(Data->IoStatus.Status) || Data->IoStatus.Information == 0 || readCtx == NULL) {
+        NovacacheFreeReadCtx(readCtx);
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
     if (!NovacacheIsCacheableFileObject(FltObjects)) {
+        NovacacheFreeReadCtx(readCtx);
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
@@ -2475,12 +2816,14 @@ NovacachePostOperationReadWrite(
             {
                 return retStatus;
             }
+            NovacacheFreeReadCtx(readCtx);
             return FLT_POSTOP_FINISHED_PROCESSING;
         } else {
             return NovacacheSafePostOperationReadWrite(Data, FltObjects, CompletionContext, Flags);
         }
     }
 
+    NovacacheFreeReadCtx(readCtx);
     return FLT_POSTOP_FINISHED_PROCESSING;
 }
 
@@ -2495,21 +2838,34 @@ NovacacheSafePostOperationReadWrite(
     UNREFERENCED_PARAMETER(FltObjects);
     UNREFERENCED_PARAMETER(Flags);
 
+    PNOVACACHE_READ_CTX readCtx = (PNOVACACHE_READ_CTX)CompletionContext;
+    if (readCtx == NULL) {
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
     if (!NT_SUCCESS(Data->IoStatus.Status) || Data->IoStatus.Information == 0) {
+        NovacacheFreeReadCtx(readCtx);
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
     PVOID fileObject = NULL;
     ULONG64 fileId = 0;
     if (Data->Iopb->TargetFileObject == NULL) {
+        NovacacheFreeReadCtx(readCtx);
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
     UCHAR ioClass = IO_CLASS_NORMAL;
     ULONG32 streamEpoch = 0;
     if (!NT_SUCCESS(NovacacheGetFileIdAndClass(Data->Iopb->TargetInstance, Data->Iopb->TargetFileObject, TRUE, &fileId, &ioClass, &streamEpoch))) {
+        NovacacheFreeReadCtx(readCtx);
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
     fileObject = (PVOID)fileId;
+
+    if (fileId != readCtx->FileId || streamEpoch != readCtx->StreamEpochBefore) {
+        NovacacheFreeReadCtx(readCtx);
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
 
     PNOVACACHE_INSTANCE_CONTEXT ctx = NULL;
     NTSTATUS ctxStatus = FltGetInstanceContext(Data->Iopb->TargetInstance, (PFLT_CONTEXT *)&ctx);
@@ -2520,7 +2876,13 @@ NovacacheSafePostOperationReadWrite(
     }
 
     if (!IsVolumeEnabled(volId)) {
+        NovacacheFreeReadCtx(readCtx);
         return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    PNOVACACHE_STREAM_CONTEXT streamCtx = NULL;
+    if (!NT_SUCCESS(FltGetStreamContext(Data->Iopb->TargetInstance, Data->Iopb->TargetFileObject, (PFLT_CONTEXT *)&streamCtx))) {
+        streamCtx = NULL;
     }
 
     if (AcquireSharedMemReference()) {
@@ -2536,7 +2898,6 @@ NovacacheSafePostOperationReadWrite(
                 buffer = rawBuffer;
             } else {
                 // IRP without MDL: only safe if it's a kernel buffer.
-                // User-mode buffers are dangerous here because PostOp can run in an arbitrary thread context (e.g. System process).
                 if ((ULONG_PTR)rawBuffer >= MmUserProbeAddress) {
                     buffer = rawBuffer;
                 }
@@ -2546,12 +2907,14 @@ NovacacheSafePostOperationReadWrite(
         if (buffer != NULL) {
             if (Data->Iopb->Parameters.Read.ByteOffset.QuadPart < 0) {
                 ReleaseSharedMemReference();
+                if (streamCtx != NULL) FltReleaseContext(streamCtx);
+                NovacacheFreeReadCtx(readCtx);
                 return FLT_POSTOP_FINISHED_PROCESSING;
             }
 
             ULONG64 offset = Data->Iopb->Parameters.Read.ByteOffset.QuadPart;
 
-            if (CompletionContext != NULL && length > 0) {
+            if (length > 0) {
                 LARGE_INTEGER perfFreq;
                 LARGE_INTEGER postOpTick = KeQueryPerformanceCounter(&perfFreq);
 
@@ -2559,19 +2922,28 @@ NovacacheSafePostOperationReadWrite(
                 ULONG64 endChunk = (offset + length - 1) / CACHE_BLOCK_SIZE;
                 ULONG numChunks = (ULONG)(endChunk - startChunk + 1);
 
-                /* Zero-overhead cold-miss ring backpressure fast-skip: never stall or memcpy
-                 * under read bursts when the ring is near capacity. */
+                /* Reserve slots strictly for critical write/invalidation events. */
                 {
                     ULONG64 ringUsed = gSharedMemHeader->Head - gSharedMemHeader->Tail;
                     ULONG32 ringCap = gSharedMemHeader->RingCapacity;
-                    if (ringCap <= 128 || ringUsed + numChunks + 64 >= (ULONG64)ringCap) {
+                    ULONG32 reservedCrit = (ringCap >= 256) ? (ringCap / 4) : 64;
+                    if (reservedCrit > 512) reservedCrit = 512;
+                    if (ringCap <= reservedCrit + 64 || ringUsed + numChunks + reservedCrit >= (ULONG64)ringCap) {
                         ReleaseSharedMemReference();
+                        if (streamCtx != NULL) FltReleaseContext(streamCtx);
+                        NovacacheFreeReadCtx(readCtx);
                         return FLT_POSTOP_FINISHED_PROCESSING;
                     }
                 }
 
                 for (ULONG i = 0; i < numChunks; i++) {
-                    ULONG64 chunkOffset = (startChunk + i) * CACHE_BLOCK_SIZE;
+                    ULONG64 chunkIdx = startChunk + i;
+                    ULONG64 chunkOffset = chunkIdx * CACHE_BLOCK_SIZE;
+                    if (chunkIdx < readCtx->StartChunk || (chunkIdx - readCtx->StartChunk) >= readCtx->NumChunks) {
+                        continue;
+                    }
+                    ULONG32 epIdx = (ULONG32)(chunkIdx - readCtx->StartChunk);
+                    ULONG32 wb = NovacacheHashBucket(volId, fileId, chunkIdx, NOVACACHE_WRITE_BUCKETS);
                     
                     ULONG64 chunkStartInRead = 0;
                     if (chunkOffset > offset) {
@@ -2597,7 +2969,7 @@ NovacacheSafePostOperationReadWrite(
                             if (capacity > 0) {
                                 ULONG32 numBuckets = capacity / 4;
                                 if (numBuckets > 0) {
-                                    ULONG32 bucket = NovacacheHashBucket(volId, fileId, chunkOffset / CACHE_BLOCK_SIZE, numBuckets);
+                                    ULONG32 bucket = NovacacheHashBucket(volId, fileId, chunkIdx, numBuckets);
                                     ULONG32 l1Base = bucket * 4;
                                     ULONG64 exactStart = offset + chunkStartInRead;
                                     ULONG32 exactLen = (ULONG32)copyLen;
@@ -2616,10 +2988,23 @@ NovacacheSafePostOperationReadWrite(
                         if (!isCached) {
                             ULONG32 ringFlags = ((ULONG32)ioClass << SHARED_MEM_IO_CLASS_SHIFT) & SHARED_MEM_IO_CLASS_MASK;
                             __try {
-                                NovacacheWriteToSharedRing(volId, offset + chunkStartInRead, (ULONG32)copyLen, ringFlags,
-                                                           (ULONG64)CompletionContext, postOpTick.QuadPart, 
-                                                           fileObject, streamEpoch, (PUCHAR)buffer + chunkStartInRead);
-                                InterlockedIncrement64(&gSharedMemHeader->CachedReadsTotal);
+                                if (NovacacheWriteToSharedRingEx(
+                                        volId,
+                                        offset + chunkStartInRead,
+                                        (ULONG32)copyLen,
+                                        ringFlags,
+                                        readCtx->PreOpTick,
+                                        postOpTick.QuadPart,
+                                        fileObject,
+                                        streamEpoch,
+                                        (PUCHAR)buffer + chunkStartInRead,
+                                        TRUE,
+                                        wb,
+                                        readCtx->ChunkEpochs[epIdx],
+                                        streamCtx,
+                                        NULL)) {
+                                    InterlockedIncrement64(&gSharedMemHeader->CachedReadsTotal);
+                                }
                             } __except (EXCEPTION_EXECUTE_HANDLER) {
                                 KdPrint(("Novacache: Exception in PostOp ring write: 0x%08x\n", GetExceptionCode()));
                             }
@@ -2631,6 +3016,10 @@ NovacacheSafePostOperationReadWrite(
         ReleaseSharedMemReference();
     }
 
+    if (streamCtx != NULL) {
+        FltReleaseContext(streamCtx);
+    }
+    NovacacheFreeReadCtx(readCtx);
     return FLT_POSTOP_FINISHED_PROCESSING;
 }
 
@@ -2829,8 +3218,10 @@ NovacachePortConnect(
         }
     }
 
-    // Reset any stale file fences from previous sessions before enabling accesses
+    // Reset any stale file fences and ring write-bucket fences from previous sessions.
+    // NEVER reset gInflightWriteCount or gBlockWriteEpoch across service reconnects.
     NovacacheResetAllFileFences();
+    RtlZeroMemory((PVOID)gWriteBucketFenceHead, sizeof(gWriteBucketFenceHead));
 
     // Open dynamic L2 path on backend 0 if provided (reference-counted, hot-unplug safe)
     if (ctx->L2Path[0] != L'\0') {
@@ -3137,6 +3528,8 @@ NovacachePreOperationWrite(
     PNOVACACHE_INSTANCE_CONTEXT ctx = NULL;
     NTSTATUS status;
 
+    *CompletionContext = NULL;
+
     status = FltGetInstanceContext(FltObjects->Instance,
                                    (PFLT_CONTEXT *)&ctx);
     if (!NT_SUCCESS(status) || ctx == NULL) {
@@ -3149,77 +3542,10 @@ NovacachePreOperationWrite(
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
-    // For paging writes, we must invalidate the cache entries in the written range to prevent cache incoherency!
-    if (FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO)) {
-        InterlockedIncrement64(&ctx->WriteOps);
-        ULONG32 volId = ctx->VolumeId;
-        ULONG64 offset = Data->Iopb->Parameters.Write.ByteOffset.QuadPart;
-        ULONG length = Data->Iopb->Parameters.Write.Length;
-
-        if (length > 0 && AcquireSharedMemReference()) {
-            ULONG32 capacity = gSharedMemHeader->Capacity;
-            PCACHE_DIRECTORY_ENTRY dir = gCacheDirectory;
-            if (capacity > 0 && dir != NULL) {
-                ULONG32 numBuckets = capacity / 4;
-                ULONG64 startChunk = offset / CACHE_BLOCK_SIZE;
-                ULONG64 endChunk = (offset + length - 1) / CACHE_BLOCK_SIZE;
-                ULONG numChunks = (ULONG)(endChunk - startChunk + 1);
-
-                ULONG64 fileId = 0;
-                // QueryIfMissing = FALSE to avoid deadlocks at paging IRQL
-                if (NT_SUCCESS(NovacacheGetFileId(FltObjects->Instance, FltObjects->FileObject, FALSE, &fileId))) {
-                    PVOID fileObject = (PVOID)fileId;
-                    InterlockedIncrement((volatile LONG *)&gSharedMemHeader->Reserved[0]);
-
-                    if (numBuckets > 0) {
-                        for (ULONG i = 0; i < numChunks; i++) {
-                            ULONG64 chunkOffset = (startChunk + i) * CACHE_BLOCK_SIZE;
-                            ULONG32 bucket = NovacacheHashBucket(volId, fileId, chunkOffset / CACHE_BLOCK_SIZE, numBuckets);
-                            for (ULONG w = 0; w < 4; w++) {
-                                ULONG32 si = bucket * 4 + w;
-                                if (si < capacity && CACHE_DIR_IS_VALID(dir[si].Valid) &&
-                                    dir[si].VolumeId == volId &&
-                                    (dir[si].Offset / CACHE_BLOCK_SIZE) == (chunkOffset / CACHE_BLOCK_SIZE) &&
-                                    dir[si].FileObject == fileObject)
-                                {
-                                    InterlockedExchange((LONG *)&dir[si].Valid, 0);
-                                }
-                            }
-                        }
-                    }
-
-                    // Also invalidate dynamic L2 cache entries matching this chunk range
-                    ULONG32 l2Capacity = gSharedMemHeader->L2Capacity;
-                    PCACHE_DIRECTORY_ENTRY l2Dir = gL2CacheDirectory;
-                    if (l2Capacity > 0 && l2Dir != NULL) {
-                        ULONG32 numL2Buckets = l2Capacity / 4;
-                        if (numL2Buckets > 0) {
-                            for (ULONG i = 0; i < numChunks; i++) {
-                                ULONG64 chunkOffset = (startChunk + i) * CACHE_BLOCK_SIZE;
-                                ULONG32 l2Bucket = NovacacheHashBucket(volId, fileId, chunkOffset / CACHE_BLOCK_SIZE, numL2Buckets);
-                                for (ULONG j = 0; j < 4; j++) {
-                                    ULONG32 s = l2Bucket * 4 + j;
-                                    if (s < l2Capacity && CACHE_DIR_IS_VALID(l2Dir[s].Valid) &&
-                                        l2Dir[s].VolumeId == volId &&
-                                        (l2Dir[s].Offset / CACHE_BLOCK_SIZE) == (chunkOffset / CACHE_BLOCK_SIZE) &&
-                                        l2Dir[s].FileObject == fileObject)
-                                    {
-                                        InterlockedExchange((LONG *)&l2Dir[s].Valid, 0);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            ReleaseSharedMemReference();
-        }
-
-        FltReleaseContext(ctx);
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
     ULONG32 volId = ctx->VolumeId;
+    BOOLEAN isPagingIo = FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO);
+    LONGLONG writeOffsetSigned = Data->Iopb->Parameters.Write.ByteOffset.QuadPart;
+    ULONG length = Data->Iopb->Parameters.Write.Length;
 
     // Skip caching for disabled volumes
     if (!IsVolumeEnabled(volId)) {
@@ -3228,9 +3554,145 @@ NovacachePreOperationWrite(
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
+    if (length == 0) {
+        InterlockedIncrement64(&ctx->WriteOps);
+        FltReleaseContext(ctx);
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    BOOLEAN unknownOffset = (writeOffsetSigned < 0);
+    ULONG64 offset = unknownOffset ? 0 : (ULONG64)writeOffsetSigned;
+    ULONG64 fileId = 0;
+    NTSTATUS fidStatus = NovacacheGetFileId(FltObjects->Instance, FltObjects->FileObject, !isPagingIo, &fileId);
+    if (!NT_SUCCESS(fidStatus)) {
+        fileId = 0;
+    }
+
+    PNOVACACHE_STREAM_CONTEXT streamCtx = NULL;
+    if (!NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject, (PFLT_CONTEXT *)&streamCtx))) {
+        streamCtx = NULL;
+    }
+
+    ULONG32 blockSize = 65536;
+    if (AcquireSharedMemReference()) {
+        if (gSharedMemHeader != NULL && gSharedMemHeader->BlockSize > 0) {
+            blockSize = gSharedMemHeader->BlockSize;
+        }
+        ReleaseSharedMemReference();
+    }
+
+    ULONG64 startChunk = unknownOffset ? 0 : (offset / blockSize);
+    ULONG64 endChunk = unknownOffset ? 0 : ((offset + (ULONG64)length - 1) / blockSize);
+    ULONG64 numChunks64 = unknownOffset ? 0 : (endChunk - startChunk + 1);
+    BOOLEAN wholeFile = (unknownOffset || fileId == 0 || numChunks64 > NOVACACHE_MAX_TRACKED_CHUNKS);
+    ULONG32 numChunks = wholeFile ? 0 : (ULONG32)numChunks64;
+
+    PNOVACACHE_WRITE_CTX wctx = gWriteCtxLookasideInitialized
+        ? (PNOVACACHE_WRITE_CTX)ExAllocateFromNPagedLookasideList(&gWriteCtxLookaside)
+        : (PNOVACACHE_WRITE_CTX)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(NOVACACHE_WRITE_CTX), NOVACACHE_TAG);
+
+    if (wctx == NULL) {
+        // OOM safe degrade: invalidate kernel L1/L2 and fence the file
+        if (fileId != 0 && AcquireSharedMemReference()) {
+            if (!wholeFile) {
+                NovacacheInvalidateBlocksKernel(volId, fileId, startChunk, numChunks);
+            }
+            NovacacheAddFileFence(volId, fileId);
+            ULONG32 ep = 0;
+            if (streamCtx != NULL) {
+                ep = (ULONG32)InterlockedIncrement(&streamCtx->StreamEpoch);
+            }
+            if (gSharedMemHeader != NULL) {
+                InterlockedIncrement((volatile LONG *)&gSharedMemHeader->Reserved[0]);
+            }
+            UCHAR dummy = 0;
+            NovacacheWriteToSharedRing(volId, 0, 0, SHARED_MEM_FLAG_INVALIDATE, 0, 0, (PVOID)fileId, ep, &dummy);
+            ReleaseSharedMemReference();
+        }
+        if (streamCtx != NULL) FltReleaseContext(streamCtx);
+        InterlockedIncrement64(&ctx->WriteOps);
+        FltReleaseContext(ctx);
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    LARGE_INTEGER perfFreq;
+    LARGE_INTEGER now = KeQueryPerformanceCounter(&perfFreq);
+
+    wctx->PreOpTick = (ULONG64)now.QuadPart;
+    wctx->FileId = fileId;
+    wctx->StartChunk = startChunk;
+    wctx->VolumeId = volId;
+    wctx->NumChunks = numChunks;
+    wctx->PreEpochFirst = 0;
+    wctx->StreamCtx = streamCtx; // transfers reference if non-NULL
+    wctx->WholeFile = wholeFile;
+    wctx->IsPagingIo = isPagingIo;
+    wctx->IsFsctl = FALSE;
+
+    if (wholeFile) {
+        if (streamCtx != NULL) {
+            InterlockedIncrement(&streamCtx->WholeFileActiveWrites);
+        }
+        if (fileId != 0) {
+            NovacacheAddFileFence(volId, fileId);
+        }
+    } else {
+        for (ULONG32 i = 0; i < numChunks; i++) {
+            ULONG32 wb = NovacacheHashBucket(volId, fileId, startChunk + i, NOVACACHE_WRITE_BUCKETS);
+            InterlockedIncrement(&gInflightWriteCount[wb]);
+            ULONG32 ep = (ULONG32)InterlockedIncrement(&gBlockWriteEpoch[wb]);
+            if (i == 0) {
+                wctx->PreEpochFirst = ep;
+            }
+        }
+        if (AcquireSharedMemReference()) {
+            NovacacheInvalidateBlocksKernel(volId, fileId, startChunk, numChunks);
+            ReleaseSharedMemReference();
+        }
+    }
+
+    if (isPagingIo) {
+        // Push invalidation right here in PreOp (<= APC_LEVEL) so PostOp at DISPATCH_LEVEL
+        // only needs to touch non-paged counters and free wctx.
+        if (fileId != 0 && KeGetCurrentIrql() <= APC_LEVEL && AcquireSharedMemReference()) {
+            if (wholeFile) {
+                ULONG32 ep = (streamCtx != NULL) ? (ULONG32)InterlockedIncrement(&streamCtx->StreamEpoch) : 0;
+                if (gSharedMemHeader != NULL) {
+                    InterlockedIncrement((volatile LONG *)&gSharedMemHeader->Reserved[0]);
+                }
+                UCHAR dummy = 0;
+                (VOID)NovacacheWriteToSharedRingEx(volId, 0, 0, SHARED_MEM_FLAG_INVALIDATE, 0, 0, (PVOID)fileId, ep, &dummy, FALSE, 0, 0, NULL, NULL);
+            } else {
+                UCHAR dummy = 0;
+                for (ULONG32 i = 0; i < numChunks; i++) {
+                    ULONG64 chunkOffset = (startChunk + i) * blockSize;
+                    ULONG32 wb = NovacacheHashBucket(volId, fileId, startChunk + i, NOVACACHE_WRITE_BUCKETS);
+                    ULONG64 writtenHead = 0;
+                    if (NovacacheWriteToSharedRingEx(volId, chunkOffset, 1, SHARED_MEM_FLAG_WRITE_THROUGH, 0, 0, (PVOID)fileId, 0, &dummy, FALSE, 0, 0, NULL, &writtenHead)) {
+                        NovacacheAdvanceBucketFence(wb, writtenHead);
+                    } else {
+                        NovacacheAddFileFence(volId, fileId);
+                        NovacacheAdvanceBucketFence(wb, 0xFFFFFFFFFFFFFFFFULL);
+                    }
+                }
+            }
+            ReleaseSharedMemReference();
+        } else if (fileId != 0 && !wholeFile) {
+            NovacacheAddFileFence(volId, fileId);
+            for (ULONG32 i = 0; i < numChunks; i++) {
+                ULONG32 wb = NovacacheHashBucket(volId, fileId, startChunk + i, NOVACACHE_WRITE_BUCKETS);
+                NovacacheAdvanceBucketFence(wb, 0xFFFFFFFFFFFFFFFFULL);
+            }
+        }
+
+        InterlockedIncrement64(&ctx->WriteOps);
+        FltReleaseContext(ctx);
+        *CompletionContext = wctx;
+        return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+    }
+
     // Lock user buffer if it's user-mode and we don't have MDL yet, so it is safe in PostOp
-    ULONG length = Data->Iopb->Parameters.Write.Length;
-    if (length > 0 && FLT_IS_IRP_OPERATION(Data)) {
+    if (FLT_IS_IRP_OPERATION(Data)) {
         if (Data->Iopb->Parameters.Write.MdlAddress == NULL) {
             PVOID rawBuffer = Data->Iopb->Parameters.Write.WriteBuffer;
             if (rawBuffer != NULL && (ULONG_PTR)rawBuffer < MmUserProbeAddress) {
@@ -3246,18 +3708,17 @@ NovacachePreOperationWrite(
     InterlockedIncrement64(&ctx->WriteOps);
     FltReleaseContext(ctx);
 
-    LARGE_INTEGER perfFreq;
-    LARGE_INTEGER now = KeQueryPerformanceCounter(&perfFreq);
-
-    *CompletionContext = (PVOID)now.QuadPart;
+    *CompletionContext = wctx;
     return FLT_PREOP_SUCCESS_WITH_CALLBACK;
 }
 
 /*-------------------------------------------------
    Post-operation callback for IRP_MJ_WRITE
-   After disk write succeeds, write-allocate to L1 cache
-   and push to ring. Uses WRITE_BACK flag when write-back
-   mode is enabled (dirty tracking), WRITE_THROUGH otherwise.
+   Kernel NEVER writes data directly to shared L1 gCacheData;
+   Rust is the single writer. Kernel invalidates L1/L2,
+   pushes fence-tracked invalidation or solo 64KB write-alloc
+   to the ring, and releases wctx LAST so gInflightWriteCount
+   stays >= 1 until after gWriteBucketFenceHead is published.
 -------------------------------------------------*/
 FLT_POSTOP_CALLBACK_STATUS
 NovacachePostOperationWrite(
@@ -3267,15 +3728,29 @@ NovacachePostOperationWrite(
     _In_ FLT_POST_OPERATION_FLAGS Flags
     )
 {
+    PNOVACACHE_WRITE_CTX wctx = (PNOVACACHE_WRITE_CTX)CompletionContext;
+    if (wctx == NULL) {
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    // Paging writes already invalidated & pushed in PreOp; release non-paged state safely at any IRQL.
+    if (wctx->IsPagingIo) {
+        NovacacheReleaseWriteCtx(wctx);
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
     if (Flags & FLTFL_POST_OPERATION_DRAINING) {
+        NovacacheReleaseWriteCtx(wctx);
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
     if (!NT_SUCCESS(Data->IoStatus.Status) || Data->IoStatus.Information == 0) {
+        NovacacheReleaseWriteCtx(wctx);
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
     if (!NovacacheIsCacheableFileObject(FltObjects)) {
+        NovacacheReleaseWriteCtx(wctx);
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
@@ -3297,12 +3772,21 @@ NovacachePostOperationWrite(
             {
                 return retStatus;
             }
+            // Could not defer safely: poison bucket fences (non-paged atomic write) so cache stays safe
+            if (!wctx->WholeFile) {
+                for (ULONG32 i = 0; i < wctx->NumChunks; i++) {
+                    ULONG32 wb = NovacacheHashBucket(wctx->VolumeId, wctx->FileId, wctx->StartChunk + i, NOVACACHE_WRITE_BUCKETS);
+                    NovacacheAdvanceBucketFence(wb, 0xFFFFFFFFFFFFFFFFULL);
+                }
+            }
+            NovacacheReleaseWriteCtx(wctx);
             return FLT_POSTOP_FINISHED_PROCESSING;
         } else {
             return NovacacheSafePostOperationWrite(Data, FltObjects, CompletionContext, Flags);
         }
     }
 
+    NovacacheReleaseWriteCtx(wctx);
     return FLT_POSTOP_FINISHED_PROCESSING;
 }
 
@@ -3317,219 +3801,392 @@ NovacacheSafePostOperationWrite(
     UNREFERENCED_PARAMETER(FltObjects);
     UNREFERENCED_PARAMETER(Flags);
 
-    if (!NT_SUCCESS(Data->IoStatus.Status) || Data->IoStatus.Information == 0) {
+    PNOVACACHE_WRITE_CTX wctx = (PNOVACACHE_WRITE_CTX)CompletionContext;
+    if (wctx == NULL) {
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
-    PVOID fileObject = NULL;
-    ULONG64 fileId = 0;
-    if (Data->Iopb->TargetFileObject == NULL) {
+    if (!NT_SUCCESS(Data->IoStatus.Status) || Data->IoStatus.Information == 0) {
+        NovacacheReleaseWriteCtx(wctx);
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
+
+    ULONG64 fileId = wctx->FileId;
+    ULONG32 volId = wctx->VolumeId;
     UCHAR ioClass = IO_CLASS_NORMAL;
     ULONG32 streamEpoch = 0;
-    if (!NT_SUCCESS(NovacacheGetFileIdAndClass(Data->Iopb->TargetInstance, Data->Iopb->TargetFileObject, TRUE, &fileId, &ioClass, &streamEpoch))) {
-        return FLT_POSTOP_FINISHED_PROCESSING;
-    }
-    fileObject = (PVOID)fileId;
-
-    PNOVACACHE_INSTANCE_CONTEXT ctx = NULL;
-    NTSTATUS ctxStatus = FltGetInstanceContext(Data->Iopb->TargetInstance, (PFLT_CONTEXT *)&ctx);
-    ULONG32 volId = 0;
-    if (NT_SUCCESS(ctxStatus) && ctx != NULL) {
-        volId = ctx->VolumeId;
-        FltReleaseContext(ctx);
+    if (Data->Iopb->TargetFileObject != NULL) {
+        ULONG64 queriedId = 0;
+        if (NT_SUCCESS(NovacacheGetFileIdAndClass(Data->Iopb->TargetInstance, Data->Iopb->TargetFileObject, FALSE, &queriedId, &ioClass, &streamEpoch))) {
+            if (fileId == 0) {
+                fileId = queriedId;
+            }
+        }
     }
 
-    if (!IsVolumeEnabled(volId)) {
+    if (fileId == 0) {
+        NovacacheReleaseWriteCtx(wctx);
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
-    if (AcquireSharedMemReference()) {
+    PVOID fileObject = (PVOID)fileId;
+
+    if (IsVolumeEnabled(volId) && AcquireSharedMemReference()) {
         PVOID buffer = NULL;
         ULONG length = (ULONG)Data->IoStatus.Information;
         BOOLEAN writeBackEnabled = (gSharedMemHeader->WriteBackEnabled != 0);
+        ULONG32 blockSize = CACHE_BLOCK_SIZE;
 
         if (Data->Iopb->Parameters.Write.MdlAddress != NULL) {
             buffer = MmGetSystemAddressForMdlSafe(Data->Iopb->Parameters.Write.MdlAddress, NormalPagePriority | MdlMappingNoExecute);
         } else {
             PVOID rawBuffer = Data->Iopb->Parameters.Write.WriteBuffer;
             if (!FLT_IS_IRP_OPERATION(Data)) {
-                // FastIo runs in original thread context; safe inside __try
                 buffer = rawBuffer;
             } else if (rawBuffer != NULL && (ULONG_PTR)rawBuffer >= MmUserProbeAddress) {
                 buffer = rawBuffer;
             }
         }
 
-        if (length > 0) {
-            ULONG64 offset = Data->Iopb->Parameters.Write.ByteOffset.QuadPart;
-            if ((LONGLONG)offset >= 0) {
-                NovacacheSetStreamEof(Data->Iopb->TargetInstance, Data->Iopb->TargetFileObject, (LONGLONG)(offset + length), TRUE);
-            }
-            ULONG64 startChunk = offset / CACHE_BLOCK_SIZE;
-            ULONG64 endChunk = (offset + length - 1) / CACHE_BLOCK_SIZE;
-            ULONG numChunks = (ULONG)(endChunk - startChunk + 1);
+        ULONG64 offset = (ULONG64)Data->Iopb->Parameters.Write.ByteOffset.QuadPart;
+        if (Data->Iopb->Parameters.Write.ByteOffset.QuadPart >= 0 && length > 0) {
+            NovacacheSetStreamEof(Data->Iopb->TargetInstance, Data->Iopb->TargetFileObject, (LONGLONG)(offset + length), TRUE);
+        }
+
+        if (wctx->WholeFile) {
+            NovacacheAddFileFence(volId, fileId);
+            ULONG32 newStreamEpoch = (wctx->StreamCtx != NULL)
+                ? (ULONG32)InterlockedIncrement(&wctx->StreamCtx->StreamEpoch)
+                : streamEpoch;
+            InterlockedIncrement((volatile LONG *)&gSharedMemHeader->Reserved[0]);
+            UCHAR dummyData = 0;
+            (VOID)NovacacheWriteToSharedRingEx(volId, 0, 0, SHARED_MEM_FLAG_INVALIDATE, 0, 0, fileObject, newStreamEpoch, &dummyData, FALSE, 0, 0, NULL, NULL);
+        } else {
+            NovacacheInvalidateBlocksKernel(volId, fileId, wctx->StartChunk, wctx->NumChunks);
+
+            ULONG32 wb0 = NovacacheHashBucket(volId, fileId, wctx->StartChunk, NOVACACHE_WRITE_BUCKETS);
+            BOOLEAN isSoloWrite = (wctx->NumChunks == 1 &&
+                                   InterlockedCompareExchange(&gInflightWriteCount[wb0], 0, 0) == 1 &&
+                                   (ULONG32)InterlockedCompareExchange(&gBlockWriteEpoch[wb0], 0, 0) == wctx->PreEpochFirst);
+
+            ULONG64 ringUsed = gSharedMemHeader->Head - gSharedMemHeader->Tail;
+            ULONG32 ringCap = gSharedMemHeader->RingCapacity;
+            BOOLEAN ringHasPayloadHeadroom = (ringUsed < ((ULONG64)ringCap * 3ULL) / 4ULL);
+
+            LARGE_INTEGER perfFreq;
+            LARGE_INTEGER postOpTick = KeQueryPerformanceCounter(&perfFreq);
             UCHAR dummyData = 0;
 
-            for (ULONG i = 0; i < numChunks; i++) {
-                ULONG64 chunkOffset = (startChunk + i) * CACHE_BLOCK_SIZE;
-                
-                ULONG64 chunkStartInWrite = 0;
-                if (chunkOffset > offset) {
-                    chunkStartInWrite = chunkOffset - offset;
-                }
-                
-                ULONG64 chunkDataOffset = 0;
-                if (offset > chunkOffset) {
-                    chunkDataOffset = offset - chunkOffset;
-                }
-                
-                ULONG64 copyLen = CACHE_BLOCK_SIZE - chunkDataOffset;
+            for (ULONG32 i = 0; i < wctx->NumChunks; i++) {
+                ULONG64 chunkIdx = wctx->StartChunk + i;
+                ULONG64 chunkOffset = chunkIdx * blockSize;
+                ULONG64 chunkStartInWrite = (chunkOffset > offset) ? (chunkOffset - offset) : 0;
+                ULONG64 chunkDataOffset = (offset > chunkOffset) ? (offset - chunkOffset) : 0;
+                ULONG64 copyLen = (blockSize > chunkDataOffset) ? (blockSize - chunkDataOffset) : 0;
                 if (chunkStartInWrite + copyLen > length) {
-                    copyLen = length - chunkStartInWrite;
+                    copyLen = (length > chunkStartInWrite) ? (length - chunkStartInWrite) : 0;
                 }
 
-                if (copyLen > 0) {
-                    // Update L1 cache in shared memory if chunk is block-aligned AND we have valid buffer
-                    if (buffer != NULL && copyLen == CACHE_BLOCK_SIZE && chunkDataOffset == 0) {
-                        PCACHE_DIRECTORY_ENTRY dir = gCacheDirectory;
-                        PUCHAR cacheData = gCacheData;
-                        ULONG32 capacity = gSharedMemHeader->Capacity;
-                        if (dir && cacheData && capacity > 0) {
-                            ULONG32 numBuckets = capacity / 4;
-                            if (numBuckets > 0) {
-                                ULONG32 bucket = NovacacheHashBucket(volId, fileId, chunkOffset / CACHE_BLOCK_SIZE, numBuckets);
-                                ULONG32 l1Base = bucket * 4;
-                                ULONG32 targetSlot = l1Base;
-                                BOOLEAN foundSlot = FALSE;
-                                ULONG32 minFreq = 0xFFFFFFFF;
-                                ULONG64 minSeq = 0xFFFFFFFFFFFFFFFFULL;
+                ULONG32 wb = NovacacheHashBucket(volId, fileId, chunkIdx, NOVACACHE_WRITE_BUCKETS);
+                BOOLEAN sendFullPayload = (isSoloWrite &&
+                                           ringHasPayloadHeadroom &&
+                                           buffer != NULL &&
+                                           copyLen == blockSize &&
+                                           chunkDataOffset == 0);
+                ULONG32 ringFlags = (sendFullPayload && writeBackEnabled)
+                    ? SHARED_MEM_FLAG_WRITE_BACK
+                    : SHARED_MEM_FLAG_WRITE_THROUGH;
+                ringFlags |= ((ULONG32)ioClass << SHARED_MEM_IO_CLASS_SHIFT) & SHARED_MEM_IO_CLASS_MASK;
 
-                                for (ULONG32 w = 0; w < 4; w++) {
-                                    ULONG32 si = l1Base + w;
-                                    if (si < capacity) {
-                                        ULONG32 v = dir[si].Valid;
-                                        if (CACHE_DIR_IS_VALID(v) &&
-                                            dir[si].VolumeId == volId &&
-                                            dir[si].Offset == chunkOffset &&
-                                            dir[si].FileObject == fileObject)
-                                        {
-                                            targetSlot = si;
-                                            foundSlot = TRUE;
-                                            break;
-                                        }
-                                        if (!CACHE_DIR_IS_VALID(v)) {
-                                            targetSlot = si;
-                                            foundSlot = TRUE;
-                                        } else if (!foundSlot) {
-                                            ULONG32 freq = CACHE_DIR_GET_FREQ(v);
-                                            ULONG64 seq = dir[si].SequenceNum;
-                                            if (freq < minFreq || (freq == minFreq && seq < minSeq)) {
-                                                minFreq = freq;
-                                                minSeq = seq;
-                                                targetSlot = si;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                PUCHAR slotPtr = cacheData + ((ULONG64)targetSlot * CACHE_BLOCK_SIZE);
-
-                                __try {
-                                    InterlockedExchange((LONG *)&dir[targetSlot].Valid, 0);
-                                    InterlockedIncrement64((volatile LONG64 *)&dir[targetSlot].SequenceNum);
-                                    KeMemoryBarrier();
-                                    RtlCopyMemory(slotPtr, (PUCHAR)buffer + chunkStartInWrite, (SIZE_T)copyLen);
-                                    dir[targetSlot].Offset = chunkOffset;
-                                    dir[targetSlot].VolumeId = volId;
-                                    dir[targetSlot].SlotIndex = targetSlot;
-                                    dir[targetSlot].Length = (ULONG32)copyLen;
-                                    dir[targetSlot].FileObject = fileObject;
-                                    InterlockedIncrement64((volatile LONG64 *)&dir[targetSlot].SequenceNum);
-                                    KeMemoryBarrier();
-                                    InterlockedExchange((LONG *)&dir[targetSlot].Valid, 1);
-                                } __except (EXCEPTION_EXECUTE_HANDLER) {
-                                    InterlockedExchange((LONG *)&dir[targetSlot].Valid, 0);
-                                }
-                            }
-                        }
+                ULONG64 writtenHead = 0;
+                BOOLEAN ok = FALSE;
+                __try {
+                    if (sendFullPayload) {
+                        ok = NovacacheWriteToSharedRingEx(
+                            volId, chunkOffset, (ULONG32)copyLen, ringFlags,
+                            wctx->PreOpTick, postOpTick.QuadPart, fileObject, streamEpoch,
+                            (PUCHAR)buffer + chunkStartInWrite,
+                            FALSE, 0, 0, NULL, &writtenHead);
                     } else {
-                        // Sub-block write OR null buffer: invalidate L1 slot if it exists
-                        PCACHE_DIRECTORY_ENTRY dir = gCacheDirectory;
-                        ULONG32 capacity = gSharedMemHeader->Capacity;
-                        if (dir && capacity > 0) {
-                            ULONG32 numBuckets = capacity / 4;
-                            if (numBuckets > 0) {
-                                ULONG32 bucket = NovacacheHashBucket(volId, fileId, chunkOffset / CACHE_BLOCK_SIZE, numBuckets);
-                                for (ULONG32 w = 0; w < 4; w++) {
-                                    ULONG32 si = bucket * 4 + w;
-                                    if (si < capacity && CACHE_DIR_IS_VALID(dir[si].Valid) &&
-                                        dir[si].VolumeId == volId &&
-                                        (dir[si].Offset / CACHE_BLOCK_SIZE) == (chunkOffset / CACHE_BLOCK_SIZE) &&
-                                        dir[si].FileObject == fileObject)
-                                    {
-                                        InterlockedExchange((LONG *)&dir[si].Valid, 0);
-                                    }
-                                }
-                            }
-                        }
+                        ok = NovacacheWriteToSharedRingEx(
+                            volId, chunkOffset, 1, ringFlags,
+                            wctx->PreOpTick, postOpTick.QuadPart, fileObject, streamEpoch,
+                            &dummyData,
+                            FALSE, 0, 0, NULL, &writtenHead);
                     }
-
-                    // Synchronously invalidate matching 4-way L2 bucket so stale L2 blocks are never served
-                    {
-                        ULONG32 l2Cap = gSharedMemHeader->L2Capacity;
-                        PCACHE_DIRECTORY_ENTRY l2Dir = gL2CacheDirectory;
-                        if (l2Dir != NULL && l2Cap >= 4) {
-                            ULONG32 numL2Buckets = l2Cap / 4;
-                            ULONG64 blkIdx = chunkOffset / CACHE_BLOCK_SIZE;
-                            ULONG32 l2Bucket = NovacacheHashBucket(volId, fileId, blkIdx, numL2Buckets);
-                            for (ULONG32 w = 0; w < 4; w++) {
-                                ULONG32 si = l2Bucket * 4 + w;
-                                if (si < l2Cap && CACHE_DIR_IS_VALID(l2Dir[si].Valid) &&
-                                    l2Dir[si].VolumeId == volId &&
-                                    (l2Dir[si].Offset / CACHE_BLOCK_SIZE) == blkIdx &&
-                                    l2Dir[si].FileObject == fileObject)
-                                {
-                                    InterlockedExchange((volatile LONG *)&l2Dir[si].Valid, 0);
-                                }
-                            }
-                        }
+                    InterlockedIncrement64(&gSharedMemHeader->CachedWritesTotal);
+                    if (ok && sendFullPayload && writeBackEnabled && ioClass != IO_CLASS_BYPASS_L2) {
+                        InterlockedIncrement((volatile LONG *)&gSharedMemHeader->DirtyCount);
                     }
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    ok = FALSE;
+                }
 
-                    // Push to shared memory ring buffer
-                    {
-                        LARGE_INTEGER perfFreq;
-                        LARGE_INTEGER postOpTick = KeQueryPerformanceCounter(&perfFreq);
-
-                        ULONG32 ringFlags = writeBackEnabled ?
-                            SHARED_MEM_FLAG_WRITE_BACK : SHARED_MEM_FLAG_WRITE_THROUGH;
-                        ringFlags |= ((ULONG32)ioClass << SHARED_MEM_IO_CLASS_SHIFT) & SHARED_MEM_IO_CLASS_MASK;
-
-                        __try {
-                            if (buffer != NULL) {
-                                NovacacheWriteToSharedRing(volId, chunkOffset, (ULONG32)copyLen, ringFlags,
-                                                           (ULONG64)CompletionContext, postOpTick.QuadPart,
-                                                           fileObject, streamEpoch, (PUCHAR)buffer + chunkStartInWrite);
-                            } else {
-                                // If buffer is NULL, send a 1-byte dummy write to force the Rust service to invalidate L2
-                                NovacacheWriteToSharedRing(volId, chunkOffset, 1, ringFlags,
-                                                           (ULONG64)CompletionContext, postOpTick.QuadPart,
-                                                           fileObject, streamEpoch, &dummyData);
-                            }
-                            InterlockedIncrement64(&gSharedMemHeader->CachedWritesTotal);
-                            if (writeBackEnabled) {
-                                InterlockedIncrement((volatile LONG *)&gSharedMemHeader->DirtyCount);
-                            }
-                        } __except (EXCEPTION_EXECUTE_HANDLER) {
-                        }
-                    }
+                if (ok) {
+                    NovacacheAdvanceBucketFence(wb, writtenHead);
+                } else {
+                    NovacacheAddFileFence(volId, fileId);
+                    NovacacheAdvanceBucketFence(wb, 0xFFFFFFFFFFFFFFFFULL);
                 }
             }
         }
         ReleaseSharedMemReference();
+    } else if (IsVolumeEnabled(volId) && !wctx->WholeFile) {
+        NovacacheAddFileFence(volId, fileId);
+        for (ULONG32 i = 0; i < wctx->NumChunks; i++) {
+            ULONG32 wb = NovacacheHashBucket(volId, fileId, wctx->StartChunk + i, NOVACACHE_WRITE_BUCKETS);
+            NovacacheAdvanceBucketFence(wb, 0xFFFFFFFFFFFFFFFFULL);
+        }
     }
 
+    // Release LAST so gInflightWriteCount[wb] remains >= 1 until after gWriteBucketFenceHead[wb] is updated.
+    NovacacheReleaseWriteCtx(wctx);
+    return FLT_POSTOP_FINISHED_PROCESSING;
+}
+
+/*-------------------------------------------------
+   File System Control (FSCTL) callbacks
+   Invalidates L1/L2 for sparse zero-data (VHDX TRIM/discard),
+   duplicate extents, offload write, compression, and file-level trim.
+-------------------------------------------------*/
+FLT_PREOP_CALLBACK_STATUS
+NovacachePreOperationFsControl(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_    PCFLT_RELATED_OBJECTS FltObjects,
+    _Out_   PVOID *CompletionContext
+    )
+{
+    *CompletionContext = NULL;
+
+    if (Data->Iopb->MinorFunction != IRP_MN_USER_FS_REQUEST) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    ULONG fsctl = Data->Iopb->Parameters.FileSystemControl.Buffered.FsControlCode;
+    BOOLEAN isZeroData = (fsctl == FSCTL_SET_ZERO_DATA);
+    if (!isZeroData &&
+        fsctl != FSCTL_DUPLICATE_EXTENTS_TO_FILE &&
+        fsctl != FSCTL_DUPLICATE_EXTENTS_TO_FILE_EX &&
+        fsctl != FSCTL_OFFLOAD_WRITE &&
+        fsctl != FSCTL_SET_COMPRESSION &&
+        fsctl != FSCTL_FILE_LEVEL_TRIM) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    if (!NovacacheIsCacheableFileObject(FltObjects)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    PNOVACACHE_INSTANCE_CONTEXT ctx = NULL;
+    if (!NT_SUCCESS(FltGetInstanceContext(FltObjects->Instance, (PFLT_CONTEXT *)&ctx)) || ctx == NULL) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    ULONG32 volId = ctx->VolumeId;
+    FltReleaseContext(ctx);
+
+    if (!IsVolumeEnabled(volId)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    ULONG64 fileId = 0;
+    if (!NT_SUCCESS(NovacacheGetFileId(FltObjects->Instance, FltObjects->FileObject, TRUE, &fileId))) {
+        fileId = 0;
+    }
+    PNOVACACHE_STREAM_CONTEXT streamCtx = NULL;
+    if (!NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject, (PFLT_CONTEXT *)&streamCtx))) {
+        streamCtx = NULL;
+    }
+
+    ULONG32 blockSize = 65536;
+    if (AcquireSharedMemReference()) {
+        if (gSharedMemHeader != NULL && gSharedMemHeader->BlockSize > 0) {
+            blockSize = gSharedMemHeader->BlockSize;
+        }
+        ReleaseSharedMemReference();
+    }
+
+    BOOLEAN wholeFile = TRUE;
+    ULONG64 startChunk = 0;
+    ULONG32 numChunks = 0;
+
+    if (isZeroData && fileId != 0) {
+        PVOID inBuf = Data->Iopb->Parameters.FileSystemControl.Buffered.SystemBuffer;
+        ULONG inLen = Data->Iopb->Parameters.FileSystemControl.Buffered.InputBufferLength;
+        if (inBuf != NULL && inLen >= sizeof(NOVACACHE_ZERO_DATA_INFO)) {
+            NOVACACHE_ZERO_DATA_INFO zdi;
+            BOOLEAN copied = FALSE;
+            __try {
+                RtlCopyMemory(&zdi, inBuf, sizeof(zdi));
+                copied = TRUE;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                copied = FALSE;
+            }
+            if (copied) {
+                if (zdi.BeyondFinalZero.QuadPart <= zdi.FileOffset.QuadPart) {
+                    if (streamCtx != NULL) FltReleaseContext(streamCtx);
+                    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+                }
+                if (zdi.FileOffset.QuadPart >= 0) {
+                    ULONG64 sc = (ULONG64)zdi.FileOffset.QuadPart / blockSize;
+                    ULONG64 ec = ((ULONG64)zdi.BeyondFinalZero.QuadPart - 1) / blockSize;
+                    if (ec >= sc && (ec - sc + 1) <= NOVACACHE_MAX_TRACKED_CHUNKS) {
+                        wholeFile = FALSE;
+                        startChunk = sc;
+                        numChunks = (ULONG32)(ec - sc + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    PNOVACACHE_WRITE_CTX wctx = gWriteCtxLookasideInitialized
+        ? (PNOVACACHE_WRITE_CTX)ExAllocateFromNPagedLookasideList(&gWriteCtxLookaside)
+        : (PNOVACACHE_WRITE_CTX)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(NOVACACHE_WRITE_CTX), NOVACACHE_TAG);
+
+    if (wctx == NULL) {
+        if (fileId != 0 && AcquireSharedMemReference()) {
+            NovacacheAddFileFence(volId, fileId);
+            ULONG32 ep = (streamCtx != NULL) ? (ULONG32)InterlockedIncrement(&streamCtx->StreamEpoch) : 0;
+            if (gSharedMemHeader != NULL) {
+                InterlockedIncrement((volatile LONG *)&gSharedMemHeader->Reserved[0]);
+            }
+            UCHAR dummy = 0;
+            NovacacheWriteToSharedRing(volId, 0, 0, SHARED_MEM_FLAG_INVALIDATE, 0, 0, (PVOID)fileId, ep, &dummy);
+            ReleaseSharedMemReference();
+        }
+        if (streamCtx != NULL) FltReleaseContext(streamCtx);
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+
+    wctx->PreOpTick = 0;
+    wctx->FileId = fileId;
+    wctx->StartChunk = startChunk;
+    wctx->VolumeId = volId;
+    wctx->NumChunks = numChunks;
+    wctx->PreEpochFirst = 0;
+    wctx->StreamCtx = streamCtx;
+    wctx->WholeFile = wholeFile;
+    wctx->IsPagingIo = FALSE;
+    wctx->IsFsctl = TRUE;
+
+    if (wholeFile) {
+        if (streamCtx != NULL) {
+            InterlockedIncrement(&streamCtx->WholeFileActiveWrites);
+        }
+        if (fileId != 0) {
+            NovacacheAddFileFence(volId, fileId);
+        }
+    } else {
+        for (ULONG32 i = 0; i < numChunks; i++) {
+            ULONG32 wb = NovacacheHashBucket(volId, fileId, startChunk + i, NOVACACHE_WRITE_BUCKETS);
+            InterlockedIncrement(&gInflightWriteCount[wb]);
+            InterlockedIncrement(&gBlockWriteEpoch[wb]);
+        }
+        if (AcquireSharedMemReference()) {
+            NovacacheInvalidateBlocksKernel(volId, fileId, startChunk, numChunks);
+            ReleaseSharedMemReference();
+        }
+    }
+
+    *CompletionContext = wctx;
+    return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+}
+
+FLT_POSTOP_CALLBACK_STATUS
+NovacachePostOperationFsControl(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _In_ PVOID CompletionContext,
+    _In_ FLT_POST_OPERATION_FLAGS Flags
+    )
+{
+    PNOVACACHE_WRITE_CTX wctx = (PNOVACACHE_WRITE_CTX)CompletionContext;
+    if (wctx == NULL) {
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    if ((Flags & FLTFL_POST_OPERATION_DRAINING) || !NT_SUCCESS(Data->IoStatus.Status)) {
+        NovacacheReleaseWriteCtx(wctx);
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    if (KeGetCurrentIrql() == DISPATCH_LEVEL) {
+        FLT_POSTOP_CALLBACK_STATUS retStatus;
+        if (FltDoCompletionProcessingWhenSafe(
+                Data,
+                FltObjects,
+                CompletionContext,
+                Flags,
+                NovacacheSafePostOperationFsControl,
+                &retStatus
+            ))
+        {
+            return retStatus;
+        }
+        if (!wctx->WholeFile) {
+            for (ULONG32 i = 0; i < wctx->NumChunks; i++) {
+                ULONG32 wb = NovacacheHashBucket(wctx->VolumeId, wctx->FileId, wctx->StartChunk + i, NOVACACHE_WRITE_BUCKETS);
+                NovacacheAdvanceBucketFence(wb, 0xFFFFFFFFFFFFFFFFULL);
+            }
+        }
+        NovacacheReleaseWriteCtx(wctx);
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    return NovacacheSafePostOperationFsControl(Data, FltObjects, CompletionContext, Flags);
+}
+
+FLT_POSTOP_CALLBACK_STATUS
+NovacacheSafePostOperationFsControl(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _In_ PVOID CompletionContext,
+    _In_ FLT_POST_OPERATION_FLAGS Flags
+    )
+{
+    UNREFERENCED_PARAMETER(Data);
+    UNREFERENCED_PARAMETER(FltObjects);
+    UNREFERENCED_PARAMETER(Flags);
+
+    PNOVACACHE_WRITE_CTX wctx = (PNOVACACHE_WRITE_CTX)CompletionContext;
+    if (wctx == NULL) {
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    ULONG32 volId = wctx->VolumeId;
+    ULONG64 fileId = wctx->FileId;
+    if (fileId != 0 && IsVolumeEnabled(volId) && AcquireSharedMemReference()) {
+        ULONG32 blockSize = CACHE_BLOCK_SIZE;
+        UCHAR dummy = 0;
+        if (wctx->WholeFile) {
+            NovacacheAddFileFence(volId, fileId);
+            ULONG32 ep = (wctx->StreamCtx != NULL) ? (ULONG32)InterlockedIncrement(&wctx->StreamCtx->StreamEpoch) : 0;
+            InterlockedIncrement((volatile LONG *)&gSharedMemHeader->Reserved[0]);
+            (VOID)NovacacheWriteToSharedRingEx(volId, 0, 0, SHARED_MEM_FLAG_INVALIDATE, 0, 0, (PVOID)fileId, ep, &dummy, FALSE, 0, 0, NULL, NULL);
+        } else {
+            NovacacheInvalidateBlocksKernel(volId, fileId, wctx->StartChunk, wctx->NumChunks);
+            for (ULONG32 i = 0; i < wctx->NumChunks; i++) {
+                ULONG64 chunkOffset = (wctx->StartChunk + i) * blockSize;
+                ULONG32 wb = NovacacheHashBucket(volId, fileId, wctx->StartChunk + i, NOVACACHE_WRITE_BUCKETS);
+                ULONG64 writtenHead = 0;
+                if (NovacacheWriteToSharedRingEx(volId, chunkOffset, 1, SHARED_MEM_FLAG_WRITE_THROUGH, 0, 0, (PVOID)fileId, 0, &dummy, FALSE, 0, 0, NULL, &writtenHead)) {
+                    NovacacheAdvanceBucketFence(wb, writtenHead);
+                } else {
+                    NovacacheAddFileFence(volId, fileId);
+                    NovacacheAdvanceBucketFence(wb, 0xFFFFFFFFFFFFFFFFULL);
+                }
+            }
+        }
+        ReleaseSharedMemReference();
+    } else if (fileId != 0 && !wctx->WholeFile) {
+        NovacacheAddFileFence(volId, fileId);
+        for (ULONG32 i = 0; i < wctx->NumChunks; i++) {
+            ULONG32 wb = NovacacheHashBucket(volId, fileId, wctx->StartChunk + i, NOVACACHE_WRITE_BUCKETS);
+            NovacacheAdvanceBucketFence(wb, 0xFFFFFFFFFFFFFFFFULL);
+        }
+    }
+
+    NovacacheReleaseWriteCtx(wctx);
     return FLT_POSTOP_FINISHED_PROCESSING;
 }
 
@@ -3606,6 +4263,7 @@ NovacachePreOperationSetInfo(
 
     if (infoClass == FileEndOfFileInformation ||
         infoClass == FileAllocationInformation ||
+        infoClass == FileValidDataLengthInformation ||
         infoClass == FileDispositionInformation ||
         infoClass == FileDispositionInformationEx)
     {
@@ -3654,7 +4312,17 @@ NovacachePreOperationSetInfo(
                             ULONG32 bs = gSharedMemHeader->BlockSize;
                             if (bs > 0 && cachedEof > 0 && (cachedEof % bs) != 0) {
                                 ULONG64 tailBlk = (ULONG64)cachedEof / bs;
+                                ULONG32 wb = NovacacheHashBucket(volId, fileId, tailBlk, NOVACACHE_WRITE_BUCKETS);
+                                InterlockedIncrement(&gBlockWriteEpoch[wb]);
                                 (VOID)NovacacheInvalidateFileRangeFast(volId, fileId, tailBlk, tailBlk);
+                                UCHAR dummy = 0;
+                                ULONG64 writtenHead = 0;
+                                if (NovacacheWriteToSharedRingEx(volId, tailBlk * bs, 1, SHARED_MEM_FLAG_WRITE_THROUGH, 0, 0, (PVOID)fileId, 0, &dummy, FALSE, 0, 0, NULL, &writtenHead)) {
+                                    NovacacheAdvanceBucketFence(wb, writtenHead);
+                                } else {
+                                    NovacacheAddFileFence(volId, fileId);
+                                    NovacacheAdvanceBucketFence(wb, 0xFFFFFFFFFFFFFFFFULL);
+                                }
                             }
                             ReleaseSharedMemReference();
                         }
@@ -3680,8 +4348,20 @@ NovacachePreOperationSetInfo(
                         ULONG64 startBlk = (ULONG64)newSize / bs;
                         ULONG64 endBlk = ((ULONG64)cachedEof - 1) / bs;
                         if (startBlk <= endBlk) {
-                            if ((endBlk - startBlk + 1) <= NOVACACHE_FAST_INVAL_MAX_BLOCKS) {
+                            if ((endBlk - startBlk + 1) <= NOVACACHE_MAX_TRACKED_CHUNKS) {
                                 (VOID)NovacacheInvalidateFileRangeFast(volId, fileId, startBlk, endBlk);
+                                UCHAR dummy = 0;
+                                for (ULONG64 b = startBlk; b <= endBlk; b++) {
+                                    ULONG32 wb = NovacacheHashBucket(volId, fileId, b, NOVACACHE_WRITE_BUCKETS);
+                                    InterlockedIncrement(&gBlockWriteEpoch[wb]);
+                                    ULONG64 writtenHead = 0;
+                                    if (NovacacheWriteToSharedRingEx(volId, b * bs, 1, SHARED_MEM_FLAG_WRITE_THROUGH, 0, 0, (PVOID)fileId, 0, &dummy, FALSE, 0, 0, NULL, &writtenHead)) {
+                                        NovacacheAdvanceBucketFence(wb, writtenHead);
+                                    } else {
+                                        NovacacheAddFileFence(volId, fileId);
+                                        NovacacheAdvanceBucketFence(wb, 0xFFFFFFFFFFFFFFFFULL);
+                                    }
+                                }
                             } else {
                                 NovacacheAddFileFence(volId, fileId);
                                 ULONG32 newStreamEpoch = (streamCtx != NULL)
@@ -3743,8 +4423,8 @@ NovacachePreOperationSetInfo(
 /*-------------------------------------------------
    Write to shared memory ring buffer
 -------------------------------------------------*/
-VOID
-NovacacheWriteToSharedRing(
+BOOLEAN
+NovacacheWriteToSharedRingEx(
     _In_ ULONG32 VolumeId,
     _In_ ULONG64 Offset,
     _In_ ULONG32 Length,
@@ -3753,25 +4433,36 @@ NovacacheWriteToSharedRing(
     _In_ ULONG64 PostOpTick,
     _In_ PVOID FileObject,
     _In_ ULONG32 StreamEpoch,
-    _In_reads_bytes_(Length) PVOID Data
+    _In_reads_bytes_(Length) PVOID Data,
+    _In_ BOOLEAN CheckReadEpoch,
+    _In_ ULONG32 WriteBucket,
+    _In_ ULONG32 ExpectedBlockEpoch,
+    _In_opt_ PNOVACACHE_STREAM_CONTEXT StreamCtx,
+    _Out_opt_ PULONG64 OutWrittenHead
     )
 {
     PSHARED_MEM_HEADER hdr = gSharedMemHeader;
     PSHARED_MEM_BLOCK_DESC descs = gSharedMemDescriptors;
     PUCHAR ringData = gSharedMemData;
 
+    if (OutWrittenHead != NULL) {
+        *OutWrittenHead = 0;
+    }
+
     if (!hdr || !descs || !ringData || (Length == 0 && !(Flags & SHARED_MEM_FLAG_INVALIDATE)) || Length > CACHE_BLOCK_SIZE || FileObject == NULL) {
-        return;
+        return FALSE;
     }
 
     ULONG32 ringCapacity = hdr->RingCapacity;
     if (ringCapacity == 0) {
-        return;
+        return FALSE;
     }
 
-    BOOLEAN isCritical = (Flags & SHARED_MEM_FLAG_INVALIDATE) != 0;
+    BOOLEAN isCritical = (Flags & (SHARED_MEM_FLAG_INVALIDATE | SHARED_MEM_FLAG_WRITE_THROUGH | SHARED_MEM_FLAG_WRITE_BACK)) != 0;
+    ULONG32 reservedCrit = (ringCapacity >= 256) ? (ringCapacity / 4) : 64;
+    if (reservedCrit > 512) reservedCrit = 512;
     ULONG32 attempts = 0;
-    const ULONG32 maxAttempts = (isCritical && KeGetCurrentIrql() <= APC_LEVEL) ? 50 : 1;
+    const ULONG32 maxAttempts = (isCritical && KeGetCurrentIrql() == PASSIVE_LEVEL) ? 200 : 1;
     BOOLEAN written = FALSE;
 
     while (attempts < maxAttempts) {
@@ -3779,15 +4470,28 @@ NovacacheWriteToSharedRing(
         ExAcquirePushLockExclusive(&gRingBufferLock);
 
         __try {
+            // Linearizability check for PostRead fills: reject immediately if any write
+            // started or completed for this block or whole file since PreRead.
+            if (CheckReadEpoch) {
+                ULONG32 wb = WriteBucket % NOVACACHE_WRITE_BUCKETS;
+                if (InterlockedCompareExchange(&gInflightWriteCount[wb], 0, 0) != 0 ||
+                    (ULONG32)InterlockedCompareExchange(&gBlockWriteEpoch[wb], 0, 0) != ExpectedBlockEpoch ||
+                    (StreamCtx != NULL && InterlockedCompareExchange(&StreamCtx->WholeFileActiveWrites, 0, 0) != 0)) {
+                    ExReleasePushLockExclusive(&gRingBufferLock);
+                    KeLeaveCriticalRegion();
+                    return FALSE;
+                }
+            }
+
             ULONG64 head = hdr->Head;
             ULONG64 tail = hdr->Tail;
             ULONG64 used = head - tail;
 
-            if (!isCritical && ringCapacity > 64 && used >= (ULONG64)(ringCapacity - 64)) {
-                // Reserve headroom for critical INVALIDATE/write events
+            if (!isCritical && ringCapacity > reservedCrit && used >= (ULONG64)(ringCapacity - reservedCrit)) {
+                // Reserve headroom exclusively for critical write/INVALIDATE events
                 ExReleasePushLockExclusive(&gRingBufferLock);
                 KeLeaveCriticalRegion();
-                return;
+                return FALSE;
             }
 
             if (used >= ringCapacity) {
@@ -3808,7 +4512,7 @@ NovacacheWriteToSharedRing(
                     KdPrint(("Novacache: WARNING: Ring buffer full, dropped critical event (Flags=0x%x, volId=%u, offset=%llu)\n",
                              Flags, VolumeId, (unsigned long long)Offset));
                 }
-                return;
+                return FALSE;
             }
 
             ULONG32 idx = (ULONG32)(head % ringCapacity);
@@ -3829,10 +4533,15 @@ NovacacheWriteToSharedRing(
             }
 
             KeMemoryBarrier();
-            InterlockedExchange64((volatile LONG64*)&hdr->Head, head + 1);
+            ULONG64 nextHead = head + 1;
+            InterlockedExchange64((volatile LONG64*)&hdr->Head, (LONG64)nextHead);
+            if (OutWrittenHead != NULL) {
+                *OutWrittenHead = nextHead;
+            }
             written = TRUE;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             KdPrint(("Novacache: Exception in WriteToSharedRing: 0x%08x\n", GetExceptionCode()));
+            written = FALSE;
         }
 
         ExReleasePushLockExclusive(&gRingBufferLock);
@@ -3843,4 +4552,23 @@ NovacacheWriteToSharedRing(
     if (written && gSharedMemEvent) {
         KeSetEvent(gSharedMemEvent, 0, FALSE);
     }
+    return written;
+}
+
+VOID
+NovacacheWriteToSharedRing(
+    _In_ ULONG32 VolumeId,
+    _In_ ULONG64 Offset,
+    _In_ ULONG32 Length,
+    _In_ ULONG32 Flags,
+    _In_ ULONG64 PreOpTick,
+    _In_ ULONG64 PostOpTick,
+    _In_ PVOID FileObject,
+    _In_ ULONG32 StreamEpoch,
+    _In_reads_bytes_(Length) PVOID Data
+    )
+{
+    (VOID)NovacacheWriteToSharedRingEx(
+        VolumeId, Offset, Length, Flags, PreOpTick, PostOpTick,
+        FileObject, StreamEpoch, Data, FALSE, 0, 0, NULL, NULL);
 }

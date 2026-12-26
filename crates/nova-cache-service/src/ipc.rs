@@ -281,13 +281,16 @@ impl IpcServer {
                 // Sync live driver-side counters directly from shared memory so IPC
                 // stays real-time even while the ring consumer is draining large batches.
                 {
+                    let l2_lat_us = state.weighted_hot_l2_latency_us();
                     let ring_ref = state.shared_ring.read();
                     let freq = ring_ref.get_perf_counter_freq();
                     let (hits, reads, writes) = ring_ref.get_driver_counters();
+                    drop(ring_ref);
                     let pt = state.perf_tracker.lock();
                     if freq > 0 {
                         pt.set_perf_counter_freq(freq);
                     }
+                    pt.set_l2_read_latency_us(l2_lat_us);
                     pt.update_driver_counters(hits, reads, writes);
                 }
                 let core_stats = state.arc_cache.read().stats();
@@ -651,7 +654,7 @@ impl IpcServer {
                         "message": format!(
                             "Volume {}:\\ {} live (no restart needed).",
                             ch.to_ascii_uppercase(),
-                            if enabled { "enabled" } else { "paused & purged" }
+                            if enabled { "enabled (warm L2 resumed)" } else { "paused (L2 kept warm)" }
                         ),
                         "volume_bitmap": bitmap,
                     })),

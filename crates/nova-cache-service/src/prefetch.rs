@@ -36,11 +36,20 @@ pub enum PrefetchSource {
     SubblockFill,
 }
 
-/// TTL for the unopenable-file negative cache (ms).
-const UNOPENABLE_TTL_MS: u64 = 60_000;
+/// Maximum entries for the unopenable-file negative cache.
 const UNOPENABLE_MAX_ENTRIES: usize = 4096;
 /// Maximum queue age before a speculative HDD prefetch job is dropped as stale.
 const STALE_HDD_JOB_MS: u64 = 150;
+
+/// Exponential backoff TTL for persistently unopenable files (1m -> 5m -> 15m -> 30m).
+fn unopenable_ttl_ms(fail_count: u32) -> u64 {
+    match fail_count {
+        0 | 1 => 60_000,
+        2 => 300_000,
+        3 => 900_000,
+        _ => 1_800_000,
+    }
+}
 
 pub(crate) fn is_file_unopenable(
     state: &crate::orchestrator::ServiceStateShared,
@@ -52,11 +61,11 @@ pub(crate) fn is_file_unopenable(
         return true;
     }
     if let Some(entry) = state.unopenable_files.get(&(volume_id, file_object)) {
-        if now_ms.saturating_sub(*entry.value()) < UNOPENABLE_TTL_MS {
+        let (marked_at, fail_count) = *entry.value();
+        if now_ms.saturating_sub(marked_at) < unopenable_ttl_ms(fail_count) {
             return true;
         }
-        drop(entry);
-        state.unopenable_files.remove(&(volume_id, file_object));
+        // Keep entry on expiry so repeated failures escalate backoff instead of resetting to 1.
     }
     false
 }
@@ -70,7 +79,9 @@ pub(crate) fn mark_file_unopenable(
     if file_object == 0 {
         return;
     }
-    if state.unopenable_files.len() >= UNOPENABLE_MAX_ENTRIES {
+    if state.unopenable_files.len() >= UNOPENABLE_MAX_ENTRIES
+        && !state.unopenable_files.contains_key(&(volume_id, file_object))
+    {
         let keys: Vec<(u32, u64)> = state
             .unopenable_files
             .iter()
@@ -81,7 +92,14 @@ pub(crate) fn mark_file_unopenable(
             state.unopenable_files.remove(&k);
         }
     }
-    state.unopenable_files.insert((volume_id, file_object), now_ms);
+    state
+        .unopenable_files
+        .entry((volume_id, file_object))
+        .and_modify(|(marked_at, fail_count)| {
+            *marked_at = now_ms;
+            *fail_count = fail_count.saturating_add(1);
+        })
+        .or_insert((now_ms, 1));
 }
 
 fn job_block_ids(job: &PrefetchJob, block_size: usize, count: usize, stride: i64) -> Vec<(u64, u64)> {
@@ -406,7 +424,13 @@ fn record_prefetched_block(
     admit_to_l2: bool,
     is_speculative: bool,
     block_size: usize,
-) {
+    expected_bg: u64,
+    expected_fg: u64,
+) -> bool {
+    let _cg = state.coherency_lock(block_id);
+    if state.snapshot_gen(block_id, volume_id, file_object) != (expected_bg, expected_fg) {
+        return false;
+    }
     state.block_metadata_map.insert(
         block_id,
         BlockMetadata {
@@ -421,6 +445,46 @@ fn record_prefetched_block(
     }
 
     let mut l2_slot_opt = l2_persistent;
+    if admit_to_l2 && data.len() == block_size {
+        if let Some(ref existing) = l2_slot_opt {
+            if existing.effective_len(block_size) < block_size {
+                if let Some(old_entry) = state.remove_l2_resident(block_id) {
+                    // Golden invariant: invalidate kernel L2 dir + priority + WAL BEFORE freeing slot.
+                    state.shared_ring.read().insert_l2_cache_entry(
+                        old_entry.volume_id,
+                        old_entry.offset,
+                        old_entry.file_object as usize,
+                        old_entry.slot.backend as u8,
+                        old_entry.slot.slot,
+                        0,
+                        false,
+                    );
+                    state
+                        .l2_priority
+                        .clear_slot_on(old_entry.slot.backend, old_entry.slot.slot);
+                    state.l2_comp_len_map.remove(&block_id);
+                    if let Some(wal) = state
+                        .l2_meta_wals
+                        .get(&(old_entry.slot.backend as u8))
+                        .map(|v| v.value().clone())
+                    {
+                        let _ = wal.append_delete(old_entry.slot.slot, block_id);
+                    }
+                    state.l2_pool.read().free(&old_entry.slot);
+                    state
+                        .stats
+                        .l2_block_count
+                        .fetch_update(
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                            |v| Some(v.saturating_sub(1)),
+                        )
+                        .ok();
+                }
+                l2_slot_opt = None;
+            }
+        }
+    }
     if admit_to_l2
         && l2_slot_opt.is_none()
         && data.len() == block_size
@@ -464,6 +528,8 @@ fn record_prefetched_block(
                     is_sequential: false,
                     initial_score,
                     retried: false,
+                    expected_block_gen: expected_bg,
+                    expected_file_gen: expected_fg,
                 });
                 l2_slot_opt = Some(slot);
             }
@@ -492,6 +558,7 @@ fn record_prefetched_block(
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    true
 }
 
 struct SubblockFillGuard<'a> {
@@ -563,7 +630,10 @@ fn process_prefetch_job(
                 cache.get(&bid).and_then(|c| c.l2_persistent.clone())
             });
         if let Some(mut l2_slot) = cached_l2_slot {
-            if !state.pending_l2_writes.contains(&bid)
+            let is_partial_subblock = job.source == PrefetchSource::SubblockFill
+                && l2_slot.effective_len(block_size) < block_size;
+            if !is_partial_subblock
+                && !state.pending_l2_writes.contains(&bid)
                 && !state.failed_l2_writes.contains(&bid)
             {
                 if l2_slot.comp_len == 0 {
@@ -572,10 +642,11 @@ fn process_prefetch_job(
                     }
                 }
                 let read_len = l2_slot.effective_len(block_size);
+                let (exp_bg, exp_fg) = state.snapshot_gen(bid, job.volume_id, job.file_object);
                 let mut data = vec![0u8; read_len];
                 if state.l2_pool.read().read(&l2_slot, &mut data).is_ok() {
                     let ready_ms = crate::orchestrator::monotonic_ms();
-                    record_prefetched_block(
+                    if record_prefetched_block(
                         state,
                         bid,
                         job.volume_id,
@@ -587,13 +658,18 @@ fn process_prefetch_job(
                         false,
                         is_speculative,
                         block_size,
-                    );
-                    state.prefetch_telemetry.record_worker_l2_promoted(
-                        job.source,
-                        bid,
-                        job.enqueued_ms,
-                        ready_ms,
-                    );
+                        exp_bg,
+                        exp_fg,
+                    ) {
+                        state.prefetch_telemetry.record_worker_l2_promoted(
+                            job.source,
+                            bid,
+                            job.enqueued_ms,
+                            ready_ms,
+                        );
+                    } else {
+                        state.prefetch_telemetry.cancel_inflight(bid);
+                    }
                     continue;
                 }
             }
@@ -620,9 +696,9 @@ fn process_prefetch_job(
         return;
     }
 
-    // Stale-job guard: drop queued speculative HDD fetches older than 150 ms so
-    // workers always stay focused on the game's current loading phase.
-    if is_speculative
+    // Stale-job guard: drop queued speculative HDD fetches (and SubblockFill) older than 150 ms
+    // so workers always stay focused on the game's current loading phase.
+    if (is_speculative || job.source == PrefetchSource::SubblockFill)
         && job.enqueued_ms > 0
         && crate::orchestrator::monotonic_ms().saturating_sub(job.enqueued_ms) > STALE_HDD_JOB_MS
     {
@@ -632,8 +708,22 @@ fn process_prefetch_job(
     }
 
     // Leap HDD fallback is allowed ONLY for sequential streams while HDD is idle;
+    // SubblockFill yields during active foreground HDD loading bursts;
     // non-game speculative prefetch also yields to active foreground misses (< 25 ms).
-    if job.source == PrefetchSource::Leap {
+    if job.source == PrefetchSource::SubblockFill {
+        let last_miss = state
+            .last_foreground_miss_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if last_miss > job.enqueued_ms
+            && crate::orchestrator::monotonic_ms().saturating_sub(last_miss) < 50
+        {
+            state
+                .prefetch_telemetry
+                .record_worker_skip_hdd_busy(job.source, false, false);
+            cancel_inflight_all(state, &remaining);
+            return;
+        }
+    } else if job.source == PrefetchSource::Leap {
         let last_miss = state
             .last_foreground_miss_ms
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -686,6 +776,16 @@ fn fetch_from_hdd(
 
     #[cfg(windows)]
     {
+        // Skip speculative HDD prefetch on actively-written files (e.g. VM .vhdx disks)
+        if state.is_file_recently_written(
+            job.volume_id,
+            job.file_object,
+            crate::orchestrator::monotonic_ms(),
+            5000,
+        ) {
+            cancel_inflight_all(state, remaining);
+            return;
+        }
         // At most 1 active HDD prefetch per spinning volume to prevent queue thrashing
         let vol_idx = (job.volume_id as usize).min(25);
         let Some(_hdd_guard) = state.hdd_prefetch_locks[vol_idx].try_lock() else {
@@ -724,6 +824,9 @@ fn fetch_from_hdd(
             return;
         }
         let file_size = file_size as u64;
+        state
+            .unopenable_files
+            .remove(&(job.volume_id, job.file_object));
 
         // Tiny < 64 KB files are valid small files already cached in L1, not errors.
         if job.source == PrefetchSource::SubblockFill && file_size < block_size as u64 {
@@ -821,6 +924,11 @@ fn fetch_from_hdd(
                 }
             };
 
+            let gens: Vec<(u64, u64)> = target[start_idx..start_idx + run_blocks]
+                .iter()
+                .map(|&(_, bid)| state.snapshot_gen(bid, job.volume_id, job.file_object))
+                .collect();
+
             let bytes_read = match read_unbuffered_at(file.0, batch_offset, buf.as_mut_slice(), total_bytes) {
                 Some(n) if n > 0 => n,
                 _ => {
@@ -834,6 +942,7 @@ fn fetch_from_hdd(
             let ready_ms = crate::orchestrator::monotonic_ms();
             for i in 0..run_blocks {
                 let (blk_off, bid) = target[start_idx + i];
+                let (exp_bg, exp_fg) = gens[i];
                 let rel_start = i * block_size;
                 if rel_start >= bytes_read || blk_off >= file_size {
                     state.prefetch_telemetry.cancel_inflight(bid);
@@ -858,7 +967,7 @@ fn fetch_from_hdd(
                         let cache = state.arc_cache.read().clone();
                         cache.get(&bid).and_then(|c| c.l2_persistent.clone())
                     });
-                record_prefetched_block(
+                if record_prefetched_block(
                     state,
                     bid,
                     job.volume_id,
@@ -870,13 +979,18 @@ fn fetch_from_hdd(
                     job.admit_to_l2,
                     is_speculative,
                     block_size,
-                );
-                state.prefetch_telemetry.record_worker_hdd_fetched(
-                    job.source,
-                    bid,
-                    job.enqueued_ms,
-                    ready_ms,
-                );
+                    exp_bg,
+                    exp_fg,
+                ) {
+                    state.prefetch_telemetry.record_worker_hdd_fetched(
+                        job.source,
+                        bid,
+                        job.enqueued_ms,
+                        ready_ms,
+                    );
+                } else {
+                    state.prefetch_telemetry.cancel_inflight(bid);
+                }
             }
         } else {
             // Strided batch (Leap +2, +4, -1, ...): reuse the single open HANDLE & buffer
@@ -913,10 +1027,12 @@ fn fetch_from_hdd(
                             }
                         }
                         let read_len = l2_slot.effective_len(block_size);
+                        let (exp_bg, exp_fg) =
+                            state.snapshot_gen(bid, job.volume_id, job.file_object);
                         let mut l2_data = vec![0u8; read_len];
                         if state.l2_pool.read().read(&l2_slot, &mut l2_data).is_ok() {
                             let ready_ms = crate::orchestrator::monotonic_ms();
-                            record_prefetched_block(
+                            if record_prefetched_block(
                                 state,
                                 bid,
                                 job.volume_id,
@@ -928,18 +1044,24 @@ fn fetch_from_hdd(
                                 false,
                                 is_speculative,
                                 block_size,
-                            );
-                            state.prefetch_telemetry.record_worker_l2_promoted(
-                                job.source,
-                                bid,
-                                job.enqueued_ms,
-                                ready_ms,
-                            );
+                                exp_bg,
+                                exp_fg,
+                            ) {
+                                state.prefetch_telemetry.record_worker_l2_promoted(
+                                    job.source,
+                                    bid,
+                                    job.enqueued_ms,
+                                    ready_ms,
+                                );
+                            } else {
+                                state.prefetch_telemetry.cancel_inflight(bid);
+                            }
                             continue;
                         }
                     }
                 }
 
+                let (exp_bg, exp_fg) = state.snapshot_gen(bid, job.volume_id, job.file_object);
                 let bytes_read = match read_unbuffered_at(file.0, blk_off, buf.as_mut_slice(), block_size) {
                     Some(n) if n > 0 => n,
                     _ => {
@@ -954,7 +1076,7 @@ fn fetch_from_hdd(
                     continue;
                 }
                 let ready_ms = crate::orchestrator::monotonic_ms();
-                record_prefetched_block(
+                if record_prefetched_block(
                     state,
                     bid,
                     job.volume_id,
@@ -966,13 +1088,18 @@ fn fetch_from_hdd(
                     job.admit_to_l2,
                     is_speculative,
                     block_size,
-                );
-                state.prefetch_telemetry.record_worker_hdd_fetched(
-                    job.source,
-                    bid,
-                    job.enqueued_ms,
-                    ready_ms,
-                );
+                    exp_bg,
+                    exp_fg,
+                ) {
+                    state.prefetch_telemetry.record_worker_hdd_fetched(
+                        job.source,
+                        bid,
+                        job.enqueued_ms,
+                        ready_ms,
+                    );
+                } else {
+                    state.prefetch_telemetry.cancel_inflight(bid);
+                }
             }
         }
     }
@@ -1082,5 +1209,15 @@ mod tests {
         assert_eq!(got_tail, short_data[65536..]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_unopenable_ttl_exponential_backoff() {
+        assert_eq!(unopenable_ttl_ms(0), 60_000);
+        assert_eq!(unopenable_ttl_ms(1), 60_000);
+        assert_eq!(unopenable_ttl_ms(2), 300_000);
+        assert_eq!(unopenable_ttl_ms(3), 900_000);
+        assert_eq!(unopenable_ttl_ms(4), 1_800_000);
+        assert_eq!(unopenable_ttl_ms(10), 1_800_000);
     }
 }

@@ -136,6 +136,18 @@ pub struct SharedMemoryRing {
     data_event: HANDLE,
     event_name: String,
     pop_lock: Mutex<()>,
+    l1_bucket_locks: Box<[Mutex<()>; 64]>,
+    l2_bucket_locks: Box<[Mutex<()>; 64]>,
+}
+
+#[inline]
+fn make_bucket_locks() -> Box<[Mutex<()>; 64]> {
+    Box::new(std::array::from_fn(|_| Mutex::new(())))
+}
+
+#[inline]
+fn lock_bucket(lock: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 unsafe impl Send for SharedMemoryRing {}
@@ -268,6 +280,8 @@ impl SharedMemoryRing {
             data_event,
             event_name,
             pop_lock: Mutex::new(()),
+            l1_bucket_locks: make_bucket_locks(),
+            l2_bucket_locks: make_bucket_locks(),
         })
     }
 
@@ -320,20 +334,40 @@ impl SharedMemoryRing {
     pub fn max_pending_invalidation_epoch(&self, volume_id: u32, file_object: u64) -> Option<u32> {
         let _guard = self.pop_lock.lock().unwrap_or_else(|e| e.into_inner());
         let header = self.view_ptr as *const SharedMemHeader;
-        let head = unsafe { ptr::read_volatile(&(*header).head) };
         let tail = unsafe { ptr::read_volatile(&(*header).tail) };
-        if head <= tail || self.ring_capacity == 0 {
+        self.max_pending_invalidation_epoch_from_inner(tail, volume_id, file_object)
+    }
+
+    /// Scan ring descriptors starting at `from_tail` (after a peeked batch) for any pending
+    /// `INVALIDATE` targeting `(volume_id, file_object)` and return its highest `StreamEpoch`.
+    pub fn max_pending_invalidation_epoch_from(
+        &self,
+        from_tail: u64,
+        volume_id: u32,
+        file_object: u64,
+    ) -> Option<u32> {
+        let _guard = self.pop_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.max_pending_invalidation_epoch_from_inner(from_tail, volume_id, file_object)
+    }
+
+    fn max_pending_invalidation_epoch_from_inner(
+        &self,
+        from_tail: u64,
+        volume_id: u32,
+        file_object: u64,
+    ) -> Option<u32> {
+        let header = self.view_ptr as *const SharedMemHeader;
+        let head = unsafe { ptr::read_volatile(&(*header).head) };
+        if head <= from_tail || self.ring_capacity == 0 {
             return None;
         }
-        let pending = (head - tail).min(self.ring_capacity as u64);
+        let pending = (head - from_tail).min(self.ring_capacity as u64);
         let header_size = std::mem::size_of::<SharedMemHeader>();
-        let desc_size = std::mem::size_of::<SharedMemBlockDesc>();
         let descs_ptr = (self.view_ptr as usize + header_size) as *const SharedMemBlockDesc;
         let mut max_epoch: Option<u32> = None;
         for i in 0..pending {
-            let idx = ((tail + i) as usize) % self.ring_capacity;
+            let idx = ((from_tail + i) as usize) % self.ring_capacity;
             let desc = unsafe { ptr::read_volatile(descs_ptr.add(idx)) };
-            let _ = desc_size;
             if (desc.flags & 0x08 != 0)
                 && desc.volume_id == volume_id
                 && desc.file_object == file_object
@@ -342,6 +376,54 @@ impl SharedMemoryRing {
             }
         }
         max_epoch
+    }
+
+    /// Peek up to `max_items` ring entries WITHOUT advancing `header.tail`.
+    /// Call `commit_tail(new_tail)` only after every item in the batch has been applied
+    /// so kernel write-bucket fences stay closed until user-mode invalidations are visible.
+    pub fn peek_batch(&self, max_items: usize) -> (Vec<(SharedMemBlockDesc, Vec<u8>)>, u64) {
+        let _guard = self.pop_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let header = self.view_ptr as *mut SharedMemHeader;
+        let head = unsafe { ptr::read_volatile(&(*header).head) };
+        let tail = unsafe { ptr::read_volatile(&(*header).tail) };
+        std::sync::atomic::fence(Ordering::Acquire);
+
+        if tail >= head || max_items == 0 || self.ring_capacity == 0 {
+            return (Vec::new(), tail);
+        }
+
+        let count = ((head - tail) as usize).min(max_items).min(self.ring_capacity);
+        let header_size = std::mem::size_of::<SharedMemHeader>();
+        let desc_size = std::mem::size_of::<SharedMemBlockDesc>();
+        let descs_ptr = (self.view_ptr as usize + header_size) as *const SharedMemBlockDesc;
+        let data_start_ptr =
+            (self.view_ptr as usize + header_size + self.ring_capacity * desc_size) as *const u8;
+
+        let mut items = Vec::with_capacity(count);
+        for i in 0..count {
+            let idx = ((tail + i as u64) % self.ring_capacity as u64) as usize;
+            let desc = unsafe { ptr::read(descs_ptr.add(idx)) };
+            let block_ptr = unsafe { data_start_ptr.add(idx * self.block_size) };
+            let len = (desc.length as usize).min(self.block_size);
+            let mut data = vec![0u8; len];
+            if len > 0 {
+                unsafe {
+                    ptr::copy_nonoverlapping(block_ptr, data.as_mut_ptr(), len);
+                }
+            }
+            items.push((desc, data));
+        }
+
+        (items, tail + count as u64)
+    }
+
+    /// Commit `tail` after a `peek_batch` has been completely processed.
+    pub fn commit_tail(&self, new_tail: u64) {
+        let header = self.view_ptr as *mut SharedMemHeader;
+        std::sync::atomic::fence(Ordering::Release);
+        unsafe {
+            ptr::write_volatile(&mut (*header).tail, new_tail);
+        }
     }
 
     pub fn get_debug_counter(&self) -> u32 {
@@ -470,6 +552,7 @@ impl SharedMemoryRing {
             return (None, None);
         }
         let base_slot = bucket * 4;
+        let _bucket_guard = lock_bucket(&self.l1_bucket_locks[bucket & 63]);
 
         unsafe {
             let mut matched_slot: Option<usize> = None;
@@ -504,6 +587,16 @@ impl SharedMemoryRing {
 
             let mut evicted: Option<(EvictedL1Entry, Option<Vec<u8>>)> = None;
             let slot = if let Some(s) = matched_slot {
+                if data.len() < self.block_size {
+                    let existing = &*directory_ptr.add(s);
+                    let existing_off = ptr::read_volatile(&existing.offset);
+                    let existing_len = ptr::read_volatile(&existing.length) as usize;
+                    let existing_end = existing_off.saturating_add(existing_len as u64);
+                    let new_end = offset.saturating_add(data.len() as u64);
+                    if existing_off <= offset && new_end <= existing_end {
+                        return (Some(s), None);
+                    }
+                }
                 s
             } else if let Some(s) = empty_slot {
                 s
@@ -738,6 +831,7 @@ impl SharedMemoryRing {
         let block_idx = offset / self.block_size as u64;
         let bucket = hash_bucket(volume_id, file_object, block_idx, num_buckets);
         let base_slot = bucket * 4;
+        let _bucket_guard = lock_bucket(&self.l1_bucket_locks[bucket & 63]);
 
         unsafe {
             for w in 0..4 {
@@ -868,6 +962,7 @@ impl SharedMemoryRing {
                 return;
             }
         };
+        let _bucket_guard = lock_bucket(&self.l2_bucket_locks[bucket & 63]);
 
         unsafe {
             // If invalidating, we must find the entry that has this l2_slot and invalidate it
@@ -1229,6 +1324,8 @@ mod tests {
             data_event: HANDLE::default(),
             event_name: String::new(),
             pop_lock: Mutex::new(()),
+            l1_bucket_locks: make_bucket_locks(),
+            l2_bucket_locks: make_bucket_locks(),
         };
 
         let header_size = std::mem::size_of::<SharedMemHeader>();
@@ -1287,6 +1384,8 @@ mod tests {
             data_event: HANDLE::default(),
             event_name: String::new(),
             pop_lock: Mutex::new(()),
+            l1_bucket_locks: make_bucket_locks(),
+            l2_bucket_locks: make_bucket_locks(),
         };
 
         let comp_len = 1234u16;
@@ -1348,6 +1447,8 @@ mod tests {
             data_event: HANDLE::default(),
             event_name: String::new(),
             pop_lock: Mutex::new(()),
+            l1_bucket_locks: make_bucket_locks(),
+            l2_bucket_locks: make_bucket_locks(),
         };
 
         let make_block = |b: u8| vec![b; block_size];
@@ -1410,6 +1511,8 @@ mod tests {
             data_event: HANDLE::default(),
             event_name: String::new(),
             pop_lock: Mutex::new(()),
+            l1_bucket_locks: make_bucket_locks(),
+            l2_bucket_locks: make_bucket_locks(),
         };
 
         ring.insert_l2_cache_entry_with_len(3, 0, 0x1234, 0, 7, 0, 12_345, true);
@@ -1430,5 +1533,209 @@ mod tests {
             }
         }
         assert_eq!(found_len, 12_345);
+    }
+
+    #[test]
+    fn test_peek_batch_and_commit_tail_defers_tail_until_commit() {
+        let block_size = 64usize;
+        let ring_capacity = 4usize;
+        let cache_capacity = 4usize;
+        let l2_capacity = 4usize;
+        let total_size = std::mem::size_of::<SharedMemHeader>()
+            + ring_capacity * std::mem::size_of::<SharedMemBlockDesc>()
+            + ring_capacity * block_size
+            + (cache_capacity + l2_capacity) * std::mem::size_of::<CacheDirectoryEntry>()
+            + cache_capacity * block_size;
+        let mut backing = vec![0u8; total_size];
+        let ring = SharedMemoryRing {
+            section_handle: HANDLE::default(),
+            view_ptr: backing.as_mut_ptr() as *mut std::ffi::c_void,
+            ring_capacity,
+            cache_capacity,
+            l2_capacity,
+            block_size,
+            data_event: HANDLE::default(),
+            event_name: String::new(),
+            pop_lock: Mutex::new(()),
+            l1_bucket_locks: make_bucket_locks(),
+            l2_bucket_locks: make_bucket_locks(),
+        };
+
+        let header_size = std::mem::size_of::<SharedMemHeader>();
+        let desc_size = std::mem::size_of::<SharedMemBlockDesc>();
+        unsafe {
+            let hdr = ring.view_ptr as *mut SharedMemHeader;
+            let descs = (ring.view_ptr as usize + header_size) as *mut SharedMemBlockDesc;
+            let data = (ring.view_ptr as usize + header_size + ring_capacity * desc_size) as *mut u8;
+            for i in 0..3usize {
+                (*descs.add(i)).volume_id = 4;
+                (*descs.add(i)).offset = (i * block_size) as u64;
+                (*descs.add(i)).length = block_size as u32;
+                (*descs.add(i)).flags = if i == 2 { 0x08 } else { 0 };
+                (*descs.add(i)).status = if i == 2 { 9 } else { 1 };
+                (*descs.add(i)).file_object = 0xCAFE;
+                ptr::write_bytes(data.add(i * block_size), (i + 1) as u8, block_size);
+            }
+            (*hdr).head = 3;
+            (*hdr).tail = 0;
+
+            let (batch, new_tail) = ring.peek_batch(2);
+            assert_eq!(batch.len(), 2);
+            assert_eq!(new_tail, 2);
+            // Tail must NOT advance before commit_tail
+            assert_eq!((*hdr).tail, 0);
+            assert_eq!(batch[0].1[0], 1);
+            assert_eq!(batch[1].1[0], 2);
+            // Lookahead from new_tail sees item 2's pending INVALIDATE epoch
+            assert_eq!(ring.max_pending_invalidation_epoch_from(new_tail, 4, 0xCAFE), Some(9));
+
+            ring.commit_tail(new_tail);
+            assert_eq!((*hdr).tail, 2);
+
+            let (batch2, new_tail2) = ring.peek_batch(4);
+            assert_eq!(batch2.len(), 1);
+            assert_eq!(new_tail2, 3);
+            assert_eq!(batch2[0].0.flags, 0x08);
+            ring.commit_tail(new_tail2);
+            assert_eq!((*hdr).tail, 3);
+
+            let (empty, same_tail) = ring.peek_batch(4);
+            assert!(empty.is_empty());
+            assert_eq!(same_tail, 3);
+        }
+    }
+
+    #[test]
+    fn test_shared_mem_concurrent_l1_l2_bucket_writes() {
+        let block_size = 64usize;
+        let ring_capacity = 2usize;
+        let cache_capacity = 4usize; // single bucket -> maximum contention
+        let l2_capacity = 4usize;    // single bucket -> maximum contention
+        let total_size = std::mem::size_of::<SharedMemHeader>()
+            + ring_capacity * std::mem::size_of::<SharedMemBlockDesc>()
+            + ring_capacity * block_size
+            + (cache_capacity + l2_capacity) * std::mem::size_of::<CacheDirectoryEntry>()
+            + cache_capacity * block_size;
+        let mut backing = vec![0u8; total_size];
+        let ring = std::sync::Arc::new(SharedMemoryRing {
+            section_handle: HANDLE::default(),
+            view_ptr: backing.as_mut_ptr() as *mut std::ffi::c_void,
+            ring_capacity,
+            cache_capacity,
+            l2_capacity,
+            block_size,
+            data_event: HANDLE::default(),
+            event_name: String::new(),
+            pop_lock: Mutex::new(()),
+            l1_bucket_locks: make_bucket_locks(),
+            l2_bucket_locks: make_bucket_locks(),
+        });
+
+        std::thread::scope(|s| {
+            for t in 0..8u64 {
+                let r = ring.clone();
+                s.spawn(move || {
+                    for i in 0..200u64 {
+                        let fo = (t * 1000 + (i % 6) + 1) as usize;
+                        let payload = vec![(t as u8).wrapping_add(1); block_size];
+                        let _ = r.insert_l1_cache_returning_slot(4, 0, &payload, fo);
+                        r.insert_l2_cache_entry_with_len(
+                            4,
+                            0,
+                            fo,
+                            (t % 4) as u8,
+                            i as u32,
+                            0,
+                            block_size as u32,
+                            i % 5 != 0,
+                        );
+                        if i % 7 == 0 {
+                            r.invalidate_l1_cache(4, 0, fo);
+                        }
+                    }
+                });
+            }
+        });
+
+        let snap = ring.read_l1_snapshot_entries();
+        assert!(snap.len() <= cache_capacity);
+        for (vol, off, fo, bytes) in snap {
+            assert_eq!(vol, 4);
+            assert_eq!(off, 0);
+            assert_ne!(fo, 0);
+            assert_eq!(bytes.len(), block_size);
+            let b0 = bytes[0];
+            assert!(bytes.iter().all(|&b| b == b0));
+        }
+    }
+
+    #[test]
+    fn test_insert_l1_subblock_does_not_shrink_wider_entry() {
+        let block_size = 64usize;
+        let ring_capacity = 2usize;
+        let cache_capacity = 4usize;
+        let l2_capacity = 4usize;
+        let total_size = std::mem::size_of::<SharedMemHeader>()
+            + ring_capacity * std::mem::size_of::<SharedMemBlockDesc>()
+            + ring_capacity * block_size
+            + (cache_capacity + l2_capacity) * std::mem::size_of::<CacheDirectoryEntry>()
+            + cache_capacity * block_size;
+        let mut backing = vec![0u8; total_size];
+        let ring = SharedMemoryRing {
+            section_handle: HANDLE::default(),
+            view_ptr: backing.as_mut_ptr() as *mut std::ffi::c_void,
+            ring_capacity,
+            cache_capacity,
+            l2_capacity,
+            block_size,
+            data_event: HANDLE::default(),
+            event_name: String::new(),
+            pop_lock: Mutex::new(()),
+            l1_bucket_locks: make_bucket_locks(),
+            l2_bucket_locks: make_bucket_locks(),
+        };
+
+        // 1. Insert full 64B block for file 0x101, then insert 16B sub-block at offset 16.
+        //    The full entry must stay intact (not shrunk to 16B).
+        let full = vec![0xAAu8; block_size];
+        let (slot_full, ev1) = ring.insert_l1_cache_returning_slot(4, 0, &full, 0x101);
+        assert!(slot_full.is_some());
+        assert!(ev1.is_none());
+
+        let sub = vec![0xBBu8; 16];
+        let (slot_sub, ev2) = ring.insert_l1_cache_returning_slot(4, 16, &sub, 0x101);
+        assert_eq!(slot_sub, slot_full);
+        assert!(ev2.is_none());
+
+        let snap = ring.read_l1_snapshot_entries();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].0, 4);
+        assert_eq!(snap[0].1, 0);
+        assert_eq!(snap[0].2, 0x101);
+        assert_eq!(snap[0].3, full);
+
+        // 2. Insert 16B sub-block at offset 16 into an empty slot for file 0x202.
+        //    Verify metadata stores exact offset=16, length=16 and bytes sit at offset 16.
+        let sub2 = vec![0xCCu8; 16];
+        let (slot2, ev3) = ring.insert_l1_cache_returning_slot(4, 16, &sub2, 0x202);
+        let s2 = slot2.expect("sub-block insert must return slot");
+        assert!(ev3.is_none());
+
+        let header_size = std::mem::size_of::<SharedMemHeader>();
+        let desc_size = std::mem::size_of::<SharedMemBlockDesc>();
+        let entry_size = std::mem::size_of::<CacheDirectoryEntry>();
+        let cache_dir_off = header_size + ring_capacity * desc_size + ring_capacity * block_size;
+        let cache_data_off = cache_dir_off + (cache_capacity + l2_capacity) * entry_size;
+        unsafe {
+            let dir_ptr = (ring.view_ptr as usize + cache_dir_off) as *const CacheDirectoryEntry;
+            let entry = &*dir_ptr.add(s2);
+            assert_eq!(entry.volume_id, 4);
+            assert_eq!(entry.offset, 16);
+            assert_eq!(entry.length, 16);
+            assert_eq!(entry.file_object, 0x202);
+            let data_ptr = (ring.view_ptr as usize + cache_data_off + s2 * block_size) as *const u8;
+            let slice = std::slice::from_raw_parts(data_ptr.add(16), 16);
+            assert_eq!(slice, &sub2[..]);
+        }
     }
 }

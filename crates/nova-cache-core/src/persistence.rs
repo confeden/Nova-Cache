@@ -133,6 +133,10 @@ pub struct CoordinatorCheckpoint {
     pub clean_shutdown: bool,
     pub volume_usn: Vec<VolumeUsnState>,
     pub known_backends: Vec<KnownBackendRecord>,
+    #[serde(default)]
+    pub written_files: Vec<(u32, u64)>,
+    #[serde(default)]
+    pub paused_volume_usn: Vec<VolumeUsnState>,
 }
 
 pub fn save_coordinator_checkpoint(path: &Path, cp: &CoordinatorCheckpoint) -> Result<()> {
@@ -1285,9 +1289,27 @@ mod tests {
                 size_gb: 20,
                 enabled: true,
             }],
+            written_files: vec![(4, 0xDEAD_BEEF)],
+            paused_volume_usn: vec![VolumeUsnState {
+                volume_letter: 'D',
+                volume_id: 3,
+                usn_journal_id: 88,
+                next_usn: 12345,
+            }],
         };
         save_coordinator_checkpoint(&cp_path, &cp).unwrap();
         assert_eq!(load_coordinator_checkpoint(&cp_path).unwrap(), Some(cp));
+
+        // Legacy JSON without written_files / paused_volume_usn must deserialize cleanly with empty Vecs
+        let legacy_json = r#"{
+            "cache_generation": 1,
+            "clean_shutdown": true,
+            "volume_usn": [],
+            "known_backends": []
+        }"#;
+        let legacy: CoordinatorCheckpoint = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.written_files.is_empty());
+        assert!(legacy.paused_volume_usn.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

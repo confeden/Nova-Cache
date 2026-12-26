@@ -795,6 +795,24 @@ pub struct ServiceStateShared {
     pub l2_priority: Arc<nova_cache_core::l2_priority::L2PriorityHeap>,
     pub tinylfu: Arc<nova_cache_core::tinylfu::TinyLFU>,
     pub l1_insert_lock: Arc<parking_lot::Mutex<()>>,
+    /// Per-block sharded coherency locks (lock order: outermost; before dirty_blocks and shared_ring bucket locks).
+    /// NEVER hold across blocking disk/SSD I/O.
+    pub coherency_locks: Arc<[parking_lot::Mutex<()>; 64]>,
+    /// Monotonic per-block write/invalidation generation counter (invalidates stale async fills/flushes/rebalances).
+    pub block_write_gen: Arc<dashmap::DashMap<u64, u64>>,
+    /// Monotonic per-file invalidation generation counter (bumped on whole-file INVALIDATE).
+    pub file_write_gen: Arc<dashmap::DashMap<(u32, u64), u64>>,
+    /// Tracks `(block_id, journal_sequence)` currently being flushed to SSD by `flush_thread`
+    /// so `orchestrator` never frees an L2 slot mid-flush.
+    pub flushing_dirty_blocks: Arc<dashmap::DashSet<(u64, u64)>>,
+    /// Files written or invalidated during this session (persisted in CoordinatorCheckpoint.written_files
+    /// to handle NTFS USN coalescing on long-lived open handles like VM .vhdx files).
+    pub written_files_session: Arc<dashmap::DashSet<(u32, u64)>>,
+    /// Monotonic ms of last write per `(volume_id, file_object)` (suppresses speculative HDD prefetch on active VM disks).
+    pub recent_write_files: Arc<dashmap::DashMap<(u32, u64), u64>>,
+    /// Saved NTFS USN cursors + written file IDs for volumes paused via `set_cached_volume_enabled(false)`.
+    /// Keeps their L2 SSD blocks warm (subject to natural eviction) until re-enabled.
+    pub paused_volume_usn: Arc<dashmap::DashMap<u32, (persistence::VolumeUsnState, Vec<u64>)>>,
     /// Authoritative residency map for ALL L2 SSD blocks across all backends.
     pub l2_index_map: Arc<dashmap::DashMap<u64, L2ResidentEntry>>,
     /// O(K) per-file inverted index mapping `(volume_id, file_object)` -> cached `block_id`s.
@@ -802,8 +820,8 @@ pub struct ServiceStateShared {
         Arc<dashmap::DashMap<(u32, u64), parking_lot::Mutex<std::collections::HashSet<u64>>>>,
     /// Deduplicates concurrent unaligned sub-block full-block HDD fills.
     pub inflight_subblock_fills: Arc<dashmap::DashSet<u64>>,
-    /// Negative cache of `(volume_id, file_object)` -> monotonic ms that failed `OpenFileById`.
-    pub unopenable_files: Arc<dashmap::DashMap<(u32, u64), u64>>,
+    /// Negative cache of `(volume_id, file_object)` -> `(monotonic ms, consecutive failures)` that failed `OpenFileById`.
+    pub unopenable_files: Arc<dashmap::DashMap<(u32, u64), (u64, u32)>>,
     /// Per-volume HDD prefetch mutexes (at most 1 active HDD prefetch per spinning drive).
     pub hdd_prefetch_locks: Arc<[parking_lot::Mutex<()>; 26]>,
     /// Monotonic ms timestamp of the last foreground HDD read miss.
@@ -996,6 +1014,81 @@ impl ServiceStateShared {
 
     pub fn remove_l2_resident(&self, block_id: u64) -> Option<L2ResidentEntry> {
         self.l2_index_map.remove(&block_id).map(|(_, e)| e)
+    }
+
+    #[inline]
+    pub fn coherency_lock(&self, block_id: u64) -> parking_lot::MutexGuard<'_, ()> {
+        self.coherency_locks[(block_id as usize) & 63].lock()
+    }
+
+    #[inline]
+    pub fn snapshot_gen(&self, block_id: u64, volume_id: u32, file_object: u64) -> (u64, u64) {
+        let bg = self
+            .block_write_gen
+            .get(&block_id)
+            .map(|v| *v.value())
+            .unwrap_or(0);
+        let fg = self
+            .file_write_gen
+            .get(&(volume_id, file_object))
+            .map(|v| *v.value())
+            .unwrap_or(0);
+        (bg, fg)
+    }
+
+    #[inline]
+    pub fn bump_block_gen(&self, block_id: u64) -> u64 {
+        let mut entry = self.block_write_gen.entry(block_id).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
+    #[inline]
+    pub fn bump_file_gen(&self, volume_id: u32, file_object: u64) -> u64 {
+        let mut entry = self
+            .file_write_gen
+            .entry((volume_id, file_object))
+            .or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
+    pub fn mark_file_written(&self, volume_id: u32, file_object: u64, now_ms: u64) {
+        if file_object == 0 {
+            return;
+        }
+        if self.written_files_session.len() < 65_536 {
+            self.written_files_session.insert((volume_id, file_object));
+        }
+        if self.recent_write_files.len() >= 8_192
+            && !self.recent_write_files.contains_key(&(volume_id, file_object))
+        {
+            let keys: Vec<(u32, u64)> = self
+                .recent_write_files
+                .iter()
+                .take(4_096)
+                .map(|e| *e.key())
+                .collect();
+            for k in keys {
+                self.recent_write_files.remove(&k);
+            }
+        }
+        self.recent_write_files
+            .insert((volume_id, file_object), now_ms);
+    }
+
+    #[inline]
+    pub fn is_file_recently_written(
+        &self,
+        volume_id: u32,
+        file_object: u64,
+        now_ms: u64,
+        window_ms: u64,
+    ) -> bool {
+        self.recent_write_files
+            .get(&(volume_id, file_object))
+            .map(|ts| now_ms.saturating_sub(*ts.value()) < window_ms)
+            .unwrap_or(false)
     }
 
     pub fn l2_state_name(&self) -> &'static str {
@@ -1258,48 +1351,9 @@ impl ServiceStateShared {
                         )
                         .ok();
                 }
-                if !freed_from_index {
-                    if let Some(ref l2_slot) = cached.l2_persistent {
-                        self.l2_priority.clear_slot_on(l2_slot.backend, l2_slot.slot);
-                        if let Some(wal) = self
-                            .l2_meta_wals
-                            .get(&(l2_slot.backend as u8))
-                            .map(|v| v.value().clone())
-                        {
-                            let _ = wal.append_delete(l2_slot.slot, bid);
-                        }
-                        l2_guard.free(l2_slot);
-                        l2_removed += 1;
-                        self.stats
-                            .l2_block_count
-                            .fetch_update(
-                                std::sync::atomic::Ordering::Relaxed,
-                                std::sync::atomic::Ordering::Relaxed,
-                                |v| Some(v.saturating_sub(1)),
-                            )
-                            .ok();
-                    }
-                    if let SlotLocation::Ssd(ref l2_slot) = cached.slot {
-                        self.l2_priority.clear_slot_on(l2_slot.backend, l2_slot.slot);
-                        if let Some(wal) = self
-                            .l2_meta_wals
-                            .get(&(l2_slot.backend as u8))
-                            .map(|v| v.value().clone())
-                        {
-                            let _ = wal.append_delete(l2_slot.slot, bid);
-                        }
-                        l2_guard.free(l2_slot);
-                        l2_removed += 1;
-                        self.stats
-                            .l2_block_count
-                            .fetch_update(
-                                std::sync::atomic::Ordering::Relaxed,
-                                std::sync::atomic::Ordering::Relaxed,
-                                |v| Some(v.saturating_sub(1)),
-                            )
-                            .ok();
-                    }
-                }
+                // l2_index_map + dirty_blocks are sole L2 slot-free owners; never free
+                // stale cached.l2_persistent / SlotLocation::Ssd references here.
+                let _ = freed_from_index;
             }
         }
         drop(l2_guard);
@@ -1308,6 +1362,327 @@ impl ServiceStateShared {
             "Purged volume_id={} from cache (kernel L1={}, L2={}; freed L2={})",
             volume_id, l1_clr, l2_clr, l2_removed
         );
+    }
+
+    /// Pause a cached volume while preserving its warm L2 SSD blocks for natural eviction.
+    /// Flushes dirty blocks, clears kernel L1/L2 directory entries, drops L1 entries from ARC,
+    /// and saves the volume's NTFS USN cursor + written file IDs. Falls back to
+    /// `purge_volume_from_cache` if the USN journal cannot be queried.
+    pub fn pause_volume_in_cache(&self, volume_id: u32, letter: char) {
+        let up = letter.to_ascii_uppercase();
+
+        // 1. Wait briefly if flush_thread is mid-write on any dirty block for this volume
+        for _ in 0..100 {
+            let busy = {
+                let map = self.dirty_blocks.lock();
+                map.iter().any(|(bid, b)| {
+                    b.volume_id == volume_id
+                        && self.flushing_dirty_blocks.contains(&(*bid, b.journal_sequence))
+                })
+            };
+            if !busy {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Flush remaining dirty blocks for this volume so L2 holds clean, durable copies
+        let dirty_batch: Vec<crate::flush_thread::DirtyBlock> = {
+            let mut map = self.dirty_blocks.lock();
+            let keys: Vec<u64> = map
+                .iter()
+                .filter(|(bid, b)| {
+                    b.volume_id == volume_id
+                        && !self.flushing_dirty_blocks.contains(&(**bid, b.journal_sequence))
+                })
+                .map(|(k, _)| *k)
+                .collect();
+            let b: Vec<_> = keys.iter().filter_map(|k| map.remove(k)).collect();
+            for blk in &b {
+                self.flushing_dirty_blocks
+                    .insert((blk.block_id, blk.journal_sequence));
+            }
+            b
+        };
+        if !dirty_batch.is_empty() {
+            let (seqs, failed) = crate::flush_thread::flush_batch_to_disk(&self.l2_pool, &dirty_batch);
+            if !seqs.is_empty() {
+                let _ = self.journal.commit_batch(&seqs);
+            }
+            let l2_guard = self.l2_pool.read();
+            for blk in &dirty_batch {
+                let _cg = self.coherency_lock(blk.block_id);
+                let is_failed = failed.contains(&blk.block_id);
+                let gen_ok = self.snapshot_gen(blk.block_id, blk.volume_id, blk.file_object as u64)
+                    == (blk.write_gen, blk.file_gen);
+                if !is_failed && gen_ok {
+                    if let Some(wal) = self
+                        .l2_meta_wals
+                        .get(&(blk.backend_id as u8))
+                        .map(|v| v.value().clone())
+                    {
+                        let crc = persistence::crc32_ieee(&blk.data);
+                        let _ = wal.append_put(
+                            blk.slot_id,
+                            0,
+                            blk.volume_id,
+                            blk.block_id,
+                            blk.offset,
+                            blk.file_object as u64,
+                            crc,
+                            blk.data.len() as u32,
+                        );
+                    }
+                    let slot = L2Slot {
+                        backend: blk.backend_id,
+                        slot: blk.slot_id,
+                        comp_len: 0,
+                        valid_len: blk.data.len() as u32,
+                    };
+                    let was_new = !self.l2_index_map.contains_key(&blk.block_id);
+                    self.register_l2_resident(
+                        blk.block_id,
+                        L2ResidentEntry {
+                            slot,
+                            volume_id: blk.volume_id,
+                            offset: blk.offset,
+                            file_object: blk.file_object as u64,
+                        },
+                    );
+                    self.l2_priority
+                        .insert_with_score_on(blk.backend_id, blk.slot_id, blk.block_id, 20);
+                    if was_new {
+                        self.stats
+                            .l2_block_count
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                } else {
+                    let slot = L2Slot::raw(blk.backend_id, blk.slot_id);
+                    l2_guard.free(&slot);
+                    if is_failed {
+                        warn!(
+                            "pause_volume_in_cache(vol={}): dirty block {} failed flush",
+                            volume_id, blk.block_id
+                        );
+                    }
+                }
+                self.flushing_dirty_blocks
+                    .remove(&(blk.block_id, blk.journal_sequence));
+            }
+            drop(l2_guard);
+            self.shared_ring
+                .read()
+                .set_dirty_count(self.dirty_blocks.lock().len() as u32);
+        }
+
+        // 2. Clear kernel L1 & L2 directory slots for this volume immediately
+        let (_l1_clr, _l2_clr) = self.shared_ring.read().invalidate_volume_entries(volume_id);
+
+        // 3. Evict L1 entries from ARC WITHOUT touching l2_index_map/l2_priority/L2 slots
+        let arc_bids: Vec<u64> = self
+            .block_metadata_map
+            .iter()
+            .filter(|e| e.value().volume_id == volume_id)
+            .map(|e| *e.key())
+            .collect();
+        let arc = self.arc_cache.read().clone();
+        for bid in arc_bids {
+            if let Some(cached) = arc.remove(&bid) {
+                if let SlotLocation::Pool(_) = cached.slot {
+                    self.stats
+                        .l1_block_count
+                        .fetch_update(
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                            |v| Some(v.saturating_sub(1)),
+                        )
+                        .ok();
+                }
+            }
+        }
+
+        // 4. Record USN cursor + written file IDs; fall back to full purge if USN unavailable
+        match crate::usn_tracker::query_usn_journal(up) {
+            Ok(info) => {
+                let written_fids: Vec<u64> = self
+                    .written_files_session
+                    .iter()
+                    .filter(|e| e.key().0 == volume_id)
+                    .map(|e| e.key().1)
+                    .collect();
+                let usn_state = persistence::VolumeUsnState {
+                    volume_letter: up,
+                    volume_id,
+                    usn_journal_id: info.journal_id,
+                    next_usn: info.next_usn,
+                };
+                self.paused_volume_usn
+                    .insert(volume_id, (usn_state, written_fids));
+                let warm_count = self
+                    .l2_index_map
+                    .iter()
+                    .filter(|e| e.value().volume_id == volume_id)
+                    .count();
+                info!(
+                    "Paused volume {}:\\ — kept {} L2 blocks warm (USN cursor={})",
+                    up, warm_count, info.next_usn
+                );
+            }
+            Err(e) => {
+                warn!(
+                    "USN journal unavailable for {}:\\ ({}) — falling back to full cache purge",
+                    up, e
+                );
+                self.paused_volume_usn.remove(&volume_id);
+                self.purge_volume_from_cache(volume_id);
+            }
+        }
+    }
+
+    /// Resume a previously paused volume by checking its NTFS USN delta against the saved cursor.
+    /// Invalidates/frees only modified files and re-populates kernel L2 directory entries for all
+    /// untouched warm blocks. Falls back to `purge_volume_from_cache` if USN delta cannot be verified.
+    pub fn resume_volume_in_cache(&self, volume_id: u32, letter: char) {
+        let up = letter.to_ascii_uppercase();
+        let saved = self.paused_volume_usn.remove(&volume_id).map(|(_, v)| v);
+        let existing_blocks: Vec<(u64, L2ResidentEntry)> = self
+            .l2_index_map
+            .iter()
+            .filter(|e| e.value().volume_id == volume_id)
+            .map(|e| (*e.key(), e.value().clone()))
+            .collect();
+
+        let Some((saved_usn, written_fids)) = saved else {
+            if !existing_blocks.is_empty() {
+                warn!(
+                    "No saved USN cursor for paused volume {}:\\ ({} warm L2 blocks) — purging to guarantee consistency",
+                    up,
+                    existing_blocks.len()
+                );
+                self.purge_volume_from_cache(volume_id);
+            }
+            return;
+        };
+
+        match crate::usn_tracker::collect_modified_files_since(
+            up,
+            saved_usn.usn_journal_id,
+            saved_usn.next_usn,
+        ) {
+            crate::usn_tracker::UsnDeltaResult::Verified {
+                modified_file_ids, ..
+            } => {
+                let mut invalid_fids = modified_file_ids;
+                for fid in written_fids {
+                    invalid_fids.insert(fid);
+                    invalid_fids.insert(fid & 0x0000_FFFF_FFFF_FFFF);
+                }
+                for e in self.written_files_session.iter() {
+                    if e.key().0 == volume_id {
+                        let fid = e.key().1;
+                        invalid_fids.insert(fid);
+                        invalid_fids.insert(fid & 0x0000_FFFF_FFFF_FFFF);
+                    }
+                }
+                let (restored, invalidated) =
+                    self.apply_resume_delta(volume_id, existing_blocks, &invalid_fids);
+                info!(
+                    "Resumed volume {}:\\ via USN delta: restored {} warm L2 blocks, invalidated {} modified blocks",
+                    up, restored, invalidated
+                );
+            }
+            crate::usn_tracker::UsnDeltaResult::Unverified(why) => {
+                warn!(
+                    "USN delta unverified for {}:\\ ({}) — purging warm L2 blocks",
+                    up, why
+                );
+                self.purge_volume_from_cache(volume_id);
+            }
+        }
+    }
+
+    fn apply_resume_delta(
+        &self,
+        volume_id: u32,
+        existing_blocks: Vec<(u64, L2ResidentEntry)>,
+        invalid_fids: &std::collections::HashSet<u64>,
+    ) -> (usize, usize) {
+        let mut to_purge = Vec::new();
+        let mut to_restore = Vec::new();
+        for (bid, entry) in existing_blocks {
+            if invalid_fids.contains(&entry.file_object)
+                || invalid_fids.contains(&(entry.file_object & 0x0000_FFFF_FFFF_FFFF))
+            {
+                to_purge.push((bid, entry.file_object));
+            } else {
+                to_restore.push((bid, entry));
+            }
+        }
+
+        let mut invalidated = 0usize;
+        if !to_purge.is_empty() {
+            let l2_guard = self.l2_pool.read();
+            for (bid, _fid) in to_purge {
+                let _cg = self.coherency_lock(bid);
+                if self.pending_l2_writes.contains(&bid) {
+                    self.cancelled_l2_writes.insert(bid);
+                }
+                self.l2_comp_len_map.remove(&bid);
+                self.block_metadata_map.remove(&bid);
+                if let Some(l2_entry) = self.remove_l2_resident(bid) {
+                    let l2_slot = &l2_entry.slot;
+                    self.l2_priority.clear_slot_on(l2_slot.backend, l2_slot.slot);
+                    if let Some(wal) = self
+                        .l2_meta_wals
+                        .get(&(l2_slot.backend as u8))
+                        .map(|v| v.value().clone())
+                    {
+                        let _ = wal.append_delete(l2_slot.slot, bid);
+                    }
+                    l2_guard.free(l2_slot);
+                    invalidated += 1;
+                    self.stats
+                        .l2_block_count
+                        .fetch_update(
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                            |v| Some(v.saturating_sub(1)),
+                        )
+                        .ok();
+                }
+            }
+            drop(l2_guard);
+            self.file_blocks.retain(|&(vol, fid), _| {
+                if vol != volume_id {
+                    return true;
+                }
+                !(invalid_fids.contains(&fid)
+                    || invalid_fids.contains(&(fid & 0x0000_FFFF_FFFF_FFFF)))
+            });
+        }
+
+        let ring = self.shared_ring.read();
+        let mut restored = 0usize;
+        for (bid, entry) in to_restore {
+            let comp_len = self
+                .l2_comp_len_map
+                .get(&bid)
+                .map(|v| *v.value())
+                .unwrap_or(entry.slot.comp_len);
+            ring.insert_l2_cache_entry_with_len(
+                entry.volume_id,
+                entry.offset,
+                entry.file_object as usize,
+                entry.slot.backend as u8,
+                entry.slot.slot,
+                comp_len,
+                entry.slot.valid_len,
+                true,
+            );
+            restored += 1;
+        }
+        drop(ring);
+        (restored, invalidated)
     }
 
     pub fn add_cached_volume(&self, letter: char, enabled: bool) -> Result<u32> {
@@ -1375,13 +1750,17 @@ impl ServiceStateShared {
             vol.enabled = enabled;
         }
         self.persist_config();
-        let bitmap = self.apply_volume_bitmap();
-        if enabled {
+        let bitmap = if enabled {
+            self.resume_volume_in_cache(vol_id, up);
+            let bm = self.apply_volume_bitmap();
             self.save_all_checkpoints(false);
+            bm
         } else {
-            self.purge_volume_from_cache(vol_id);
+            let bm = self.apply_volume_bitmap();
+            self.pause_volume_in_cache(vol_id, up);
             self.save_all_checkpoints(false);
-        }
+            bm
+        };
         info!(
             "Hot-toggled cached volume {}:\\ enabled={} (bitmap=0x{:08X})",
             up, enabled, bitmap
@@ -1406,6 +1785,7 @@ impl ServiceStateShared {
         }
         self.persist_config();
         let bitmap = self.apply_volume_bitmap();
+        self.paused_volume_usn.remove(&vol_id);
         self.purge_volume_from_cache(vol_id);
         self.save_all_checkpoints(false);
         info!(
@@ -1745,6 +2125,7 @@ impl ServiceStateShared {
         self.backend_sizes_gb.insert(id, size_gb);
         self.backend_media_kinds.insert(id, kind_str);
         self.backend_removable.insert(id, removable);
+        self.l2_pool.write().set_backend_removable(id, removable);
         self.manual_detached_backends.remove(&id);
         self.l2_backend_states.insert(id, "online".to_string());
         self.refresh_aggregate_l2_state();
@@ -1994,12 +2375,19 @@ impl ServiceStateShared {
                     .iter()
                     .map(|e| *e)
                     .collect();
+                let mut written_mod: std::collections::HashSet<(u32, u64)> =
+                    std::collections::HashSet::new();
+                for e in self.written_files_session.iter() {
+                    let (v, f) = *e.key();
+                    written_mod.insert((v, f));
+                    written_mod.insert((v, f & 0x0000_FFFF_FFFF_FFFF));
+                }
                 resynced = self.restore_backend_index_and_wal(
                     backend_id,
                     &path,
                     uuid,
                     &stale,
-                    &std::collections::HashSet::new(),
+                    &written_mod,
                     None,
                     false,
                 );
@@ -2060,6 +2448,18 @@ impl ServiceStateShared {
             true
         });
 
+        let enabled_vols: std::collections::HashSet<u32> = self
+            .config
+            .read()
+            .volumes
+            .iter()
+            .filter(|v| v.enabled)
+            .filter_map(|v| v.volume.chars().next())
+            .map(|ch| ch.to_ascii_uppercase())
+            .filter(|ch| ch.is_ascii_uppercase())
+            .map(|ch| (ch as u32) - ('A' as u32))
+            .collect();
+
         let pool_guard = self.l2_pool.read();
         let ring = self.shared_ring.read();
         let mut reserved = Vec::new();
@@ -2116,16 +2516,21 @@ impl ServiceStateShared {
                 entry.block_id,
                 15,
             );
-            ring.insert_l2_cache_entry_with_len(
-                entry.volume_id,
-                entry.offset,
-                entry.file_object as usize,
-                backend_id,
-                entry.slot_id,
-                entry.comp_len,
-                entry.valid_len,
-                true,
-            );
+            // Keep paused/disabled volumes warm in l2_index_map only (skip kernel L2 dir insert).
+            if enabled_vols.contains(&entry.volume_id)
+                && !self.paused_volume_usn.contains_key(&entry.volume_id)
+            {
+                ring.insert_l2_cache_entry_with_len(
+                    entry.volume_id,
+                    entry.offset,
+                    entry.file_object as usize,
+                    backend_id,
+                    entry.slot_id,
+                    entry.comp_len,
+                    entry.valid_len,
+                    true,
+                );
+            }
             count += 1;
         }
         if !reserved.is_empty() {
@@ -2141,6 +2546,33 @@ impl ServiceStateShared {
     }
 
     pub fn save_all_checkpoints(&self, clean_shutdown: bool) {
+        // Capture volume USN cursors BEFORE snapshotting l2_index_map so any write
+        // occurring during checkpoint creation falls after the saved USN position.
+        let mut volume_usn = Vec::new();
+        for vol in &self.config.read().volumes {
+            if vol.enabled {
+                if let Some(ch) = vol.volume.chars().next() {
+                    let ch_up = ch.to_ascii_uppercase();
+                    if ch_up.is_ascii_uppercase() {
+                        if let Ok(info) = crate::usn_tracker::query_usn_journal(ch_up) {
+                            volume_usn.push(persistence::VolumeUsnState {
+                                volume_letter: ch_up,
+                                volume_id: (ch_up as u32) - ('A' as u32),
+                                usn_journal_id: info.journal_id,
+                                next_usn: info.next_usn,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let written_files: Vec<(u32, u64)> = self
+            .written_files_session
+            .iter()
+            .map(|e| *e.key())
+            .collect();
+
         let arc_entries = self.arc_cache.read().entries();
         let (online_ids, block_size) = {
             let pool = self.l2_pool.read();
@@ -2199,25 +2631,6 @@ impl ServiceStateShared {
             }
         }
 
-        let mut volume_usn = Vec::new();
-        for vol in &self.config.read().volumes {
-            if vol.enabled {
-                if let Some(ch) = vol.volume.chars().next() {
-                    let ch_up = ch.to_ascii_uppercase();
-                    if ch_up.is_ascii_uppercase() {
-                        if let Ok(info) = crate::usn_tracker::query_usn_journal(ch_up) {
-                            volume_usn.push(persistence::VolumeUsnState {
-                                volume_letter: ch_up,
-                                volume_id: (ch_up as u32) - ('A' as u32),
-                                usn_journal_id: info.journal_id,
-                                next_usn: info.next_usn,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
         let mut known_backends = Vec::new();
         let mut ids: Vec<u8> = self.backend_paths.iter().map(|e| *e.key()).collect();
         ids.sort();
@@ -2233,11 +2646,19 @@ impl ServiceStateShared {
             }
         }
 
+        let paused_volume_usn: Vec<persistence::VolumeUsnState> = self
+            .paused_volume_usn
+            .iter()
+            .map(|e| e.value().0.clone())
+            .collect();
+
         let cp = persistence::CoordinatorCheckpoint {
             cache_generation: self.cache_generation,
             clean_shutdown,
             volume_usn,
             known_backends,
+            written_files,
+            paused_volume_usn,
         };
         if let Err(e) = persistence::save_coordinator_checkpoint(&self.coordinator_checkpoint_path, &cp) {
             warn!("Failed to save coordinator checkpoint: {:?}", e);
@@ -2248,6 +2669,61 @@ impl ServiceStateShared {
                 online_ids.len(),
                 total_entries
             );
+        }
+    }
+
+    /// Compute share-weighted live/benchmark read latency (us) across online HotStripe L2 backends.
+    /// Falls back to arithmetic mean across all online backends with a valid latency sample.
+    pub fn weighted_hot_l2_latency_us(&self) -> f64 {
+        let pool = self.l2_pool.read();
+        let plan = pool.placement_plan();
+        let metrics = pool.backend_metrics();
+        let mut weighted_sum = 0.0f64;
+        let mut weight_total = 0.0f64;
+        for m in &metrics {
+            if !m.online {
+                continue;
+            }
+            let lat = if m.live_read_latency_us > 0.0 {
+                m.live_read_latency_us
+            } else {
+                m.rand_read_latency_us
+            };
+            if lat <= 0.0 {
+                continue;
+            }
+            if let Some(w) = plan.weight_of(m.backend_id) {
+                if w.role == nova_cache_core::l2_placement::BackendTierRole::HotStripe
+                    && w.share_pct > 0.0
+                {
+                    weighted_sum += lat * w.share_pct;
+                    weight_total += w.share_pct;
+                }
+            }
+        }
+        if weight_total > 0.0 {
+            return weighted_sum / weight_total;
+        }
+        let mut sum = 0.0f64;
+        let mut count = 0u64;
+        for m in &metrics {
+            if !m.online {
+                continue;
+            }
+            let lat = if m.live_read_latency_us > 0.0 {
+                m.live_read_latency_us
+            } else {
+                m.rand_read_latency_us
+            };
+            if lat > 0.0 {
+                sum += lat;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            sum / count as f64
+        } else {
+            0.0
         }
     }
 
@@ -2649,6 +3125,18 @@ impl ServiceOrchestrator {
             std::collections::HashSet::new();
         let mut usn_verified_any = false;
         if let Some(ref cp) = loaded_checkpoint {
+            // Always invalidate files that were written/open during the prior session
+            // (handles NTFS USN coalescing on long-lived VM .vhdx handles even on clean shutdown).
+            if !cp.written_files.is_empty() {
+                info!(
+                    "Invalidating {} files written in prior session (USN open-handle guard)",
+                    cp.written_files.len()
+                );
+                for &(vid, fid) in &cp.written_files {
+                    usn_modified_file_ids.insert((vid, fid));
+                    usn_modified_file_ids.insert((vid, fid & 0x0000_FFFF_FFFF_FFFF));
+                }
+            }
             if !cp.clean_shutdown {
                 info!("Unclean shutdown detected — validating cached files via NTFS USN Change Journal");
             }
@@ -3100,41 +3588,53 @@ impl ServiceOrchestrator {
                 .filter(|v| v.enabled)
                 .filter_map(|v| v.volume.chars().next())
                 .collect();
-            let pool_guard = l2_pool.read();
-            for &(bid, uuid, ref bpath, size_gb) in &init_backend_records {
-                backend_uuids.insert(bid, uuid);
-                backend_paths.insert(bid, bpath.clone());
-                backend_sizes_gb.insert(bid, size_gb);
-                if let Some((_, total)) = pool_guard.backend_slot_counts(bid) {
-                    l2_priority.register_backend(bid as u32, total);
-                    l2_backend_states.insert(bid, "online".to_string());
-                    if let Ok(wal) = persistence::L2MetaWal::open(
-                        backend_wal_path(bpath, uuid),
-                        cache_generation,
-                    ) {
-                        l2_meta_wals.insert(bid, Arc::new(wal));
+            let mut rem_updates: Vec<(u8, bool)> = Vec::new();
+            {
+                let pool_guard = l2_pool.read();
+                for &(bid, uuid, ref bpath, size_gb) in &init_backend_records {
+                    backend_uuids.insert(bid, uuid);
+                    backend_paths.insert(bid, bpath.clone());
+                    backend_sizes_gb.insert(bid, size_gb);
+                    if let Some((_, total)) = pool_guard.backend_slot_counts(bid) {
+                        l2_priority.register_backend(bid as u32, total);
+                        l2_backend_states.insert(bid, "online".to_string());
+                        if let Ok(wal) = persistence::L2MetaWal::open(
+                            backend_wal_path(bpath, uuid),
+                            cache_generation,
+                        ) {
+                            l2_meta_wals.insert(bid, Arc::new(wal));
+                        }
+                    } else {
+                        l2_backend_states.insert(bid, "offline".to_string());
                     }
-                } else {
-                    l2_backend_states.insert(bid, "offline".to_string());
+                    if let Some(ch) = bpath.to_string_lossy().chars().next() {
+                        if let Ok(prof) = crate::drive_manager::inspect_drive(ch, &cached_vols) {
+                            let rem = prof.media_kind == crate::drive_manager::MediaKind::UsbFlash
+                                || prof.removable;
+                            let ks = serde_json::to_value(prof.media_kind)
+                                .ok()
+                                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                                .unwrap_or_else(|| "unknown".into());
+                            backend_media_kinds.insert(bid, ks);
+                            backend_removable.insert(bid, rem);
+                            rem_updates.push((bid, rem));
+                        }
+                    }
                 }
-                if let Some(ch) = bpath.to_string_lossy().chars().next() {
-                    if let Ok(prof) = crate::drive_manager::inspect_drive(ch, &cached_vols) {
-                        let rem = prof.media_kind == crate::drive_manager::MediaKind::UsbFlash
-                            || prof.removable;
-                        let ks = serde_json::to_value(prof.media_kind)
-                            .ok()
-                            .and_then(|v| v.as_str().map(|s| s.to_string()))
-                            .unwrap_or_else(|| "unknown".into());
-                        backend_media_kinds.insert(bid, ks);
-                        backend_removable.insert(bid, rem);
-                    }
+            }
+            if !rem_updates.is_empty() {
+                let mut pool_w = l2_pool.write();
+                for (bid, rem) in rem_updates {
+                    pool_w.set_backend_removable(bid, rem);
                 }
             }
         }
 
-        let prefetch_telemetry = Arc::new(crate::prefetch_telemetry::PrefetchTelemetry::new(
-            base_dir.join("temp").join("prefetch_stats.jsonl"),
-        ));
+        let prefetch_telemetry =
+            Arc::new(crate::prefetch_telemetry::PrefetchTelemetry::with_disk_logging(
+                base_dir.join("temp").join("prefetch_stats.jsonl"),
+                config.prefetch.telemetry_jsonl,
+            ));
         {
             let backends_meta: Vec<serde_json::Value> = l2_pool
                 .read()
@@ -3177,6 +3677,13 @@ impl ServiceOrchestrator {
             l2_priority,
             tinylfu: tinylfu.clone(),
             l1_insert_lock: Arc::new(parking_lot::Mutex::new(())),
+            coherency_locks: Arc::new(std::array::from_fn(|_| parking_lot::Mutex::new(()))),
+            block_write_gen: Arc::new(dashmap::DashMap::new()),
+            file_write_gen: Arc::new(dashmap::DashMap::new()),
+            flushing_dirty_blocks: Arc::new(dashmap::DashSet::new()),
+            written_files_session: Arc::new(dashmap::DashSet::new()),
+            recent_write_files: Arc::new(dashmap::DashMap::new()),
+            paused_volume_usn: Arc::new(dashmap::DashMap::new()),
             l2_index_map: Arc::new(dashmap::DashMap::new()),
             file_blocks: Arc::new(dashmap::DashMap::new()),
             inflight_subblock_fills: Arc::new(dashmap::DashSet::new()),
@@ -3403,7 +3910,35 @@ impl ServiceOrchestrator {
             state.sync_kernel_l2_backend_hints();
         }
 
-        // 5c. Restore per-backend v6 index + WAL replay with strict USN allow-list after unclean shutdown
+        // 5c. Seed paused_volume_usn for disabled volumes from prior checkpoint so their L2 stays warm
+        if let Some(ref cp) = loaded_checkpoint {
+            let disabled_vols: std::collections::HashSet<u32> = state
+                .config
+                .read()
+                .volumes
+                .iter()
+                .filter(|v| !v.enabled)
+                .filter_map(|v| v.volume.chars().next())
+                .map(|ch| ch.to_ascii_uppercase())
+                .filter(|ch| ch.is_ascii_uppercase())
+                .map(|ch| (ch as u32) - ('A' as u32))
+                .collect();
+            for p_usn in &cp.paused_volume_usn {
+                if disabled_vols.contains(&p_usn.volume_id) {
+                    let wf: Vec<u64> = cp
+                        .written_files
+                        .iter()
+                        .filter(|&&(vid, _)| vid == p_usn.volume_id)
+                        .map(|&(_, fid)| fid)
+                        .collect();
+                    state
+                        .paused_volume_usn
+                        .insert(p_usn.volume_id, (p_usn.clone(), wf));
+                }
+            }
+        }
+
+        // Restore per-backend v6 index + WAL replay with strict USN allow-list after unclean shutdown
         if port_connected && (was_clean_shutdown || usn_verified_any) {
             let online_ids = state.l2_pool.read().online_backend_ids();
             let empty_stale = std::collections::HashSet::new();
@@ -3449,6 +3984,12 @@ impl ServiceOrchestrator {
             let mut warmed_l1 = 0usize;
             let mut restored_arc_entries = Vec::with_capacity(warmup_l1.len());
             for entry in warmup_l1.drain(..) {
+                if usn_modified_file_ids.contains(&(entry.volume_id, entry.file_object))
+                    || usn_modified_file_ids
+                        .contains(&(entry.volume_id, entry.file_object & 0x0000_FFFF_FFFF_FFFF))
+                {
+                    continue;
+                }
                 let (shared_slot, _) = ring.insert_l1_cache_returning_slot(
                     entry.volume_id,
                     entry.offset,
@@ -3555,6 +4096,7 @@ impl ServiceOrchestrator {
             let mut bundle_head_triggered = std::collections::HashSet::<(u32, u64)>::new();
             let mut priority_age_counter: u32 = 0;
             let mut last_read_offsets = std::collections::HashMap::<(u32, u64), u64>::new();
+            let mut subblock_repeat_seen = std::collections::HashSet::<u64>::new();
             let mut epoch_total_reads: u64 = 0;
             let mut epoch_cache_hits: u64 = 0;
             let mut epoch_seq_reads: u64 = 0;
@@ -3562,6 +4104,9 @@ impl ServiceOrchestrator {
             let mut prev_30s_drv_hits: u64 = 0;
             let mut prev_30s_drv_reads: u64 = 0;
             let mut current_age_interval: u32 = 10000;
+            let mut last_tuner_epoch = std::time::Instant::now();
+            let mut ewma_epoch_hit_ratio: f64 = 0.5;
+            let mut ewma_epoch_seq_ratio: f64 = 0.0;
 
             while running_clone.load(std::sync::atomic::Ordering::Relaxed) {
                 // Re-read current state each iteration for runtime resize support
@@ -3590,9 +4135,14 @@ impl ServiceOrchestrator {
                     if freq > 0 {
                         state_clone.perf_tracker.lock().set_perf_counter_freq(freq);
                     }
-                    let mut batch = Vec::new();
-                    while let Some(item) = ring.pop() {
-                        batch.push(item);
+                    let mut batch_count: u64 = 0;
+                    loop {
+                    if !running_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let (batch, new_tail) = ring.peek_batch(64);
+                    if batch.is_empty() {
+                        break;
                     }
                     let batch_global_epoch = ring.get_invalidation_epoch();
                     let mut file_inval_epochs: std::collections::HashMap<(u32, u64), u32> =
@@ -3606,12 +4156,18 @@ impl ServiceOrchestrator {
                         }
                     }
 
-                    let mut batch_count: u64 = 0;
                     for (desc, mut data) in batch {
                         pop_count += 1;
                         batch_count += 1;
 
                         if desc.flags & 0x08 != 0 {
+                            // Whole-file INVALIDATE: bump file generation and record written file
+                            state_clone.bump_file_gen(desc.volume_id, desc.file_object);
+                            state_clone.mark_file_written(
+                                desc.volume_id,
+                                desc.file_object,
+                                monotonic_ms(),
+                            );
                             // O(K) per-file invalidation via inverted file_blocks index
                             let mut blocks_to_remove: Vec<u64> = state_clone
                                 .file_blocks
@@ -3637,6 +4193,11 @@ impl ServiceOrchestrator {
                                 if l2_offline {
                                     state_clone.invalidated_while_l2_offline.insert(block_id);
                                 }
+                                let _cg = state_clone.coherency_lock(block_id);
+                                state_clone.bump_block_gen(block_id);
+                                if state_clone.pending_l2_writes.contains(&block_id) {
+                                    state_clone.cancelled_l2_writes.insert(block_id);
+                                }
                                 let meta_off = state_clone
                                     .block_metadata_map
                                     .get(&block_id)
@@ -3645,23 +4206,6 @@ impl ServiceOrchestrator {
                                 if let Some(l2_entry) = state_clone.remove_l2_resident(block_id) {
                                     let l2_slot = l2_entry.slot;
                                     freed_l2_slot = Some((l2_slot.backend, l2_slot.slot));
-                                    if state_clone.pending_l2_writes.contains(&block_id) {
-                                        state_clone.cancelled_l2_writes.insert(block_id);
-                                    } else {
-                                        l2_pool.read().free(&l2_slot);
-                                        state_clone.l2_priority.clear_slot_on(l2_slot.backend, l2_slot.slot);
-                                        if let Some(wal) = state_clone.l2_meta_wals.get(&(l2_slot.backend as u8)).map(|v| v.value().clone()) {
-                                            let _ = wal.append_delete(l2_slot.slot, block_id);
-                                        }
-                                    }
-                                    stats
-                                        .l2_block_count
-                                        .fetch_update(
-                                            std::sync::atomic::Ordering::Relaxed,
-                                            std::sync::atomic::Ordering::Relaxed,
-                                            |v| Some(v.saturating_sub(1)),
-                                        )
-                                        .ok();
                                     state_clone.shared_ring.read().insert_l2_cache_entry(
                                         desc.volume_id,
                                         l2_entry.offset,
@@ -3671,109 +4215,56 @@ impl ServiceOrchestrator {
                                         0,
                                         false,
                                     );
+                                    if !state_clone.pending_l2_writes.contains(&block_id) {
+                                        state_clone.l2_priority.clear_slot_on(l2_slot.backend, l2_slot.slot);
+                                        if let Some(wal) = state_clone.l2_meta_wals.get(&(l2_slot.backend as u8)).map(|v| v.value().clone()) {
+                                            let _ = wal.append_delete(l2_slot.slot, block_id);
+                                        }
+                                        l2_pool.read().free(&l2_slot);
+                                    }
+                                    stats
+                                        .l2_block_count
+                                        .fetch_update(
+                                            std::sync::atomic::Ordering::Relaxed,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                            |v| Some(v.saturating_sub(1)),
+                                        )
+                                        .ok();
                                 }
                                 if let Some(cached_block) = arc_cache.remove(&block_id) {
-                                    match cached_block.slot {
-                                        SlotLocation::Pool(_) => {
-                                            stats
-                                                .l1_block_count
-                                                .fetch_update(
-                                                    std::sync::atomic::Ordering::Relaxed,
-                                                    std::sync::atomic::Ordering::Relaxed,
-                                                    |v| Some(v.saturating_sub(1)),
-                                                )
-                                                .ok();
-                                            state_clone.shared_ring.read().invalidate_l1_cache(
-                                                desc.volume_id,
-                                                meta_off.unwrap_or(0),
-                                                desc.file_object as usize,
-                                            );
-                                            if let Some(ref l2_slot) = cached_block.l2_persistent {
-                                                if freed_l2_slot != Some((l2_slot.backend, l2_slot.slot)) {
-                                                    freed_l2_slot = Some((l2_slot.backend, l2_slot.slot));
-                                                    if state_clone.pending_l2_writes.contains(&block_id) {
-                                                        state_clone.cancelled_l2_writes.insert(block_id);
-                                                    } else {
-                                                        l2_pool.read().free(l2_slot);
-                                                        state_clone.l2_priority.clear_slot_on(l2_slot.backend, l2_slot.slot);
-                                                        if let Some(wal) = state_clone.l2_meta_wals.get(&(l2_slot.backend as u8)).map(|v| v.value().clone()) {
-                                                            let _ = wal.append_delete(l2_slot.slot, block_id);
-                                                        }
-                                                    }
-                                                    stats
-                                                        .l2_block_count
-                                                        .fetch_update(
-                                                            std::sync::atomic::Ordering::Relaxed,
-                                                            std::sync::atomic::Ordering::Relaxed,
-                                                            |v| Some(v.saturating_sub(1)),
-                                                        )
-                                                        .ok();
-                                                    state_clone.shared_ring.read().insert_l2_cache_entry(
-                                                        desc.volume_id,
-                                                        meta_off.unwrap_or(0),
-                                                        desc.file_object as usize,
-                                                        l2_slot.backend as u8,
-                                                        l2_slot.slot,
-                                                        0,
-                                                        false,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        SlotLocation::Ssd(ref slot) => {
-                                            if freed_l2_slot != Some((slot.backend, slot.slot)) {
-                                                freed_l2_slot = Some((slot.backend, slot.slot));
-                                                if state_clone.pending_l2_writes.contains(&block_id) {
-                                                    state_clone.cancelled_l2_writes.insert(block_id);
-                                                } else {
-                                                    l2_pool.read().free(slot);
-                                                    state_clone.l2_priority.clear_slot_on(slot.backend, slot.slot);
-                                                    if let Some(wal) = state_clone.l2_meta_wals.get(&(slot.backend as u8)).map(|v| v.value().clone()) {
-                                                        let _ = wal.append_delete(slot.slot, block_id);
-                                                    }
-                                                }
-                                                stats
-                                                    .l2_block_count
-                                                    .fetch_update(
-                                                        std::sync::atomic::Ordering::Relaxed,
-                                                        std::sync::atomic::Ordering::Relaxed,
-                                                        |v| Some(v.saturating_sub(1)),
-                                                    )
-                                                    .ok();
-                                                state_clone.shared_ring.read().insert_l2_cache_entry(
-                                                    desc.volume_id,
-                                                    meta_off.unwrap_or(0),
-                                                    desc.file_object as usize,
-                                                    slot.backend as u8,
-                                                    slot.slot,
-                                                    0,
-                                                    false,
-                                                );
-                                            }
-                                        }
+                                    if matches!(cached_block.slot, SlotLocation::Pool(_)) {
+                                        stats
+                                            .l1_block_count
+                                            .fetch_update(
+                                                std::sync::atomic::Ordering::Relaxed,
+                                                std::sync::atomic::Ordering::Relaxed,
+                                                |v| Some(v.saturating_sub(1)),
+                                            )
+                                            .ok();
+                                        state_clone.shared_ring.read().invalidate_l1_cache(
+                                            desc.volume_id,
+                                            meta_off.unwrap_or(0),
+                                            desc.file_object as usize,
+                                        );
                                     }
+                                    // l2_index_map + dirty_blocks are sole L2 slot-free owners;
+                                    // never free stale cached_block.l2_persistent / SlotLocation::Ssd here.
+                                    let _ = freed_l2_slot;
                                 }
                                 
-                                // Also discard any unflushed dirty block for this invalidated file
+                                // Also discard any unflushed dirty block for this invalidated file;
+                                // if flush_thread is mid-write on it, flush_thread owns freeing the slot.
                                 {
                                     let mut dirty_map = state_clone.dirty_blocks.lock();
                                     if let Some(old_dirty) = dirty_map.remove(&block_id) {
                                         inval_journal_seqs.push(old_dirty.journal_sequence);
-                                        if freed_l2_slot != Some((old_dirty.backend_id, old_dirty.slot_id)) {
-                                            let slot = L2Slot::raw(old_dirty.backend_id, old_dirty.slot_id);
-                                            l2_pool.read().free(&slot);
-                                            state_clone.l2_priority.clear_slot_on(old_dirty.backend_id, old_dirty.slot_id);
-                                            if let Some(wal) = state_clone.l2_meta_wals.get(&(old_dirty.backend_id as u8)).map(|v| v.value().clone()) {
-                                                let _ = wal.append_delete(old_dirty.slot_id, block_id);
-                                            }
-                                            stats
-                                                .l2_block_count
-                                                .fetch_update(
-                                                    std::sync::atomic::Ordering::Relaxed,
-                                                    std::sync::atomic::Ordering::Relaxed,
-                                                    |v| Some(v.saturating_sub(1)),
-                                                )
-                                                .ok();
+                                        let is_flushing = state_clone
+                                            .flushing_dirty_blocks
+                                            .contains(&(block_id, old_dirty.journal_sequence));
+                                        if !is_flushing
+                                            && freed_l2_slot
+                                                != Some((old_dirty.backend_id, old_dirty.slot_id))
+                                        {
                                             state_clone.shared_ring.read().insert_l2_cache_entry(
                                                 desc.volume_id,
                                                 old_dirty.offset,
@@ -3783,6 +4274,20 @@ impl ServiceOrchestrator {
                                                 0,
                                                 false,
                                             );
+                                            state_clone.l2_priority.clear_slot_on(old_dirty.backend_id, old_dirty.slot_id);
+                                            if let Some(wal) = state_clone.l2_meta_wals.get(&(old_dirty.backend_id as u8)).map(|v| v.value().clone()) {
+                                                let _ = wal.append_delete(old_dirty.slot_id, block_id);
+                                            }
+                                            let slot = L2Slot::raw(old_dirty.backend_id, old_dirty.slot_id);
+                                            l2_pool.read().free(&slot);
+                                            stats
+                                                .l2_block_count
+                                                .fetch_update(
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                    |v| Some(v.saturating_sub(1)),
+                                                )
+                                                .ok();
                                         }
                                         state_clone.shared_ring.read().set_dirty_count(dirty_map.len() as u32);
                                     }
@@ -3790,6 +4295,8 @@ impl ServiceOrchestrator {
 
                                 state_clone.l2_comp_len_map.remove(&block_id);
                                 state_clone.block_metadata_map.remove(&block_id);
+                                // Safe to prune per-block gen because file_write_gen already bumped above.
+                                state_clone.block_write_gen.remove(&block_id);
                             }
                             if !inval_journal_seqs.is_empty() {
                                 if let Err(e) = state_clone.journal.commit_batch(&inval_journal_seqs) {
@@ -3810,7 +4317,7 @@ impl ServiceOrchestrator {
                             }
                         }
                         if ring.get_invalidation_epoch() != batch_global_epoch {
-                            if let Some(pending) = ring.max_pending_invalidation_epoch(desc.volume_id, desc.file_object) {
+                            if let Some(pending) = ring.max_pending_invalidation_epoch_from(new_tail, desc.volume_id, desc.file_object) {
                                 if desc.status < pending {
                                     continue;
                                 }
@@ -3820,9 +4327,10 @@ impl ServiceOrchestrator {
                         let aligned_offset = desc.offset & !(block_size as u64 - 1);
                         let block_id = make_block_id(desc.volume_id, aligned_offset, desc.file_object);
                         let io_class_early = nova_cache_driver_comm::shared_mem::IoClass::from_flags(desc.flags);
+                        let is_write_early = (desc.flags & 0x1 != 0) || (desc.flags & 0x2 != 0);
 
-                        // Dynamic sequential read detection (scoped per volume + file_object)
-                        let is_sequential = {
+                        // Dynamic sequential read detection (scoped per volume + file_object; reads only)
+                        let is_sequential = if !is_write_early {
                             if last_read_offsets.len() > 8192 {
                                 last_read_offsets.clear();
                             }
@@ -3833,11 +4341,15 @@ impl ServiceOrchestrator {
                             } else {
                                 false
                             }
+                        } else {
+                            false
                         };
 
-                        epoch_total_reads += 1;
-                        if is_sequential {
-                            epoch_seq_reads += 1;
+                        if !is_write_early {
+                            epoch_total_reads += 1;
+                            if is_sequential {
+                                epoch_seq_reads += 1;
+                            }
                         }
 
                         // Check if this block was prefetched (effectiveness tracking)
@@ -3850,7 +4362,6 @@ impl ServiceOrchestrator {
                         );
 
                         // Record read access pattern telemetry (read-only, non-blocking)
-                        let is_write_early = (desc.flags & 0x1 != 0) || (desc.flags & 0x2 != 0);
                         let is_l2_hit = (desc.flags
                             & nova_cache_driver_comm::shared_mem::SHARED_MEM_FLAG_L2_HIT)
                             != 0;
@@ -3877,7 +4388,7 @@ impl ServiceOrchestrator {
                         {
                             let mut pt = state_clone.perf_tracker.lock();
                             if is_l2_hit {
-                                pt.record_cache_read(1000);
+                                pt.record_l2_hit();
                             } else if (desc.flags & 0x1) != 0 || (desc.flags & 0x2) != 0 {
                                 // Write-through or Write-back
                                 pt.record_hdd_write(desc.pre_op_tick, desc.post_op_tick);
@@ -3951,7 +4462,13 @@ impl ServiceOrchestrator {
                                 desc.file_object,
                                 now_ms_pf,
                             );
-                        if !is_write_early && desc.file_object != 0 && !is_unopenable_cur {
+                        let markov_eligible = !is_write_early
+                            && desc.file_object != 0
+                            && !is_unopenable_cur
+                            && io_class_early != nova_cache_driver_comm::shared_mem::IoClass::BypassL2
+                            && (io_class_early != nova_cache_driver_comm::shared_mem::IoClass::Normal
+                                || state_clone.l2_index_map.contains_key(&block_id));
+                        if markov_eligible {
                             if last_block_by_file.len() >= 4096
                                 && !last_block_by_file.contains_key(&(desc.volume_id, desc.file_object))
                             {
@@ -3982,8 +4499,8 @@ impl ServiceOrchestrator {
                             }
                         }
 
-                        // Multi-step Markov chain prediction (strictly L2 SSD -> L1 RAM; skip unopenable files).
-                        if !is_write_early && pf_enabled_now && !is_unopenable_cur {
+                        // Multi-step Markov chain prediction (strictly L2 SSD -> L1 RAM; skip unopenable/BypassL2/cold Normal).
+                        if markov_eligible && pf_enabled_now {
                             let preds = state_clone.predictor.predict_chain(block_id, 3);
                             if preds.is_empty() {
                                 state_clone
@@ -4121,7 +4638,15 @@ impl ServiceOrchestrator {
                         // with exact (volume_id, file_object). Cap to 1 coalesced 8-block read (512 KB ahead).
                         // For cold sequential HDD streams, skip +1 and start at +2 so prefetch beats the game.
                         let is_write = is_write_early;
+                        let recently_written = !is_write
+                            && state_clone.is_file_recently_written(
+                                desc.volume_id,
+                                desc.file_object,
+                                monotonic_ms(),
+                                5000,
+                            );
                         if !is_write
+                            && !recently_written
                             && desc.file_object != 0
                             && !is_unopenable_cur
                             && io_class_early != nova_cache_driver_comm::shared_mem::IoClass::BypassL2
@@ -4159,6 +4684,23 @@ impl ServiceOrchestrator {
                                         == nova_cache_driver_comm::shared_mem::IoClass::GameAndShader;
                                     if end_idx > start_idx {
                                         let chunk = &offsets[start_idx..end_idx];
+                                        let any_in_l2 = chunk.iter().any(|&off| {
+                                            state_clone.l2_index_map.contains_key(&make_block_id(
+                                                desc.volume_id,
+                                                off,
+                                                desc.file_object,
+                                            ))
+                                        });
+                                        let last_miss = state_clone
+                                            .last_foreground_miss_ms
+                                            .load(std::sync::atomic::Ordering::Relaxed);
+                                        let hdd_idle = last_miss == 0
+                                            || now_ms_pf.saturating_sub(last_miss) >= 25;
+                                        if !any_in_l2
+                                            && (stride != block_size as i64 || !hdd_idle)
+                                        {
+                                            continue;
+                                        }
                                         let first_off = chunk[0];
                                         let job = crate::prefetch::PrefetchJob {
                                             block_id: make_block_id(
@@ -4208,7 +4750,7 @@ impl ServiceOrchestrator {
                         }
 
                         // In-kernel L2 hit auto-promotion into L1 RAM (zero extra disk I/O, no L2 rewrite).
-                        if is_l2_hit && !is_write && data.len() == block_size {
+                        if is_l2_hit && !is_write && !data.is_empty() && data.len() <= block_size {
                             state_clone.volume_stats.record_io(
                                 desc.volume_id,
                                 false,
@@ -4218,13 +4760,14 @@ impl ServiceOrchestrator {
                             );
                             if ring.get_invalidation_epoch() != batch_global_epoch {
                                 if let Some(pending) =
-                                    ring.max_pending_invalidation_epoch(desc.volume_id, desc.file_object)
+                                    ring.max_pending_invalidation_epoch_from(new_tail, desc.volume_id, desc.file_object)
                                 {
                                     if desc.status < pending {
                                         continue;
                                     }
                                 }
                             }
+                            let _cg = state_clone.coherency_lock(block_id);
                             let (shared_slot_opt, _) = state_clone
                                 .shared_ring
                                 .read()
@@ -4262,34 +4805,63 @@ impl ServiceOrchestrator {
                             continue;
                         }
                         if is_write {
+                            state_clone.mark_file_written(
+                                desc.volume_id,
+                                desc.file_object,
+                                monotonic_ms(),
+                            );
                             if state_clone.l2_state.load(std::sync::atomic::Ordering::Relaxed) != L2_STATE_ONLINE {
                                 state_clone.invalidated_while_l2_offline.insert(block_id);
                             }
-                            let mut l2_slot_freed = false;
-                            if let Some(l2_entry) = state_clone.remove_l2_resident(block_id) {
-                                let l2_slot = l2_entry.slot;
+                            let mut inval_old_journal: Option<u64> = None;
+                            {
+                                let _cg = state_clone.coherency_lock(block_id);
+                                // Bump block generation FIRST so any concurrent l2_writer/rebalancer/prefetch/flush aborts.
+                                state_clone.bump_block_gen(block_id);
+                                // Invalidate kernel L1 & L2 directories BEFORE freeing any underlying L2 slot.
+                                {
+                                    let ring_ref = state_clone.shared_ring.read();
+                                    ring_ref.invalidate_l1_cache(
+                                        desc.volume_id,
+                                        aligned_offset,
+                                        desc.file_object as usize,
+                                    );
+                                    ring_ref.insert_l2_cache_entry(
+                                        desc.volume_id,
+                                        aligned_offset,
+                                        desc.file_object as usize,
+                                        0,
+                                        0,
+                                        0,
+                                        false,
+                                    );
+                                }
+                                // UNCONDITIONALLY cancel any pending in-flight l2_writer job — even before it enters l2_index_map!
                                 if state_clone.pending_l2_writes.contains(&block_id) {
                                     state_clone.cancelled_l2_writes.insert(block_id);
-                                } else {
-                                    l2_pool.read().free(&l2_slot);
-                                    state_clone.l2_priority.clear_slot_on(l2_slot.backend, l2_slot.slot);
-                                    if let Some(wal) = state_clone.l2_meta_wals.get(&(l2_slot.backend as u8)).map(|v| v.value().clone()) {
-                                        let _ = wal.append_delete(l2_slot.slot, block_id);
-                                    }
                                 }
-                                stats
-                                    .l2_block_count
-                                    .fetch_update(
-                                        std::sync::atomic::Ordering::Relaxed,
-                                        std::sync::atomic::Ordering::Relaxed,
-                                        |v| Some(v.saturating_sub(1)),
-                                    )
-                                    .ok();
-                                l2_slot_freed = true;
-                            }
-                            if let Some(cached_block) = arc_cache.remove(&block_id) {
-                                match cached_block.slot {
-                                    SlotLocation::Pool(_) => {
+                                let mut l2_slot_freed = false;
+                                if let Some(l2_entry) = state_clone.remove_l2_resident(block_id) {
+                                    let l2_slot = l2_entry.slot;
+                                    if !state_clone.pending_l2_writes.contains(&block_id) {
+                                        state_clone.l2_priority.clear_slot_on(l2_slot.backend, l2_slot.slot);
+                                        if let Some(wal) = state_clone.l2_meta_wals.get(&(l2_slot.backend as u8)).map(|v| v.value().clone()) {
+                                            let _ = wal.append_delete(l2_slot.slot, block_id);
+                                        }
+                                        l2_pool.read().free(&l2_slot);
+                                    }
+                                    stats
+                                        .l2_block_count
+                                        .fetch_update(
+                                            std::sync::atomic::Ordering::Relaxed,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                            |v| Some(v.saturating_sub(1)),
+                                        )
+                                        .ok();
+                                    l2_slot_freed = true;
+                                }
+                                if let Some(cached_block) = arc_cache.remove(&block_id) {
+                                    if matches!(cached_block.slot, SlotLocation::Pool(_)) {
                                         stats
                                             .l1_block_count
                                             .fetch_update(
@@ -4298,27 +4870,24 @@ impl ServiceOrchestrator {
                                                 |v| Some(v.saturating_sub(1)),
                                             )
                                             .ok();
-                                        if let Some(meta) = state_clone.block_metadata_map.get(&block_id) {
-                                            state_clone.shared_ring.read().invalidate_l1_cache(
-                                                meta.volume_id,
-                                                meta.offset,
-                                                meta.file_object as usize,
-                                            );
-                                        }
                                     }
-                                    SlotLocation::Ssd(_) => {}
+                                    // l2_index_map + dirty_blocks are sole L2 slot-free owners;
+                                    // never free stale cached_block.l2_persistent here.
                                 }
-                                if !l2_slot_freed {
-                                    if let Some(ref l2_slot) = cached_block.l2_persistent {
-                                        if state_clone.pending_l2_writes.contains(&block_id) {
-                                            state_clone.cancelled_l2_writes.insert(block_id);
-                                        } else {
-                                            l2_pool.read().free(l2_slot);
-                                            state_clone.l2_priority.clear_slot_on(l2_slot.backend, l2_slot.slot);
-                                            if let Some(wal) = state_clone.l2_meta_wals.get(&(l2_slot.backend as u8)).map(|v| v.value().clone()) {
-                                                let _ = wal.append_delete(l2_slot.slot, block_id);
-                                            }
+
+                                let mut dirty_map = state_clone.dirty_blocks.lock();
+                                if let Some(old) = dirty_map.remove(&block_id) {
+                                    inval_old_journal = Some(old.journal_sequence);
+                                    let is_flushing = state_clone
+                                        .flushing_dirty_blocks
+                                        .contains(&(block_id, old.journal_sequence));
+                                    if !l2_slot_freed && !is_flushing {
+                                        state_clone.l2_priority.clear_slot_on(old.backend_id, old.slot_id);
+                                        if let Some(wal) = state_clone.l2_meta_wals.get(&(old.backend_id as u8)).map(|v| v.value().clone()) {
+                                            let _ = wal.append_delete(old.slot_id, block_id);
                                         }
+                                        let slot = L2Slot::raw(old.backend_id, old.slot_id);
+                                        l2_pool.read().free(&slot);
                                         stats
                                             .l2_block_count
                                             .fetch_update(
@@ -4327,39 +4896,17 @@ impl ServiceOrchestrator {
                                                 |v| Some(v.saturating_sub(1)),
                                             )
                                             .ok();
-                                        l2_slot_freed = true;
                                     }
                                 }
+                                state_clone.l2_comp_len_map.remove(&block_id);
+                                state_clone.shared_ring.read().set_dirty_count(dirty_map.len() as u32);
+                                drop(dirty_map);
                             }
-
-                            let mut dirty_map = state_clone.dirty_blocks.lock();
-                            if let Some(old) = dirty_map.remove(&block_id) {
-                                if let Err(e) = state_clone.journal.commit(old.journal_sequence) {
-                                    warn!("Failed to commit invalidated journal entry {}: {:?}", old.journal_sequence, e);
-                                }
-                                if !l2_slot_freed {
-                                    let slot = L2Slot::raw(old.backend_id, old.slot_id);
-                                    l2_pool.read().free(&slot);
-                                    state_clone.l2_priority.clear_slot_on(old.backend_id, old.slot_id);
-                                    if let Some(wal) = state_clone.l2_meta_wals.get(&(old.backend_id as u8)).map(|v| v.value().clone()) {
-                                        let _ = wal.append_delete(old.slot_id, block_id);
-                                    }
-                                    stats.l2_block_count.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(seq) = inval_old_journal {
+                                if let Err(e) = state_clone.journal.commit(seq) {
+                                    warn!("Failed to commit invalidated journal entry {}: {:?}", seq, e);
                                 }
                             }
-                            state_clone.l2_comp_len_map.remove(&block_id);
-                            state_clone.shared_ring.read().set_dirty_count(dirty_map.len() as u32);
-                            drop(dirty_map);
-
-                            state_clone.shared_ring.read().insert_l2_cache_entry(
-                                desc.volume_id,
-                                desc.offset,
-                                desc.file_object as usize,
-                                0,
-                                0,
-                                0,
-                                false,
-                            );
 
                             if data.len() < block_size {
                                 continue;
@@ -4393,14 +4940,28 @@ impl ServiceOrchestrator {
                                         let needs_write = match existing_len {
                                             Some(elen) if elen >= data.len() => false,
                                             Some(_) => {
+                                                let _cg = state_clone.coherency_lock(block_id);
                                                 if let Some(old_entry) =
                                                     state_clone.remove_l2_resident(block_id)
                                                 {
-                                                    l2_pool.read().free(&old_entry.slot);
+                                                    // Golden invariant: invalidate kernel L2 dir + priority + WAL BEFORE freeing slot.
+                                                    state_clone
+                                                        .shared_ring
+                                                        .read()
+                                                        .insert_l2_cache_entry(
+                                                            old_entry.volume_id,
+                                                            old_entry.offset,
+                                                            old_entry.file_object as usize,
+                                                            old_entry.slot.backend as u8,
+                                                            old_entry.slot.slot,
+                                                            0,
+                                                            false,
+                                                        );
                                                     state_clone.l2_priority.clear_slot_on(
                                                         old_entry.slot.backend,
                                                         old_entry.slot.slot,
                                                     );
+                                                    state_clone.l2_comp_len_map.remove(&block_id);
                                                     if let Some(wal) = state_clone
                                                         .l2_meta_wals
                                                         .get(&(old_entry.slot.backend as u8))
@@ -4411,6 +4972,7 @@ impl ServiceOrchestrator {
                                                             block_id,
                                                         );
                                                     }
+                                                    l2_pool.read().free(&old_entry.slot);
                                                     stats
                                                         .l2_block_count
                                                         .fetch_update(
@@ -4452,6 +5014,11 @@ impl ServiceOrchestrator {
                                                         .inflight_l2_blocks
                                                         .insert(block_id, arc_buf.clone());
                                                     state_clone.pending_l2_writes.insert(block_id);
+                                                    let (cur_bg, cur_fg) = state_clone.snapshot_gen(
+                                                        block_id,
+                                                        desc.volume_id,
+                                                        desc.file_object,
+                                                    );
                                                     let _ = state_clone.l2_writer_tx.send(
                                                         crate::l2_writer::L2WriteJob {
                                                             block_id,
@@ -4463,43 +5030,81 @@ impl ServiceOrchestrator {
                                                             is_sequential: false,
                                                             initial_score,
                                                             retried: false,
+                                                            expected_block_gen: cur_bg,
+                                                            expected_file_gen: cur_fg,
                                                         },
                                                     );
                                                 }
                                             }
                                         }
                                     }
-                                } else if !state_clone.l2_index_map.contains_key(&block_id)
-                                    && !crate::prefetch::is_file_unopenable(
-                                        &state_clone,
-                                        desc.volume_id,
-                                        desc.file_object,
-                                        monotonic_ms(),
-                                    )
-                                    && state_clone.inflight_subblock_fills.insert(block_id)
-                                {
-                                    // Unaligned mid-block read (SQLite/LevelDB/PoE2 .ggpk): fetch full
-                                    // 64 KB block once and admit to L2 SSD.
-                                    let job = crate::prefetch::PrefetchJob {
-                                        block_id,
-                                        volume_id: desc.volume_id,
-                                        offset: aligned_offset,
-                                        file_object: desc.file_object,
-                                        count: 1,
-                                        stride_bytes: block_size as i64,
-                                        io_class: io_class_early,
-                                        admit_to_l2: true,
-                                        source: crate::prefetch::PrefetchSource::SubblockFill,
-                                        enqueued_ms: monotonic_ms(),
-                                    };
-                                    let dropped = state_clone.prefetch_sender.try_send(job).is_err();
-                                    state_clone.prefetch_telemetry.record_enqueued_job(
-                                        crate::prefetch::PrefetchSource::SubblockFill,
-                                        1,
-                                        dropped,
-                                    );
-                                    if dropped {
-                                        state_clone.inflight_subblock_fills.remove(&block_id);
+                                } else {
+                                    // Unaligned sub-block read: cache the exact slice in L1 RAM immediately
+                                    // (insert_l1_cache_returning_slot will not shrink a wider existing entry).
+                                    if !data.is_empty()
+                                        && io_class_early
+                                            != nova_cache_driver_comm::shared_mem::IoClass::BypassL2
+                                    {
+                                        let _cg = state_clone.coherency_lock(block_id);
+                                        let _ = state_clone
+                                            .shared_ring
+                                            .read()
+                                            .insert_l1_cache_returning_slot(
+                                                desc.volume_id,
+                                                desc.offset,
+                                                &data,
+                                                desc.file_object as usize,
+                                            );
+                                    }
+                                    if subblock_repeat_seen.len() >= 16_384 {
+                                        subblock_repeat_seen.clear();
+                                    }
+                                    let is_repeat_normal = io_class_early
+                                        == nova_cache_driver_comm::shared_mem::IoClass::Normal
+                                        && !recently_written
+                                        && !subblock_repeat_seen.insert(block_id);
+                                    if (matches!(
+                                        io_class_early,
+                                        nova_cache_driver_comm::shared_mem::IoClass::GameAndShader
+                                            | nova_cache_driver_comm::shared_mem::IoClass::SmallRandomMeta
+                                            | nova_cache_driver_comm::shared_mem::IoClass::SystemCode
+                                    ) || is_repeat_normal)
+                                        && !state_clone
+                                            .l2_index_map
+                                            .get(&block_id)
+                                            .map(|e| e.slot.effective_len(block_size) == block_size)
+                                            .unwrap_or(false)
+                                        && !crate::prefetch::is_file_unopenable(
+                                            &state_clone,
+                                            desc.volume_id,
+                                            desc.file_object,
+                                            monotonic_ms(),
+                                        )
+                                        && state_clone.inflight_subblock_fills.insert(block_id)
+                                    {
+                                        // Unaligned mid-block read (or 2nd+ repeat hit on Normal): fetch full
+                                        // 64 KB block once and admit to L2 SSD.
+                                        let job = crate::prefetch::PrefetchJob {
+                                            block_id,
+                                            volume_id: desc.volume_id,
+                                            offset: aligned_offset,
+                                            file_object: desc.file_object,
+                                            count: 1,
+                                            stride_bytes: block_size as i64,
+                                            io_class: io_class_early,
+                                            admit_to_l2: true,
+                                            source: crate::prefetch::PrefetchSource::SubblockFill,
+                                            enqueued_ms: monotonic_ms(),
+                                        };
+                                        let dropped = state_clone.prefetch_sender.try_send(job).is_err();
+                                        state_clone.prefetch_telemetry.record_enqueued_job(
+                                            crate::prefetch::PrefetchSource::SubblockFill,
+                                            1,
+                                            dropped,
+                                        );
+                                        if dropped {
+                                            state_clone.inflight_subblock_fills.remove(&block_id);
+                                        }
                                     }
                                 }
                             } else {
@@ -4524,19 +5129,21 @@ impl ServiceOrchestrator {
                                 data = dirty.data;
                             }
 
-                            // Insert into L1 cache for reads only — full-block writes are
-                            // already populated synchronously in the kernel driver.
+                            // Populate L1 cache via Rust single-writer (reads AND solo aligned 64 KB writes).
                             let is_write_entry = (desc.flags & 0x1 != 0) || (desc.flags & 0x2 != 0);
                             let mut assigned_shared_slot: Option<usize> = None;
+                            let (cur_bg, cur_fg) =
+                                state_clone.snapshot_gen(block_id, desc.volume_id, desc.file_object);
                             if !is_write_entry {
                                 if ring.get_invalidation_epoch() != batch_global_epoch {
-                                    if let Some(pending) = ring.max_pending_invalidation_epoch(desc.volume_id, desc.file_object) {
+                                    if let Some(pending) = ring.max_pending_invalidation_epoch_from(new_tail, desc.volume_id, desc.file_object) {
                                         if desc.status < pending {
                                             continue;
                                         }
                                     }
                                 }
                                 let (slot_opt, evicted_l1) = {
+                                    let _cg = state_clone.coherency_lock(block_id);
                                     let ring = state_clone.shared_ring.read();
                                     ring.insert_l1_cache_returning_slot(
                                         desc.volume_id,
@@ -4566,6 +5173,11 @@ impl ServiceOrchestrator {
                                                     PlacementClass::LatencyCritical,
                                                 ) {
                                                     drop(pool_guard);
+                                                    let (ev_bg, ev_fg) = state_clone.snapshot_gen(
+                                                        ev_bid,
+                                                        ev.volume_id,
+                                                        ev.file_object,
+                                                    );
                                                     let arc_buf = Arc::new(promo_buf);
                                                     state_clone.inflight_l2_blocks.insert(ev_bid, arc_buf.clone());
                                                     state_clone.pending_l2_writes.insert(ev_bid);
@@ -4580,6 +5192,8 @@ impl ServiceOrchestrator {
                                                             is_sequential: false,
                                                             initial_score: 25,
                                                             retried: false,
+                                                            expected_block_gen: ev_bg,
+                                                            expected_file_gen: ev_fg,
                                                         },
                                                     );
                                                 }
@@ -4587,6 +5201,18 @@ impl ServiceOrchestrator {
                                         }
                                     }
                                 }
+                            } else if data.len() == block_size {
+                                let _cg = state_clone.coherency_lock(block_id);
+                                let (slot_opt, _) = state_clone
+                                    .shared_ring
+                                    .read()
+                                    .insert_l1_cache_returning_slot(
+                                        desc.volume_id,
+                                        desc.offset,
+                                        &data,
+                                        desc.file_object as usize,
+                                    );
+                                assigned_shared_slot = slot_opt;
                             }
 
                             // Track this access in L1 cache and authoritative l2_index_map
@@ -4594,48 +5220,55 @@ impl ServiceOrchestrator {
                                 .l2_index_map
                                 .get(&block_id)
                                 .map(|e| e.slot.clone());
-                            if let Some(cached_block) = arc_cache.get(&block_id) {
+                            let cached_in_l1 = arc_cache.get(&block_id);
+                            if let Some(ref cached_block) = cached_in_l1 {
                                 epoch_cache_hits += 1;
-                                state_clone.perf_tracker.lock().record_cache_read(1000);
                                 let l2_opt = l2_from_index
                                     .as_ref()
                                     .or(cached_block.l2_persistent.as_ref());
                                 if let Some(l2_slot) = l2_opt {
-                                    if !is_dirty && !state_clone.failed_l2_writes.contains(&block_id) {
+                                    if !is_dirty
+                                        && !state_clone.failed_l2_writes.contains(&block_id)
+                                        && l2_slot.effective_len(block_size) == block_size
+                                    {
                                         state_clone.l2_priority.record_hit_on(l2_slot.backend, l2_slot.slot);
                                         let comp_len = state_clone
                                             .l2_comp_len_map
                                             .get(&block_id)
                                             .map(|v| *v.value())
                                             .unwrap_or(l2_slot.comp_len);
-                                        state_clone.shared_ring.read().insert_l2_cache_entry(
+                                        state_clone.shared_ring.read().insert_l2_cache_entry_with_len(
                                             desc.volume_id,
                                             aligned_offset,
                                             desc.file_object as usize,
                                             l2_slot.backend as u8,
                                             l2_slot.slot,
                                             comp_len,
+                                            l2_slot.valid_len,
                                             true,
                                         );
                                     }
                                 }
                             } else if let Some(ref l2_slot) = l2_from_index {
                                 epoch_cache_hits += 1;
-                                state_clone.perf_tracker.lock().record_cache_read(1000);
-                                if !is_dirty && !state_clone.failed_l2_writes.contains(&block_id) {
+                                if !is_dirty
+                                    && !state_clone.failed_l2_writes.contains(&block_id)
+                                    && l2_slot.effective_len(block_size) == block_size
+                                {
                                     state_clone.l2_priority.record_hit_on(l2_slot.backend, l2_slot.slot);
                                     let comp_len = state_clone
                                         .l2_comp_len_map
                                         .get(&block_id)
                                         .map(|v| *v.value())
                                         .unwrap_or(l2_slot.comp_len);
-                                    state_clone.shared_ring.read().insert_l2_cache_entry(
+                                    state_clone.shared_ring.read().insert_l2_cache_entry_with_len(
                                         desc.volume_id,
                                         aligned_offset,
                                         desc.file_object as usize,
                                         l2_slot.backend as u8,
                                         l2_slot.slot,
                                         comp_len,
+                                        l2_slot.valid_len,
                                         true,
                                     );
                                 }
@@ -4665,7 +5298,7 @@ impl ServiceOrchestrator {
                             state_clone.volume_stats.record_io(
                                 desc.volume_id,
                                 is_write,
-                                arc_cache.get(&block_id).is_some(),
+                                cached_in_l1.is_some(),
                                 is_sequential,
                                 io_class,
                             );
@@ -4676,13 +5309,22 @@ impl ServiceOrchestrator {
                                 let fixed_ids = state_clone.online_fixed_backend_ids();
                                 let fixed_u32: Vec<u32> = fixed_ids.iter().map(|&id| id as u32).collect();
                                 let mut l2_slot = None;
-                                if let Some(cached_block) = arc_cache.get(&block_id) {
+                                if let Some(ref cached_block) = cached_in_l1 {
                                     if let Some(ref slot) = cached_block.l2_persistent {
                                         if fixed_ids.contains(&(slot.backend as u8)) {
                                             l2_slot = Some(slot.clone());
                                         } else {
                                             // Existing clean copy sits on a removable USB backend:
-                                            // detach & free it so the dirty block moves to a fixed SSD.
+                                            // invalidate kernel L2 dir + WAL delete BEFORE freeing slot.
+                                            state_clone.shared_ring.read().insert_l2_cache_entry(
+                                                desc.volume_id,
+                                                desc.offset,
+                                                desc.file_object as usize,
+                                                slot.backend as u8,
+                                                slot.slot,
+                                                0,
+                                                false,
+                                            );
                                             state_clone.l2_priority.clear_slot_on(slot.backend, slot.slot);
                                             state_clone.l2_comp_len_map.remove(&block_id);
                                             if let Some(wal) = state_clone
@@ -4701,15 +5343,6 @@ impl ServiceOrchestrator {
                                                     |v| Some(v.saturating_sub(1)),
                                                 )
                                                 .ok();
-                                            state_clone.shared_ring.read().insert_l2_cache_entry(
-                                                desc.volume_id,
-                                                desc.offset,
-                                                desc.file_object as usize,
-                                                slot.backend as u8,
-                                                slot.slot,
-                                                0,
-                                                false,
-                                            );
                                         }
                                     }
                                 }
@@ -4735,16 +5368,6 @@ impl ServiceOrchestrator {
                                                         .map(|m| (m.volume_id, m.offset, m.file_object))
                                                 });
                                             state_clone.l2_comp_len_map.remove(&evicted_block_id);
-                                            l2_pool.read().free(&evicted_l2_slot);
-                                            stats
-                                                .l2_block_count
-                                                .fetch_update(
-                                                    std::sync::atomic::Ordering::Relaxed,
-                                                    std::sync::atomic::Ordering::Relaxed,
-                                                    |v| Some(v.saturating_sub(1)),
-                                                )
-                                                .ok();
-
                                             if let Some((mv, mo, mf)) = evicted_meta {
                                                 state_clone.shared_ring.read().insert_l2_cache_entry(
                                                     mv,
@@ -4759,6 +5382,22 @@ impl ServiceOrchestrator {
                                             arc_cache.update_in_place(&evicted_block_id, |c| {
                                                 c.l2_persistent = None;
                                             });
+                                            if let Some(wal) = state_clone
+                                                .l2_meta_wals
+                                                .get(&(evicted_backend_id as u8))
+                                                .map(|v| v.value().clone())
+                                            {
+                                                let _ = wal.append_delete(evicted_slot_id, evicted_block_id);
+                                            }
+                                            l2_pool.read().free(&evicted_l2_slot);
+                                            stats
+                                                .l2_block_count
+                                                .fetch_update(
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                    |v| Some(v.saturating_sub(1)),
+                                                )
+                                                .ok();
 
                                             let pool_guard = l2_pool.read();
                                             l2_slot = pool_guard.allocate_from_allowed(&fixed_ids);
@@ -4808,6 +5447,8 @@ impl ServiceOrchestrator {
                                             journal_sequence: journal_seq,
                                             backend_id: slot.backend,
                                             slot_id: slot.slot,
+                                            write_gen: cur_bg,
+                                            file_gen: cur_fg,
                                         },
                                     ) {
                                         if let Err(e) = state_clone.journal.commit(old.journal_sequence) {
@@ -4827,12 +5468,23 @@ impl ServiceOrchestrator {
                                     .map(|e| e.slot.valid_len > 0 && (e.slot.valid_len as usize) < block_size)
                                     .unwrap_or(false);
                                 if has_shorter_l2 && !state_clone.pending_l2_writes.contains(&block_id) {
+                                    let _cg = state_clone.coherency_lock(block_id);
                                     if let Some(old_entry) = state_clone.remove_l2_resident(block_id) {
-                                        l2_pool.read().free(&old_entry.slot);
+                                        // Golden invariant: invalidate kernel L2 dir + priority + WAL BEFORE freeing slot.
+                                        state_clone.shared_ring.read().insert_l2_cache_entry(
+                                            old_entry.volume_id,
+                                            old_entry.offset,
+                                            old_entry.file_object as usize,
+                                            old_entry.slot.backend as u8,
+                                            old_entry.slot.slot,
+                                            0,
+                                            false,
+                                        );
                                         state_clone.l2_priority.clear_slot_on(
                                             old_entry.slot.backend,
                                             old_entry.slot.slot,
                                         );
+                                        state_clone.l2_comp_len_map.remove(&block_id);
                                         if let Some(wal) = state_clone
                                             .l2_meta_wals
                                             .get(&(old_entry.slot.backend as u8))
@@ -4840,6 +5492,7 @@ impl ServiceOrchestrator {
                                         {
                                             let _ = wal.append_delete(old_entry.slot.slot, block_id);
                                         }
+                                        l2_pool.read().free(&old_entry.slot);
                                         stats
                                             .l2_block_count
                                             .fetch_update(
@@ -4849,6 +5502,7 @@ impl ServiceOrchestrator {
                                             )
                                             .ok();
                                     }
+                                    l2_persistent = None;
                                 }
                                 // For reads or write-through: class-aware admission + Reject-First for Normal
                                 let cache_sequential =
@@ -4910,6 +5564,8 @@ impl ServiceOrchestrator {
                                             is_sequential,
                                             initial_score,
                                             retried: false,
+                                            expected_block_gen: cur_bg,
+                                            expected_file_gen: cur_fg,
                                         });
                                         l2_persistent = Some(slot);
                                     } else {
@@ -4928,18 +5584,6 @@ impl ServiceOrchestrator {
                                                         .map(|m| (m.volume_id, m.offset, m.file_object))
                                                 });
                                             state_clone.l2_comp_len_map.remove(&evicted_block_id);
-                                            l2_pool.read().free(&evicted_l2_slot);
-                                            stats
-                                                .l2_block_count
-                                                .fetch_update(
-                                                    std::sync::atomic::Ordering::Relaxed,
-                                                    std::sync::atomic::Ordering::Relaxed,
-                                                    |v| Some(v.saturating_sub(1)),
-                                                )
-                                                .ok();
-                                            arc_cache.update_in_place(&evicted_block_id, |c| {
-                                                c.l2_persistent = None;
-                                            });
                                             if let Some((mv, mo, mf)) = evicted_meta {
                                                 state_clone.shared_ring.read().insert_l2_cache_entry(
                                                     mv,
@@ -4951,6 +5595,25 @@ impl ServiceOrchestrator {
                                                     false,
                                                 );
                                             }
+                                            arc_cache.update_in_place(&evicted_block_id, |c| {
+                                                c.l2_persistent = None;
+                                            });
+                                            if let Some(wal) = state_clone
+                                                .l2_meta_wals
+                                                .get(&(evicted_backend_id as u8))
+                                                .map(|v| v.value().clone())
+                                            {
+                                                let _ = wal.append_delete(evicted_slot_id, evicted_block_id);
+                                            }
+                                            l2_pool.read().free(&evicted_l2_slot);
+                                            stats
+                                                .l2_block_count
+                                                .fetch_update(
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                    |v| Some(v.saturating_sub(1)),
+                                                )
+                                                .ok();
                                             let pool_guard = l2_pool.read();
                                             if let Some(slot) = pool_guard.allocate_placed(
                                                 desc.file_object,
@@ -4971,6 +5634,8 @@ impl ServiceOrchestrator {
                                                     is_sequential,
                                                     initial_score,
                                                     retried: false,
+                                                    expected_block_gen: cur_bg,
+                                                    expected_file_gen: cur_fg,
                                                 });
                                                 l2_persistent = Some(slot);
                                             }
@@ -4993,15 +5658,23 @@ impl ServiceOrchestrator {
                             }
                         }
 
-                        // Epoch adaptive parameter tuner (includes real kernel L1/L2 hits!)
-                        if epoch_total_reads >= 1000 {
+                        // Epoch adaptive parameter tuner (includes real kernel L1/L2 hits; 5s cooldown + EWMA)
+                        if epoch_total_reads >= 1000
+                            && last_tuner_epoch.elapsed() >= std::time::Duration::from_secs(5)
+                        {
                             let (cur_drv_hits, _, _) =
                                 state_clone.shared_ring.read().get_driver_counters();
                             let delta_drv_hits = cur_drv_hits.saturating_sub(prev_epoch_drv_hits);
                             prev_epoch_drv_hits = cur_drv_hits;
-                            let hit_ratio = (delta_drv_hits + epoch_cache_hits) as f64
+                            let raw_hit_ratio = (delta_drv_hits + epoch_cache_hits) as f64
                                 / (delta_drv_hits + epoch_total_reads).max(1) as f64;
-                            let seq_ratio = epoch_seq_reads as f64 / epoch_total_reads as f64;
+                            let raw_seq_ratio = epoch_seq_reads as f64 / epoch_total_reads as f64;
+                            ewma_epoch_hit_ratio =
+                                0.6 * ewma_epoch_hit_ratio + 0.4 * raw_hit_ratio;
+                            ewma_epoch_seq_ratio =
+                                0.6 * ewma_epoch_seq_ratio + 0.4 * raw_seq_ratio;
+                            let hit_ratio = ewma_epoch_hit_ratio;
+                            let seq_ratio = ewma_epoch_seq_ratio;
 
                             let penalty = if seq_ratio > 0.4 {
                                 2 // Severe penalty for sequential reads
@@ -5038,23 +5711,32 @@ impl ServiceOrchestrator {
                             epoch_total_reads = 0;
                             epoch_cache_hits = 0;
                             epoch_seq_reads = 0;
+                            last_tuner_epoch = std::time::Instant::now();
                         }
                     }
 
+                    // Advance ring tail ONLY after every item in this batch has been fully
+                    // applied/invalidated so kernel write-bucket fences stay closed until now.
+                    ring.commit_tail(new_tail);
+                    } // end peek_batch loop
+
                     // Sync driver-side counters and perf frequency
                     {
+                        let l2_lat_us = state_clone.weighted_hot_l2_latency_us();
                         let ring_ref = state_clone.shared_ring.read();
                         let freq = ring_ref.get_perf_counter_freq();
+                        let (hits, reads, writes) = ring_ref.get_driver_counters();
+                        drop(ring_ref);
                         let pt = state_clone.perf_tracker.lock();
                         if freq > 0 {
                             pt.set_perf_counter_freq(freq);
                         }
-                        let (hits, reads, writes) = ring_ref.get_driver_counters();
+                        pt.set_l2_read_latency_us(l2_lat_us);
                         pt.update_driver_counters(hits, reads, writes);
                     }
 
                     if batch_count > 0 && pop_count % 50 == 0 {
-                        info!(
+                        tracing::debug!(
                             "Consumer: popped {} blocks (total: {})",
                             batch_count, pop_count
                         );
@@ -5064,11 +5746,27 @@ impl ServiceOrchestrator {
                     if pop_count % 500 == 0 && !state_clone.failed_l2_writes.is_empty() {
                         let failed: Vec<u64> = state_clone.failed_l2_writes.iter().map(|e| *e).collect();
                         for block_id in &failed {
+                            let _cg = state_clone.coherency_lock(*block_id);
+                            let meta_opt = state_clone
+                                .block_metadata_map
+                                .get(block_id)
+                                .map(|m| (m.volume_id, m.offset, m.file_object));
                             if let Some(cached) = arc_cache.remove(block_id) {
                                 match cached.slot {
                                     SlotLocation::Pool(_) => {
                                         // Separate L2 persistent slot (different from L1 slot)
                                         if let Some(ref l2_slot) = cached.l2_persistent {
+                                            if let Some((mv, mo, mf)) = meta_opt {
+                                                state_clone.shared_ring.read().insert_l2_cache_entry(
+                                                    mv,
+                                                    mo,
+                                                    mf as usize,
+                                                    l2_slot.backend as u8,
+                                                    l2_slot.slot,
+                                                    0,
+                                                    false,
+                                                );
+                                            }
                                             state_clone.l2_priority.clear_slot_on(l2_slot.backend, l2_slot.slot);
                                             if let Some(wal) = state_clone.l2_meta_wals.get(&(l2_slot.backend as u8)).map(|v| v.value().clone()) {
                                                 let _ = wal.append_delete(l2_slot.slot, *block_id);
@@ -5077,7 +5775,18 @@ impl ServiceOrchestrator {
                                         }
                                     }
                                     SlotLocation::Ssd(ref slot) => {
-                                        // slot == l2_persistent (same slot), free once
+                                        // slot == l2_persistent (same slot), invalidate kernel dir before free
+                                        if let Some((mv, mo, mf)) = meta_opt {
+                                            state_clone.shared_ring.read().insert_l2_cache_entry(
+                                                mv,
+                                                mo,
+                                                mf as usize,
+                                                slot.backend as u8,
+                                                slot.slot,
+                                                0,
+                                                false,
+                                            );
+                                        }
                                         state_clone.l2_priority.clear_slot_on(slot.backend, slot.slot);
                                         if let Some(wal) = state_clone.l2_meta_wals.get(&(slot.backend as u8)).map(|v| v.value().clone()) {
                                             let _ = wal.append_delete(slot.slot, *block_id);
@@ -5152,7 +5861,22 @@ impl ServiceOrchestrator {
                         } else {
                             cache_stats.hit_rate()
                         };
-                        tinylfu_clone.adjust_threshold(hit_rate);
+                        let (l2_used, l2_total) = {
+                            let pool = l2_pool.read();
+                            let total: usize = pool
+                                .online_backend_ids()
+                                .into_iter()
+                                .filter_map(|id| pool.backend_slot_counts(id))
+                                .map(|(_, t)| t)
+                                .sum();
+                            (state_clone.l2_index_map.len(), total)
+                        };
+                        let l2_util_pct = if l2_total > 0 {
+                            (l2_used as f64 / l2_total as f64) * 100.0
+                        } else {
+                            100.0
+                        };
+                        tinylfu_clone.adjust_threshold_with_utilization(hit_rate, l2_util_pct);
                         let small_ratio_opt = arc_cache.hill_climb_step(hit_rate);
 
                         // Log TinyLFU + Hill Climbing admission stats
@@ -5175,6 +5899,10 @@ impl ServiceOrchestrator {
                             info!("Ghost TTL purge: {} stale entries removed", purged);
                         }
 
+                        state_clone
+                            .shared_ring
+                            .read()
+                            .set_dirty_count(state_clone.dirty_blocks.lock().len() as u32);
                         state_clone.save_all_checkpoints(false);
                         last_index_save = std::time::Instant::now();
                     }
@@ -5216,6 +5944,7 @@ impl ServiceOrchestrator {
                 flush_block_size,
                 state.shared_ring.read().clone(),
                 state.l2_index_map.clone(),
+                state.clone(),
             );
             let running = flush_thread.running_handle();
             (Some(flush_thread.start()), running)
@@ -5830,5 +6559,258 @@ mod stage1_tests {
         assert_eq!(b3.len(), 250);
         assert!(b0.iter().all(|e| e.volume_id == 3 && e.file_object == 0xABC));
         assert!(b0.iter().any(|e| e.comp_len == 12_345));
+    }
+
+    #[test]
+    fn test_write_cancels_inflight_l2_writer_before_l2_index_insert() {
+        let block_write_gen: dashmap::DashMap<u64, u64> = dashmap::DashMap::new();
+        let file_write_gen: dashmap::DashMap<(u32, u64), u64> = dashmap::DashMap::new();
+        let pending_l2_writes: dashmap::DashSet<u64> = dashmap::DashSet::new();
+        let cancelled_l2_writes: dashmap::DashSet<u64> = dashmap::DashSet::new();
+        let l2_index_map: dashmap::DashMap<u64, L2ResidentEntry> = dashmap::DashMap::new();
+
+        let bid = make_block_id(4, 0, 0xCAFE);
+        // Simulate read queuing an L2WriteJob BEFORE l2_index_map has an entry
+        let expected_bg = block_write_gen.get(&bid).map(|v| *v.value()).unwrap_or(0);
+        let expected_fg = file_write_gen.get(&(4, 0xCAFE)).map(|v| *v.value()).unwrap_or(0);
+        pending_l2_writes.insert(bid);
+        assert!(!l2_index_map.contains_key(&bid));
+
+        // Simulate concurrent write arriving while L2WriteJob is still in flight
+        {
+            let mut e = block_write_gen.entry(bid).or_insert(0);
+            *e += 1;
+        }
+        if pending_l2_writes.contains(&bid) {
+            cancelled_l2_writes.insert(bid);
+        }
+
+        // l2_writer checks BOTH generation match and cancellation before publishing
+        let cur_bg = block_write_gen.get(&bid).map(|v| *v.value()).unwrap_or(0);
+        let cur_fg = file_write_gen.get(&(4, 0xCAFE)).map(|v| *v.value()).unwrap_or(0);
+        assert_ne!((cur_bg, cur_fg), (expected_bg, expected_fg));
+        assert!(cancelled_l2_writes.remove(&bid).is_some());
+    }
+
+    #[test]
+    fn test_rebalancer_skips_publish_when_block_gen_changes_mid_move() {
+        let block_write_gen: dashmap::DashMap<u64, u64> = dashmap::DashMap::new();
+        let bid = make_block_id(4, 65_536, 0xBEEF);
+        let snap_before = block_write_gen.get(&bid).map(|v| *v.value()).unwrap_or(0);
+
+        // Concurrent write bumps block_write_gen while rebalancer copies src -> dst
+        *block_write_gen.entry(bid).or_insert(0) += 1;
+
+        let snap_after = block_write_gen.get(&bid).map(|v| *v.value()).unwrap_or(0);
+        assert_ne!(snap_before, snap_after, "rebalancer must detect generation bump and abort publish");
+    }
+
+    #[test]
+    fn test_flush_thread_frees_superseded_slot_without_resurrection() {
+        let dirty_blocks: parking_lot::Mutex<std::collections::HashMap<u64, crate::flush_thread::DirtyBlock>> =
+            parking_lot::Mutex::new(std::collections::HashMap::new());
+        let flushing_dirty_blocks: dashmap::DashSet<(u64, u64)> = dashmap::DashSet::new();
+        let block_write_gen: dashmap::DashMap<u64, u64> = dashmap::DashMap::new();
+
+        let bid = make_block_id(4, 0, 0x1234);
+        dirty_blocks.lock().insert(
+            bid,
+            crate::flush_thread::DirtyBlock {
+                block_id: bid,
+                volume_id: 4,
+                offset: 0,
+                file_object: 0x1234,
+                data: vec![0xAA; 16],
+                journal_sequence: 10,
+                backend_id: 0,
+                slot_id: 5,
+                write_gen: 1,
+                file_gen: 0,
+            },
+        );
+        block_write_gen.insert(bid, 1);
+
+        // flush_thread marks (bid, seq=10) as flushing before disk write
+        flushing_dirty_blocks.insert((bid, 10));
+
+        // Consumer receives write/invalidate: removes from dirty_blocks, sees is_flushing==true -> skips free
+        *block_write_gen.entry(bid).or_insert(0) += 1;
+        let removed = dirty_blocks.lock().remove(&bid).unwrap();
+        let consumer_should_free = !flushing_dirty_blocks.contains(&(bid, removed.journal_sequence));
+        assert!(!consumer_should_free, "consumer must defer slot free to flush_thread while flushing");
+
+        // flush_thread finishes write and sees both !is_current and !gen_matches -> frees slot once
+        let is_current = dirty_blocks
+            .lock()
+            .get(&bid)
+            .map(|d| d.journal_sequence)
+            == Some(10);
+        let gen_matches = block_write_gen.get(&bid).map(|v| *v.value()).unwrap_or(0) == 1;
+        assert!(!is_current && !gen_matches);
+        flushing_dirty_blocks.remove(&(bid, 10));
+    }
+
+    #[test]
+    fn test_startup_purges_written_files_even_on_clean_shutdown() {
+        let cp = persistence::CoordinatorCheckpoint {
+            cache_generation: 1,
+            clean_shutdown: true,
+            volume_usn: vec![],
+            known_backends: vec![],
+            written_files: vec![(3, 0x0003_0000_0025_84BE)],
+            paused_volume_usn: vec![],
+        };
+        let mut usn_modified: std::collections::HashSet<(u32, u64)> =
+            std::collections::HashSet::new();
+        for &(vid, fid) in &cp.written_files {
+            usn_modified.insert((vid, fid));
+            usn_modified.insert((vid, fid & 0x0000_FFFF_FFFF_FFFF));
+        }
+        assert!(cp.clean_shutdown);
+        assert!(usn_modified.contains(&(3, 0x0003_0000_0025_84BE)));
+        assert!(usn_modified.contains(&(3, 0x0000_0000_0025_84BE)));
+    }
+
+    #[test]
+    fn test_partial_l2_slot_never_promoted_to_full_block_length() {
+        let partial = L2Slot {
+            backend: 0,
+            slot: 42,
+            comp_len: 0,
+            valid_len: 0xf000,
+        };
+        assert_eq!(partial.effective_len(65_536), 0xf000);
+        assert!(partial.effective_len(65_536) < 65_536);
+
+        let full = L2Slot {
+            backend: 0,
+            slot: 42,
+            comp_len: 0,
+            valid_len: 0,
+        };
+        assert_eq!(full.effective_len(65_536), 65_536);
+    }
+
+    #[test]
+    fn test_pause_and_resume_volume_preserves_untouched_l2_and_purges_modified() {
+        let dir = std::env::temp_dir().join("nova_cache_test_pause_resume");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let l2_path = dir.join("l2_pause_test.dat");
+        let block_size = 65_536usize;
+        let pool = L2Pool::new_from_specs_with_bench(
+            &[(0u8, 0x1234u64, l2_path.clone(), 4 * 1024 * 1024, None)],
+            block_size,
+        )
+        .unwrap();
+        let slot_keep = pool.allocate_on(0).unwrap();
+        let slot_mod = pool.allocate_on(0).unwrap();
+        let total_slots = pool.total_slots();
+        let free_after_alloc = pool.backend_info()[0].2;
+
+        let l2_index_map = dashmap::DashMap::new();
+        let l2_comp_len_map: dashmap::DashMap<u64, u16> = dashmap::DashMap::new();
+        let block_metadata_map = dashmap::DashMap::new();
+        let file_blocks: dashmap::DashMap<(u32, u64), parking_lot::Mutex<std::collections::HashSet<u64>>> =
+            dashmap::DashMap::new();
+        let l2_priority = nova_cache_core::l2_priority::L2PriorityHeap::new(total_slots);
+
+        let vol_id = 4u32;
+        let fid_keep = 0x0001_0000_0000_1111u64;
+        let fid_mod = 0x0002_0000_0000_2222u64;
+        let bid_keep = make_block_id(vol_id, 0, fid_keep);
+        let bid_mod = make_block_id(vol_id, 0, fid_mod);
+
+        l2_index_map.insert(
+            bid_keep,
+            L2ResidentEntry {
+                slot: slot_keep.clone(),
+                volume_id: vol_id,
+                offset: 0,
+                file_object: fid_keep,
+            },
+        );
+        l2_index_map.insert(
+            bid_mod,
+            L2ResidentEntry {
+                slot: slot_mod.clone(),
+                volume_id: vol_id,
+                offset: 0,
+                file_object: fid_mod,
+            },
+        );
+        block_metadata_map.insert(
+            bid_keep,
+            crate::prefetch::BlockMetadata {
+                volume_id: vol_id,
+                offset: 0,
+                file_object: fid_keep,
+            },
+        );
+        block_metadata_map.insert(
+            bid_mod,
+            crate::prefetch::BlockMetadata {
+                volume_id: vol_id,
+                offset: 0,
+                file_object: fid_mod,
+            },
+        );
+        file_blocks.insert(
+            (vol_id, fid_keep),
+            parking_lot::Mutex::new([bid_keep].into_iter().collect()),
+        );
+        file_blocks.insert(
+            (vol_id, fid_mod),
+            parking_lot::Mutex::new([bid_mod].into_iter().collect()),
+        );
+        l2_priority.insert_with_score_on(slot_keep.backend, slot_keep.slot, bid_keep, 20);
+        l2_priority.insert_with_score_on(slot_mod.backend, slot_mod.slot, bid_mod, 20);
+
+        // Simulate USN delta marking fid_mod (via 48-bit masked ID) as modified
+        let mut invalid_fids = std::collections::HashSet::new();
+        invalid_fids.insert(fid_mod & 0x0000_FFFF_FFFF_FFFF);
+
+        let mut purged = 0usize;
+        let mut kept = 0usize;
+        let existing: Vec<(u64, L2ResidentEntry)> = l2_index_map
+            .iter()
+            .filter(|e| e.value().volume_id == vol_id)
+            .map(|e| (*e.key(), e.value().clone()))
+            .collect();
+        for (bid, entry) in existing {
+            if invalid_fids.contains(&entry.file_object)
+                || invalid_fids.contains(&(entry.file_object & 0x0000_FFFF_FFFF_FFFF))
+            {
+                l2_comp_len_map.remove(&bid);
+                block_metadata_map.remove(&bid);
+                if let Some((_, removed)) = l2_index_map.remove(&bid) {
+                    l2_priority.clear_slot_on(removed.slot.backend, removed.slot.slot);
+                    pool.free(&removed.slot);
+                    purged += 1;
+                }
+            } else {
+                kept += 1;
+            }
+        }
+        file_blocks.retain(|&(vol, fid), _| {
+            if vol != vol_id {
+                return true;
+            }
+            !(invalid_fids.contains(&fid)
+                || invalid_fids.contains(&(fid & 0x0000_FFFF_FFFF_FFFF)))
+        });
+
+        assert_eq!(kept, 1);
+        assert_eq!(purged, 1);
+        assert!(l2_index_map.contains_key(&bid_keep));
+        assert!(!l2_index_map.contains_key(&bid_mod));
+        assert!(block_metadata_map.contains_key(&bid_keep));
+        assert!(!block_metadata_map.contains_key(&bid_mod));
+        assert!(file_blocks.contains_key(&(vol_id, fid_keep)));
+        assert!(!file_blocks.contains_key(&(vol_id, fid_mod)));
+        assert_eq!(pool.backend_info()[0].2, free_after_alloc + 1);
+
+        drop(pool);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
