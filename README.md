@@ -62,11 +62,16 @@ Most disk caches treat a single SSD as a dumb block buffer. Nova Cache combines 
 
 ---
 
-## Requirements
+## Requirements & System Limitations
 
-- **OS:** Windows 10 or Windows 11 (**x64** only)
-- **Privileges:** Administrator (required to load the kernel minifilter driver)
-- **Signing / Boot Mode:** The kernel driver (`Novacache.sys`) is signed with a self-signed certificate. **Windows Test Mode** must be enabled (and **Secure Boot** disabled in BIOS/UEFI) for Windows to load it.
+- **Operating System:** Windows 10 or Windows 11 (**64-bit / x64** only).
+- **Privileges:** Administrator account (required to install and load the native SCM kernel minifilter `Novacache.sys`).
+- **Boot & Driver Signing Mode:** Because `Novacache.sys` is signed with a self-signed certificate (not WHQL / EV kernel-signed), **UEFI Secure Boot must be disabled** in BIOS/UEFI and **Windows Test Mode** (`bcdedit /set testsigning on`) must be enabled.
+- **Storage & RAM:** At least **512 MB** of free RAM for L1 (configurable). For L2, use a dedicated SSD/NVMe partition or USB drive — do not place the L2 cache file on the same HDD being accelerated (**NTFS with 64 KB clusters** is ideal).
+
+> **⚠️ Anti-Cheat Compatibility Warning**  
+> Strict kernel-level anti-cheats that reject Windows Test Mode or require UEFI Secure Boot — including **Riot Vanguard** (*Valorant*, *League of Legends*), **FACEIT Anti-Cheat**, **EA AntiCheat (EAAC)**, and **Easy Anti-Cheat (EAC) / BattlEye / Ricochet** titles that enforce Test Mode or Secure Boot checks — **will refuse to launch while Test Mode is enabled or Secure Boot is disabled**.  
+> Single-player games and titles without Test Mode / Secure Boot enforcement (such as *Path of Exile 2*) work normally. You can return to standard signed boot mode at any time via **Settings → System & Driver Mode → Disable Test Mode & Reboot** or by running **`Uninstall-NovaCache.cmd`** as Administrator.
 
 ---
 
