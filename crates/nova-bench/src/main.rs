@@ -10,7 +10,7 @@ use rand::Rng;
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
 
-const BENCH_FILE_NAME: &str = "nova_l2_bench.tmp";
+const BENCH_FILE_NAME: &str = "nova_l2_bench.dat";
 const WARMUP_RUNS: usize = 1;
 const MEASURE_RUNS: usize = 3;
 const BENCH_DURATION_SECS: u64 = 5;
