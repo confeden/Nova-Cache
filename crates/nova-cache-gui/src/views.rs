@@ -21,6 +21,30 @@ pub struct UiSnapshot {
     pub error_msg: Option<String>,
 }
 
+impl UiSnapshot {
+    fn volume_for(&self, letter: char) -> Option<&VolumeInfo> {
+        self.volumes
+            .iter()
+            .find(|v| volume_letter(&v.volume) == Some(letter.to_ascii_uppercase()))
+    }
+
+    fn is_l2_drive(&self, letter: char) -> bool {
+        self.l2_topology
+            .iter()
+            .any(|b| path_matches_drive(&b.path, letter))
+            || self
+                .config
+                .l2_backends
+                .iter()
+                .any(|path| path_matches_drive(path, letter))
+            || (self.config.l2_backends.is_empty() && path_matches_drive(&self.config.l2_path, letter))
+    }
+
+    fn can_offer_format(&self, letter: char) -> bool {
+        self.connected && !letter.eq_ignore_ascii_case(&'C') && self.volume_for(letter).is_none()
+    }
+}
+
 pub fn render_app(app: &mut NovaCacheApp, ctx: &egui::Context, p: &Palette, snapshot: &UiSnapshot) {
     egui::CentralPanel::default()
         .frame(
@@ -231,7 +255,10 @@ fn render_page_header(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, sn
                     "online" => ("L2 Online", p.accent_cyan, p.tint_cyan),
                     _ => ("L2 Unknown", p.text_muted, p.tint_slate),
                 };
-                let l2_label = if snap.stats.l2_state == "online" && !snap.stats.l2_media_kind.is_empty() {
+                let l2_label = if snap.stats.l2_state == "online" && snap.l2_topology.len() > 1 {
+                    let online = snap.l2_topology.iter().filter(|b| b.state == "online").count();
+                    format!("L2 · {online}/{} online", snap.l2_topology.len())
+                } else if snap.stats.l2_state == "online" && !snap.stats.l2_media_kind.is_empty() {
                     format!("{} · {}", l2_text, media_name(&snap.stats.l2_media_kind))
                 } else {
                     l2_text.to_string()
@@ -1032,16 +1059,7 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
             .system_drives
             .iter()
             .filter(|d| {
-                let is_l2 = snap
-                    .l2_topology
-                    .iter()
-                    .any(|b| path_matches_drive(&b.path, d.letter))
-                    || snap
-                        .config
-                        .l2_backends
-                        .iter()
-                        .any(|path| path_matches_drive(path, d.letter))
-                    || path_matches_drive(&snap.config.l2_path, d.letter);
+                let is_l2 = snap.is_l2_drive(d.letter);
                 let idx = d.letter.to_ascii_uppercase() as usize;
                 let fresh = if (b'A' as usize..=b'Z' as usize).contains(&idx) {
                     let slot = &mut seen_l2_letters[idx - b'A' as usize];
@@ -1118,28 +1136,24 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                 .iter()
                 .find(|b| path_matches_drive(&b.path, drive.letter))
                 .map(|b| b.id);
-            let is_active = matching_backend_id.is_some()
-                || snap
-                    .config
-                    .l2_backends
-                    .iter()
-                    .any(|path| path_matches_drive(path, drive.letter))
-                || (snap.config.l2_backends.is_empty()
-                    && path_matches_drive(&snap.config.l2_path, drive.letter));
-            let is_cached_vol = snap
-                .volumes
-                .iter()
-                .any(|v| v.enabled && volume_matches_drive(&v.volume, drive.letter));
+            let is_active = snap.is_l2_drive(drive.letter);
+            let cached_volume = snap.volume_for(drive.letter);
 
             theme::subtle_card_frame(p).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let mut checked = is_active;
-                    ui.add_enabled_ui(snap.connected, |ui| {
+                    let can_toggle = snap.connected
+                        && if is_active {
+                            matching_backend_id.is_some()
+                        } else {
+                            cached_volume.is_none()
+                        };
+                    ui.add_enabled_ui(can_toggle, |ui| {
                         if ui.checkbox(&mut checked, "").changed() {
                             let drive_path = format!("{}:\\l2_cache.dat", drive.letter);
                             if checked {
-                                let max_fit = ((drive.free_gb as f64) * 0.80).floor() as u32;
+                                let max_fit = (drive.free_gb * 0.80).floor() as u32;
                                 let chosen_gb = l2_default_gb.min(max_fit.max(1)).max(1);
                                 let _ = app.command_tx.send(IpcCommand::AddL2Backend {
                                     path: drive_path,
@@ -1180,10 +1194,18 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if drive.letter != 'C' && !is_cached_vol {
-                            if ui
-                                .add_enabled(
-                                    snap.connected,
+                        if let Some(vol) = cached_volume {
+                            if vol.enabled {
+                                theme::pill_badge(ui, "Cached Volume", p.emerald, p.tint_emerald);
+                            } else {
+                                theme::pill_badge(ui, "Paused Volume", p.text_muted, p.tint_slate);
+                            }
+                        } else if drive.letter == 'C' {
+                            theme::pill_badge(ui, "System", p.text_muted, p.tint_slate);
+                        } else {
+                            let format_action = |ui: &mut egui::Ui| {
+                                ui.add_enabled(
+                                    snap.can_offer_format(drive.letter),
                                     theme::danger_outline_button_enabled(
                                         p,
                                         "Format NTFS 64KB",
@@ -1191,13 +1213,24 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                                     ),
                                 )
                                 .clicked()
-                            {
+                            };
+                            // Keep maintenance available without presenting it as the primary L2 action.
+                            let requested = if is_active {
+                                let response = ui.menu_button("Drive options", |ui| {
+                                    let clicked = format_action(ui);
+                                    if clicked {
+                                        ui.close_menu();
+                                    }
+                                    clicked
+                                });
+                                theme::pill_badge(ui, "L2 Cache Drive", p.accent_cyan, p.tint_cyan);
+                                response.inner.unwrap_or(false)
+                            } else {
+                                format_action(ui)
+                            };
+                            if requested {
                                 app.confirm_format_drive = Some(drive.letter);
                             }
-                        } else if is_cached_vol {
-                            theme::pill_badge(ui, "Cached Volume", p.emerald, p.tint_emerald);
-                        } else {
-                            theme::pill_badge(ui, "System", p.text_muted, p.tint_slate);
                         }
                     });
                 });
@@ -1231,6 +1264,10 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
             ui.add_space(6.0);
         }
 
+        // A refresh can change a drive's role while a confirmation is open.
+        app.confirm_format_drive = app.confirm_format_drive.filter(|&letter| {
+            snap.can_offer_format(letter) && app.system_drives.iter().any(|d| d.letter == letter)
+        });
         if let Some(target_drive) = app.confirm_format_drive {
             ui.add_space(8.0);
             theme::warning_card_frame(p, p.coral).show(ui, |ui| {
@@ -1401,16 +1438,18 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                             }
                         });
                     });
-                    if vol.enabled && (vol.reads > 0 || vol.l2_blocks > 0) {
+                    if vol.enabled && (vol.hits > 0 || vol.reads > 0 || vol.l2_blocks > 0) {
+                        // The service reports hits separately from reads that reached disk.
+                        let total_reads = vol.hits.saturating_add(vol.reads);
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 14.0;
                             ui.label(theme::semibold_text(
                                 format!(
-                                    "Hit rate: {:.1}% ({} / {})",
+                                    "Hit rate: {:.1}%  ·  {} / {} reads",
                                     vol.hit_rate_pct,
                                     theme::format_count(vol.hits),
-                                    theme::format_count(vol.reads)
+                                    theme::format_count(total_reads)
                                 ),
                                 12.0,
                                 p.text_secondary,
@@ -1440,19 +1479,10 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
         ui.label(theme::heading_text("Available System Drives", 16.0, p.text_primary));
         ui.add_space(6.0);
 
-        let mut configured = [false; 26];
-        for v in &snap.volumes {
-            if let Some(ch) = volume_letter(&v.volume) {
-                configured[(ch as u8 - b'A') as usize] = true;
-            }
-        }
         let available: Vec<&DriveInfo> = app
             .system_drives
             .iter()
-            .filter(|d| {
-                let u = d.letter.to_ascii_uppercase();
-                !u.is_ascii_uppercase() || !configured[(u as u8 - b'A') as usize]
-            })
+            .filter(|d| snap.volume_for(d.letter).is_none() && !snap.is_l2_drive(d.letter))
             .collect();
 
         if available.is_empty() {
@@ -1488,18 +1518,7 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                         ));
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let is_l2_drive = snap
-                                .l2_topology
-                                .iter()
-                                .any(|b| path_matches_drive(&b.path, drive.letter))
-                                || snap
-                                    .config
-                                    .l2_backends
-                                    .iter()
-                                    .any(|bp| path_matches_drive(bp, drive.letter));
-                            if is_l2_drive {
-                                theme::pill_badge(ui, "L2 Cache Drive", p.accent_cyan, p.tint_cyan);
-                            } else if ui
+                            if ui
                                 .add_enabled(
                                     snap.connected,
                                     theme::primary_button_enabled(
@@ -2649,27 +2668,19 @@ fn render_settings(
 }
 
 fn volume_letter(s: &str) -> Option<char> {
+    // IPC uses bare letters. Older configurations can contain Windows roots or paths.
     let trimmed = s.trim();
     let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
-    let bytes = stripped.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
-        return Some((bytes[0] as char).to_ascii_uppercase());
+    match stripped.as_bytes() {
+        [letter] | [letter, b':', ..] if letter.is_ascii_alphabetic() => {
+            Some(letter.to_ascii_uppercase() as char)
+        }
+        _ => None,
     }
-    None
-}
-
-fn volume_matches_drive(vol: &str, letter: char) -> bool {
-    volume_letter(vol).is_some_and(|c| c == letter.to_ascii_uppercase())
 }
 
 fn path_matches_drive(path: &str, letter: char) -> bool {
-    let trimmed = path.trim();
-    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
-    let bytes = stripped.as_bytes();
-    bytes.len() >= 2
-        && bytes[1] == b':'
-        && bytes[0].is_ascii_alphabetic()
-        && (bytes[0] as char).to_ascii_uppercase() == letter.to_ascii_uppercase()
+    volume_letter(path) == Some(letter.to_ascii_uppercase())
 }
 
 fn launch_elevated_chkdsk(drive: char) -> bool {

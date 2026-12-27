@@ -774,6 +774,75 @@ mod gui_layout_tests {
     }
 
     #[test]
+    fn live_drive_roles_and_hit_counts_match_the_service_snapshot() {
+        let ctx = egui::Context::default();
+        let mut app = fixture(&ctx, ThemeMode::Light);
+        let p = Palette::light();
+        theme::apply_visuals(&ctx, &p);
+        let mut snap = sample();
+        snap.volumes = vec![
+            ipc_client::VolumeInfo {
+                volume: "e".into(),
+                enabled: true,
+                hits: 4358,
+                reads: 277,
+                hit_rate_pct: 94.0,
+                workload_profile: "Apps / Mixed".into(),
+                ..Default::default()
+            },
+            ipc_client::VolumeInfo {
+                volume: "D".into(),
+                enabled: false,
+                ..Default::default()
+            },
+        ];
+        snap.config.l2_path = r"F:\l2_cache.dat".into();
+        for letter in ['E', 'D', 'F', 'G'] {
+            app.system_drives.push(drives::DriveInfo {
+                letter,
+                label: format!("Test {letter}"),
+                fs_type: "NTFS".into(),
+                total_gb: 932.0,
+                free_gb: 180.0,
+                kind: drives::DriveKind::Hdd,
+            });
+        }
+        let render = |app: &mut NovaCacheApp| {
+            let frame = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 1700.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(frame(), |ctx| views::render_app(app, ctx, &p, &snap));
+            let out = ctx.run(frame(), |ctx| views::render_app(app, ctx, &p, &snap));
+            out.shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        app.active_tab = NavTab::Volumes;
+        let labels = render(&mut app);
+        assert_eq!(labels.iter().filter(|s| *s == "+ Add Volume").count(), 1);
+        assert!(labels
+            .iter()
+            .any(|s| s.contains("Test E") && s.starts_with("Drive E:")));
+        assert!(labels.iter().any(|s| s.contains("4 358 / 4 635")));
+        app.active_tab = NavTab::Storage;
+        app.confirm_format_drive = Some('E');
+        let labels = render(&mut app);
+        assert!(labels.iter().any(|s| s == "Cached Volume"));
+        assert!(labels.iter().any(|s| s == "Paused Volume"));
+        assert_eq!(labels.iter().filter(|s| *s == "Format NTFS 64KB").count(), 1);
+        assert!(!labels.iter().any(|s| s == "Confirm Format"));
+        assert_eq!(app.confirm_format_drive, None);
+    }
+
+    #[test]
     fn keyboard_can_activate_the_second_tab() {
         let ctx = egui::Context::default();
         let mut app = fixture(&ctx, ThemeMode::Light);
