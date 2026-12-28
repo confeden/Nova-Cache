@@ -1,9 +1,11 @@
 pub mod arc;
 pub mod cache_engine;
 pub mod config;
+pub mod defrag_planner;
 pub mod l2_placement;
 pub mod l2_pool;
 pub mod l2_priority;
+pub mod learned_policy;
 pub mod lz4_codec;
 pub mod persistence;
 pub mod predictor;

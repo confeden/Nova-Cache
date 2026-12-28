@@ -336,7 +336,7 @@ function Step-Run {
     if (-not (Test-Path "$svcDir\nova-cache-service.exe")) {
         $svcDir = "$ROOT\target\debug"
     }
-    $svcProc = Start-Process -FilePath "$svcDir\nova-cache-service.exe" -ArgumentList "--console" -WindowStyle Hidden -PassThru -RedirectStandardOutput "$env:TEMP\nova_svc.log" -RedirectStandardError "$env:TEMP\nova_svc_err.log"
+    $svcProc = Start-Process -FilePath "$svcDir\nova-cache-service.exe" -ArgumentList "--console --hidden" -WindowStyle Hidden -PassThru -RedirectStandardOutput "$env:TEMP\nova_svc.log" -RedirectStandardError "$env:TEMP\nova_svc_err.log"
 
     # Brief wait for service to initialize IPC pipe (GUI retries internally if not ready)
     Start-Sleep -Seconds 2

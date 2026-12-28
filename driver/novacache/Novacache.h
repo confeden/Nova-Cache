@@ -95,7 +95,9 @@ typedef struct _CACHE_DIRECTORY_ENTRY {
  *   bits 2:1:   saturating 2-bit kernel hit counter (0..3)
  *   bit 3:      LZ4 compressed flag (L2 only: 1 = compressed payload at slot start)
  *   bits 19:4:  compressed byte length (0..65535, L2 only)
- *   bits 22:20: backend ID (0..7, L2 only) */
+ *   bits 22:20: backend ID (0..7, L2 only)
+ *   bit 23:     same-byte uniform block flag (1 = entire range filled with FillByte, skip data read)
+ *   bits 31:24: fill byte value (0..255, valid when bit 23 is set) */
 #define CACHE_DIR_VALID_BIT            0x00000001
 #define CACHE_DIR_FREQ_SHIFT           1
 #define CACHE_DIR_FREQ_MASK            0x00000006
@@ -104,11 +106,51 @@ typedef struct _CACHE_DIRECTORY_ENTRY {
 #define CACHE_DIR_COMP_LEN_MASK        0x000FFFF0
 #define CACHE_DIR_BACKEND_SHIFT        20
 #define CACHE_DIR_BACKEND_MASK         0x00700000
+#define CACHE_DIR_SAME_BYTE_BIT        0x00800000u
+#define CACHE_DIR_FILL_BYTE_SHIFT      24
+#define CACHE_DIR_FILL_BYTE_MASK       0xFF000000u
 #define CACHE_DIR_IS_VALID(v)          (((v) & CACHE_DIR_VALID_BIT) != 0)
 #define CACHE_DIR_GET_FREQ(v)          (((ULONG32)(v) & CACHE_DIR_FREQ_MASK) >> CACHE_DIR_FREQ_SHIFT)
 #define CACHE_DIR_IS_COMPRESSED(v)     (((v) & CACHE_DIR_COMPRESSED_BIT) != 0)
 #define CACHE_DIR_GET_COMP_LEN(v)      (((ULONG32)(v) & CACHE_DIR_COMP_LEN_MASK) >> CACHE_DIR_COMP_LEN_SHIFT)
 #define CACHE_DIR_GET_BACKEND(v)       (((ULONG32)(v) & CACHE_DIR_BACKEND_MASK) >> CACHE_DIR_BACKEND_SHIFT)
+#define CACHE_DIR_IS_SAME_BYTE(v)      (((ULONG32)(v) & CACHE_DIR_SAME_BYTE_BIT) != 0)
+#define CACHE_DIR_GET_FILL_BYTE(v)     ((UCHAR)(((ULONG32)(v) & CACHE_DIR_FILL_BYTE_MASK) >> CACHE_DIR_FILL_BYTE_SHIFT))
+
+/*=== Shared-memory telemetry tail (appended after CacheData, 64B-aligned) ===*/
+#define NOVACACHE_TELEMETRY_MAGIC   0x4E43544Du
+#define NOVACACHE_TELEMETRY_VERSION 3u
+
+typedef struct _SHARED_MEM_TELEMETRY_TAIL {
+    volatile ULONG32 Magic;
+    ULONG32 Version;
+    volatile ULONG64 L1HitIrps;
+    volatile ULONG64 L1HitBytes;
+    volatile ULONG64 L1HitTicks;
+    volatile ULONG64 L2HitIrps;
+    volatile ULONG64 L2HitBytes;
+    volatile ULONG64 L2HitTicks;
+    volatile ULONG64 MissIrps;
+    volatile ULONG64 MissBytes;
+    volatile ULONG64 MissTicks;
+    volatile ULONG64 PhysMissIrps;
+    volatile ULONG64 PhysMissBytes;
+    volatile ULONG64 PhysMissTicks;
+    volatile ULONG64 LargePhysMissBytes;
+    volatile ULONG64 LargePhysMissTicks;
+    volatile ULONG64 ExternalDiskIoSeq;
+    volatile ULONG64 LastExternalIoTick;
+    volatile ULONG64 PagingReadIrps;
+    volatile ULONG64 PagingReadBytes;
+    volatile ULONG64 OversizedReadIrps;
+    volatile ULONG64 OversizedReadBytes;
+    volatile ULONG64 PagingL1HitIrps;
+    volatile ULONG64 PagingL1HitBytes;
+    volatile ULONG64 PagingL2HitIrps;
+    volatile ULONG64 PagingL2HitBytes;
+    volatile ULONG64 PagingWarmChunks;
+    volatile ULONG64 PagingBypassIrps;
+} SHARED_MEM_TELEMETRY_TAIL, *PSHARED_MEM_TELEMETRY_TAIL;
 
 /*=== Helper macro to get the filter’s instance context ===============*/
 #define GET_INSTANCE_CONTEXT(Instance) \

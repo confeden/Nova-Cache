@@ -1,12 +1,15 @@
 pub mod driver_loader;
 pub mod drive_manager;
 pub mod flush_thread;
+pub mod hdd_defrag;
 mod ipc;
 pub mod journal;
 mod orchestrator;
 mod perf_tracker;
 pub mod l2_rebalancer;
 pub mod l2_writer;
+pub mod launch_replay;
+pub mod memory_balloon;
 pub mod prefetch;
 pub mod prefetch_telemetry;
 mod service;
@@ -309,6 +312,21 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    #[cfg(windows)]
+    let _single_instance_mutex = {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+        let name: Vec<u16> = "Global\\NovaCacheServiceSingleInstance\0"
+            .encode_utf16()
+            .collect();
+        let handle = unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())) };
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            return Ok(());
+        }
+        handle.ok()
+    };
+
     let log_file = open_service_log_file();
     let (log_writer, _log_guard) = spawn_non_blocking_logger(log_file, 2048);
     let file_subscriber = FmtSubscriber::builder()
@@ -365,6 +383,8 @@ fn main() -> Result<()> {
                 }
             }
         });
+        // Prevent a blocked IPC ConnectNamedPipe worker thread from stalling process exit.
+        rt.shutdown_timeout(std::time::Duration::from_secs(2));
     } else {
         // Run as Windows Service
         if let Err(e) = service::run_service() {

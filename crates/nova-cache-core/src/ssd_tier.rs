@@ -16,6 +16,8 @@ const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 #[cfg(windows)]
 const ERROR_IO_PENDING_CODE: i32 = 997;
 
+const OVERLAPPED_BATCH_MAX: usize = 16;
+
 struct AlignedBounceBuf {
     ptr: *mut u8,
     size: usize,
@@ -78,6 +80,8 @@ thread_local! {
     static BOUNCE_BUF: RefCell<Option<AlignedBounceBuf>> = const { RefCell::new(None) };
     #[cfg(windows)]
     static IO_EVENT: RefCell<Option<ThreadOverlappedEvent>> = const { RefCell::new(None) };
+    #[cfg(windows)]
+    static BATCH_IO_POOL: RefCell<Vec<(ThreadOverlappedEvent, AlignedBounceBuf)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn with_bounce_buf<F, R>(size: usize, f: F) -> Result<R, String>
@@ -464,6 +468,181 @@ impl SsdTier {
         result
     }
 
+    /// Write up to 16 slots concurrently via Win32 `FILE_FLAG_OVERLAPPED` batching
+    /// so SATA/NVMe drives see deep NCQ queue depth (works on all Windows 10+ x64).
+    pub fn write_batch(&self, items: &[(usize, &[u8])]) -> Vec<Result<(), String>> {
+        let mut results = Vec::with_capacity(items.len());
+        if items.is_empty() {
+            return results;
+        }
+        if !self.is_healthy() {
+            for _ in items {
+                results.push(Err(
+                    "SSD cache tier is unhealthy (device removed or I/O error)".to_string(),
+                ));
+            }
+            return results;
+        }
+
+        match &self.file {
+            #[cfg(windows)]
+            TierFile::OverlappedDirect(file) => {
+                use std::os::windows::io::AsRawHandle;
+                use windows::Win32::Foundation::HANDLE;
+                use windows::Win32::Storage::FileSystem::WriteFile;
+                use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+                use windows::Win32::System::Threading::{
+                    ResetEvent, WaitForMultipleObjects, INFINITE,
+                };
+
+                let handle = HANDLE(file.as_raw_handle() as _);
+                let mut any_error = false;
+
+                for chunk in items.chunks(OVERLAPPED_BATCH_MAX) {
+                    let n = chunk.len();
+                    let mut chunk_res: Vec<Result<(), String>> = (0..n).map(|_| Ok(())).collect();
+
+                    let pool_err = BATCH_IO_POOL.with(|cell| -> Result<(), String> {
+                        let mut pool = cell.borrow_mut();
+                        while pool.len() < n {
+                            let ev = ThreadOverlappedEvent::create()?;
+                            let buf = AlignedBounceBuf::new(self.block_size)?;
+                            pool.push((ev, buf));
+                        }
+                        for (_, buf) in pool.iter_mut().take(n) {
+                            let _ = buf.ensure_size(self.block_size)?;
+                        }
+
+                        let mut ovs = vec![OVERLAPPED::default(); n];
+                        let mut aligned_lens = vec![0usize; n];
+                        let mut pending_indices = Vec::with_capacity(n);
+                        let mut pending_handles = Vec::with_capacity(n);
+
+                        for (i, &(slot_id, src)) in chunk.iter().enumerate() {
+                            if slot_id >= self.total_slots {
+                                chunk_res[i] = Err("Invalid slot ID".to_string());
+                                continue;
+                            }
+                            if src.len() > self.block_size {
+                                chunk_res[i] = Err("Source buffer too large".to_string());
+                                continue;
+                            }
+                            if src.is_empty() {
+                                continue;
+                            }
+                            let aligned_len = ((src.len() + 4095) & !4095).min(self.block_size);
+                            aligned_lens[i] = aligned_len;
+                            let offset = (slot_id as u64) * (self.block_size as u64);
+
+                            let (ev, bounce) = &mut pool[i];
+                            let slice = unsafe {
+                                std::slice::from_raw_parts_mut(bounce.ptr, aligned_len)
+                            };
+                            slice[..src.len()].copy_from_slice(src);
+                            if src.len() < aligned_len {
+                                slice[src.len()..aligned_len].fill(0);
+                            }
+
+                            unsafe {
+                                let _ = ResetEvent(ev.0);
+                            }
+                            ovs[i].Anonymous.Anonymous.Offset = offset as u32;
+                            ovs[i].Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+                            ovs[i].hEvent = ev.0;
+
+                            let mut written = 0u32;
+                            let res = unsafe {
+                                WriteFile(
+                                    handle,
+                                    Some(slice),
+                                    Some(&mut written),
+                                    Some(&mut ovs[i]),
+                                )
+                            };
+                            match res {
+                                Ok(()) => {
+                                    if written as usize != aligned_len {
+                                        chunk_res[i] = Err(format!(
+                                            "SSD batch short write: expected {} bytes, got {}",
+                                            aligned_len, written
+                                        ));
+                                        any_error = true;
+                                    }
+                                }
+                                Err(e) => {
+                                    let win32 = e.code().0 & 0xFFFF;
+                                    if win32 == ERROR_IO_PENDING_CODE {
+                                        pending_indices.push(i);
+                                        pending_handles.push(ev.0);
+                                    } else {
+                                        chunk_res[i] =
+                                            Err(format!("SSD batch WriteFile failed: {:?}", e));
+                                        any_error = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        if !pending_handles.is_empty() {
+                            let wait_res = unsafe {
+                                WaitForMultipleObjects(&pending_handles, true, INFINITE)
+                            };
+                            let wait_failed = wait_res.0 == u32::MAX;
+                            for &i in &pending_indices {
+                                if wait_failed {
+                                    chunk_res[i] =
+                                        Err("WaitForMultipleObjects failed in batch write".to_string());
+                                    any_error = true;
+                                    continue;
+                                }
+                                let mut written = 0u32;
+                                match unsafe {
+                                    GetOverlappedResult(handle, &ovs[i], &mut written, false)
+                                } {
+                                    Ok(()) => {
+                                        if written as usize != aligned_lens[i] {
+                                            chunk_res[i] = Err(format!(
+                                                "SSD batch short write: expected {} bytes, got {}",
+                                                aligned_lens[i], written
+                                            ));
+                                            any_error = true;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        chunk_res[i] = Err(format!(
+                                            "GetOverlappedResult(batch write) failed: {:?}",
+                                            err
+                                        ));
+                                        any_error = true;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    });
+
+                    if let Err(e) = pool_err {
+                        any_error = true;
+                        for r in &mut chunk_res {
+                            *r = Err(e.clone());
+                        }
+                    }
+                    results.extend(chunk_res);
+                }
+
+                if any_error {
+                    self.mark_unhealthy();
+                }
+            }
+            TierFile::Buffered(_) => {
+                for &(slot_id, src) in items {
+                    results.push(self.write_trimmed(slot_id, src));
+                }
+            }
+        }
+        results
+    }
+
     pub fn read_trimmed_with<F, R>(&self, slot_id: usize, exact_len: usize, f: F) -> Result<R, String>
     where
         F: FnOnce(&[u8]) -> Result<R, String>,
@@ -780,6 +959,41 @@ mod tests {
         assert!(ssd.read(0, &mut vec![0u8; 256]).is_err());
         assert!(ssd.write(0, &vec![0u8; 256]).is_err());
         assert!(ssd.flush().is_err());
+
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn test_ssd_tier_write_batch_mixed_sizes_direct_64k() -> Result<()> {
+        let temp_dir = std::env::temp_dir();
+        let path = temp_dir.join("ssd_test_batch_64k.bin");
+        let block_size = 64 * 1024;
+        let total_slots = 32usize;
+        let ssd = SsdTier::new(&path, (block_size * total_slots) as u64, block_size)?;
+
+        let p0 = vec![0x11u8; 4096];
+        let p1 = vec![0x22u8; 17_000];
+        let p2 = vec![0x33u8; block_size];
+        let p3 = vec![0x44u8; 12_345];
+        let batch: Vec<(usize, &[u8])> = vec![
+            (0, p0.as_slice()),
+            (1, p1.as_slice()),
+            (2, p2.as_slice()),
+            (3, p3.as_slice()),
+        ];
+        let res = ssd.write_batch(&batch);
+        assert_eq!(res.len(), 4);
+        for r in res {
+            r.expect("batch write item failed");
+        }
+
+        for &(slot, expected) in &batch {
+            let mut read_buf = vec![0u8; expected.len()];
+            ssd.read_trimmed(slot, expected.len(), &mut read_buf)
+                .expect("trimmed readback failed");
+            assert_eq!(read_buf, expected);
+        }
 
         let _ = std::fs::remove_file(path);
         Ok(())

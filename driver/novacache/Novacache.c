@@ -50,6 +50,19 @@ volatile PUCHAR gSharedMemData = NULL;
 volatile PCACHE_DIRECTORY_ENTRY gCacheDirectory = NULL;
 volatile PCACHE_DIRECTORY_ENTRY gL2CacheDirectory = NULL;
 volatile PUCHAR gCacheData = NULL;
+volatile PSHARED_MEM_TELEMETRY_TAIL gTelemetryTail = NULL;
+static __forceinline VOID NovacacheNoteExternalDiskIo(VOID) {
+    PSHARED_MEM_TELEMETRY_TAIL tel = gTelemetryTail;
+    if (tel != NULL) {
+        InterlockedIncrement64((volatile LONG64 *)&tel->ExternalDiskIoSeq);
+        WriteRelease64((volatile LONG64 *)&tel->LastExternalIoTick,
+                       KeQueryPerformanceCounter(NULL).QuadPart);
+    }
+}
+ULONG64 gPerfFreq = 0;
+ULONG64 gPerfMinPhysTicks = 0;
+ULONG64 gPerfMaxIrpTicks = 0;
+ULONG64 gPerfMaxL1Ticks = 0;
 PKEVENT gSharedMemEvent = NULL;
 LONG gSharedMemRefAndState = 0;
 SIZE_T gSharedMemViewSize = 0;
@@ -102,6 +115,10 @@ volatile LONG gFileFenceOverflow = 0;
 
 EX_PUSH_LOCK gRingBufferLock;
 FAST_MUTEX gConnectionLock;
+#define NOVACACHE_PAGING_L2_WORKERS      4
+#define NOVACACHE_PAGING_L2_MAX_QUEUE    16
+#define NOVACACHE_PAGING_WARM_MAX_CHUNKS 64
+
 NPAGED_LOOKASIDE_LIST gL2ReadLookaside;
 BOOLEAN gL2LookasideInitialized = FALSE;
 NPAGED_LOOKASIDE_LIST gReadCtxLookaside;
@@ -110,6 +127,26 @@ NPAGED_LOOKASIDE_LIST gWriteCtxLookaside;
 BOOLEAN gWriteCtxLookasideInitialized = FALSE;
 NPAGED_LOOKASIDE_LIST gL2AsyncSlotsLookaside;
 BOOLEAN gL2AsyncSlotsLookasideInitialized = FALSE;
+NPAGED_LOOKASIDE_LIST gPagingL2WorkLookaside;
+BOOLEAN gPagingL2WorkLookasideInitialized = FALSE;
+NPAGED_LOOKASIDE_LIST gPagingWarmLookaside;
+BOOLEAN gPagingWarmLookasideInitialized = FALSE;
+
+KSPIN_LOCK gPagingL2QueueLock;
+LIST_ENTRY gPagingL2Queue;
+KSEMAPHORE gPagingL2Sem;
+volatile LONG gPagingL2Queued = 0;
+PETHREAD gPagingL2Threads[NOVACACHE_PAGING_L2_WORKERS];
+ULONG32 gPagingL2ThreadCount = 0;
+
+KSPIN_LOCK gPagingWarmQueueLock;
+LIST_ENTRY gPagingWarmQueue;
+KSEMAPHORE gPagingWarmSem;
+volatile LONG gPagingWarmQueuedChunks = 0;
+PETHREAD gPagingWarmThread = NULL;
+BOOLEAN gPagingWarmThreadStarted = FALSE;
+
+volatile LONG gPagingWorkersStop = 0;
 extern POBJECT_TYPE *MmSectionObjectType;
 
 static __forceinline ULONG32
@@ -177,6 +214,7 @@ typedef struct _NOVACACHE_STREAM_CONTEXT {
     UCHAR IoClassSet;
     UCHAR CacheableChecked;
     volatile LONG StreamEpoch;
+    volatile LONG StreamModified;
     volatile LONGLONG CachedEof;
     volatile LONG EofValid;
     volatile LONG WholeFileActiveWrites;
@@ -186,11 +224,56 @@ typedef struct _NOVACACHE_READ_CTX {
     ULONG64 PreOpTick;
     ULONG64 FileId;
     ULONG64 StartChunk;
+    PNOVACACHE_STREAM_CONTEXT StreamCtx;
+    LONGLONG CachedEof;
     ULONG32 VolumeId;
     ULONG32 NumChunks;
+    ULONG32 BlockSize;
     ULONG32 StreamEpochBefore;
+    UCHAR IoClass;
+    BOOLEAN EofValid;
+    BOOLEAN IsPagingIo;
+    BOOLEAN IsNestedOuterRead;
     ULONG32 ChunkEpochs[NOVACACHE_MAX_TRACKED_CHUNKS];
 } NOVACACHE_READ_CTX, *PNOVACACHE_READ_CTX;
+
+typedef struct _NOVACACHE_PAGING_L2_WORK {
+    LIST_ENTRY ListEntry;
+    PFLT_CALLBACK_DATA Data;
+    PNOVACACHE_STREAM_CONTEXT StreamCtx;
+    ULONG64 PreOpTick;
+    ULONG64 FileId;
+    ULONG64 Offset;
+    ULONG64 StartChunk;
+    ULONG32 VolumeId;
+    ULONG32 Length;
+    ULONG32 NumChunks;
+    ULONG32 BlockSize;
+    ULONG32 StreamEpochBefore;
+    UCHAR IoClass;
+    ULONG32 ChunkSlots[NOVACACHE_MAX_TRACKED_CHUNKS];
+    ULONG32 ChunkWbs[NOVACACHE_MAX_TRACKED_CHUNKS];
+    ULONG32 ChunkEpochs[NOVACACHE_MAX_TRACKED_CHUNKS];
+} NOVACACHE_PAGING_L2_WORK, *PNOVACACHE_PAGING_L2_WORK;
+
+typedef struct _NOVACACHE_PAGING_WARM_CHUNK {
+    LIST_ENTRY ListEntry;
+    PNOVACACHE_STREAM_CONTEXT StreamCtx;
+    PVOID DataBuf;
+    ULONG64 PreOpTick;
+    ULONG64 PostOpTick;
+    ULONG64 FileId;
+    ULONG64 ExactOffset;
+    ULONG32 VolumeId;
+    ULONG32 CopyLen;
+    ULONG32 TotalIrpLen;
+    ULONG32 WriteBucket;
+    ULONG32 ExpectedBlockEpoch;
+    ULONG32 StreamEpochBefore;
+    UCHAR IoClass;
+    BOOLEAN FromLookaside;
+    BOOLEAN RecordMissTelemetry;
+} NOVACACHE_PAGING_WARM_CHUNK, *PNOVACACHE_PAGING_WARM_CHUNK;
 
 typedef struct _NOVACACHE_WRITE_CTX {
     ULONG64 PreOpTick;
@@ -334,6 +417,10 @@ NovacacheFreeReadCtx(
 {
     if (Rctx == NULL) {
         return;
+    }
+    if (Rctx->StreamCtx != NULL) {
+        FltReleaseContext(Rctx->StreamCtx);
+        Rctx->StreamCtx = NULL;
     }
     if (gReadCtxLookasideInitialized) {
         ExFreeToNPagedLookasideList(&gReadCtxLookaside, Rctx);
@@ -481,7 +568,7 @@ NovacacheClassifyFile(
     };
     static const PCWSTR kBypassPaths[] = {
         L"\\media cache\\", L"\\cachestorage\\", L"\\temp\\", L"\\inetcache\\",
-        L"\\$recycle.bin\\"
+        L"\\$recycle.bin\\", L"\\logs\\"
     };
     static const PCWSTR kLargeMediaExts[] = {
         L"mkv", L"mp4", L"avi", L"mov", L"wmv", L"m2ts", L"webm", L"flv",
@@ -712,6 +799,8 @@ typedef struct _NOVACACHE_L2_ASYNC_SLOT {
     ULONG64 CopyLen;
     ULONG32 CompLen;
     ULONG32 ReadLen;
+    LONGLONG DispatchTick;
+    LONGLONG CompleteTick;
     BOOLEAN IsCompressed;
     BOOLEAN FromLookaside;
     BOOLEAN Dispatched;
@@ -832,6 +921,7 @@ NovacacheL2AsyncReadCompletion(
     UNREFERENCED_PARAMETER(DeviceObject);
     PNOVACACHE_L2_ASYNC_SLOT slot = (PNOVACACHE_L2_ASYNC_SLOT)Context;
     if (slot != NULL) {
+        slot->CompleteTick = KeQueryPerformanceCounter(NULL).QuadPart;
         slot->IoStatus = Irp->IoStatus;
         if (InterlockedDecrement(&slot->Batch->Remaining) == 0) {
             KeSetEvent(&slot->Batch->DoneEvent, IO_NO_INCREMENT, FALSE);
@@ -1073,6 +1163,129 @@ static __forceinline BOOLEAN NovacacheIsCacheableFileObject(PCFLT_RELATED_OBJECT
     return NovacacheIsCacheableFileObjectFast(FltObjects, NULL);
 }
 
+static VOID
+NovacachePagingL2WorkerThread(
+    _In_ PVOID Context
+    );
+
+static VOID
+NovacachePagingWarmWorkerThread(
+    _In_ PVOID Context
+    );
+
+static VOID
+NovacacheStopPagingWorkers(VOID)
+{
+    InterlockedExchange(&gPagingWorkersStop, 1);
+
+    if (gPagingL2ThreadCount > 0) {
+        KeReleaseSemaphore(&gPagingL2Sem, IO_NO_INCREMENT, (LONG)gPagingL2ThreadCount, FALSE);
+        for (ULONG32 i = 0; i < gPagingL2ThreadCount; i++) {
+            if (gPagingL2Threads[i] != NULL) {
+                KeWaitForSingleObject(gPagingL2Threads[i], Executive, KernelMode, FALSE, NULL);
+                ObDereferenceObject(gPagingL2Threads[i]);
+                gPagingL2Threads[i] = NULL;
+            }
+        }
+        gPagingL2ThreadCount = 0;
+    }
+
+    if (gPagingWarmThreadStarted && gPagingWarmThread != NULL) {
+        KeReleaseSemaphore(&gPagingWarmSem, IO_NO_INCREMENT, 1, FALSE);
+        KeWaitForSingleObject(gPagingWarmThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(gPagingWarmThread);
+        gPagingWarmThread = NULL;
+        gPagingWarmThreadStarted = FALSE;
+    }
+}
+
+static NTSTATUS
+NovacacheStartPagingWorkers(VOID)
+{
+    KeInitializeSpinLock(&gPagingL2QueueLock);
+    InitializeListHead(&gPagingL2Queue);
+    KeInitializeSemaphore(&gPagingL2Sem, 0, MAXLONG);
+    InterlockedExchange(&gPagingL2Queued, 0);
+    RtlZeroMemory(gPagingL2Threads, sizeof(gPagingL2Threads));
+    gPagingL2ThreadCount = 0;
+
+    KeInitializeSpinLock(&gPagingWarmQueueLock);
+    InitializeListHead(&gPagingWarmQueue);
+    KeInitializeSemaphore(&gPagingWarmSem, 0, MAXLONG);
+    InterlockedExchange(&gPagingWarmQueuedChunks, 0);
+    gPagingWarmThread = NULL;
+    gPagingWarmThreadStarted = FALSE;
+
+    InterlockedExchange(&gPagingWorkersStop, 0);
+
+    for (ULONG32 i = 0; i < NOVACACHE_PAGING_L2_WORKERS; i++) {
+        HANDLE hThread = NULL;
+        NTSTATUS st = PsCreateSystemThread(
+            &hThread,
+            THREAD_ALL_ACCESS,
+            NULL,
+            NULL,
+            NULL,
+            NovacachePagingL2WorkerThread,
+            NULL
+        );
+        if (!NT_SUCCESS(st)) {
+            NovacacheStopPagingWorkers();
+            return st;
+        }
+        PETHREAD threadObj = NULL;
+        st = ObReferenceObjectByHandle(
+            hThread,
+            THREAD_ALL_ACCESS,
+            *PsThreadType,
+            KernelMode,
+            (PVOID *)&threadObj,
+            NULL
+        );
+        ZwClose(hThread);
+        if (!NT_SUCCESS(st) || threadObj == NULL) {
+            NovacacheStopPagingWorkers();
+            return NT_SUCCESS(st) ? STATUS_UNSUCCESSFUL : st;
+        }
+        gPagingL2Threads[gPagingL2ThreadCount++] = threadObj;
+    }
+
+    {
+        HANDLE hThread = NULL;
+        NTSTATUS st = PsCreateSystemThread(
+            &hThread,
+            THREAD_ALL_ACCESS,
+            NULL,
+            NULL,
+            NULL,
+            NovacachePagingWarmWorkerThread,
+            NULL
+        );
+        if (!NT_SUCCESS(st)) {
+            NovacacheStopPagingWorkers();
+            return st;
+        }
+        PETHREAD threadObj = NULL;
+        st = ObReferenceObjectByHandle(
+            hThread,
+            THREAD_ALL_ACCESS,
+            *PsThreadType,
+            KernelMode,
+            (PVOID *)&threadObj,
+            NULL
+        );
+        ZwClose(hThread);
+        if (!NT_SUCCESS(st) || threadObj == NULL) {
+            NovacacheStopPagingWorkers();
+            return NT_SUCCESS(st) ? STATUS_UNSUCCESSFUL : st;
+        }
+        gPagingWarmThread = threadObj;
+        gPagingWarmThreadStarted = TRUE;
+    }
+
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     UNREFERENCED_PARAMETER(RegistryPath);
     NTSTATUS status;
@@ -1100,9 +1313,21 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     gWriteCtxLookasideInitialized = TRUE;
     ExInitializeNPagedLookasideList(&gL2AsyncSlotsLookaside, NULL, NULL, POOL_NX_ALLOCATION, NOVACACHE_MAX_ASYNC_L2_BATCH * sizeof(NOVACACHE_L2_ASYNC_SLOT), NOVACACHE_TAG, 0);
     gL2AsyncSlotsLookasideInitialized = TRUE;
+    ExInitializeNPagedLookasideList(&gPagingL2WorkLookaside, NULL, NULL, POOL_NX_ALLOCATION, sizeof(NOVACACHE_PAGING_L2_WORK), NOVACACHE_TAG, 0);
+    gPagingL2WorkLookasideInitialized = TRUE;
+    ExInitializeNPagedLookasideList(&gPagingWarmLookaside, NULL, NULL, POOL_NX_ALLOCATION, sizeof(NOVACACHE_PAGING_WARM_CHUNK), NOVACACHE_TAG, 0);
+    gPagingWarmLookasideInitialized = TRUE;
 
     status = FltRegisterFilter(DriverObject, &FilterRegistration, &gFilterHandle);
     if (!NT_SUCCESS(status)) {
+        if (gPagingWarmLookasideInitialized) {
+            ExDeleteNPagedLookasideList(&gPagingWarmLookaside);
+            gPagingWarmLookasideInitialized = FALSE;
+        }
+        if (gPagingL2WorkLookasideInitialized) {
+            ExDeleteNPagedLookasideList(&gPagingL2WorkLookaside);
+            gPagingL2WorkLookasideInitialized = FALSE;
+        }
         if (gL2AsyncSlotsLookasideInitialized) {
             ExDeleteNPagedLookasideList(&gL2AsyncSlotsLookaside);
             gL2AsyncSlotsLookasideInitialized = FALSE;
@@ -1146,6 +1371,45 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
 
     if (!NT_SUCCESS(status)) {
         FltUnregisterFilter(gFilterHandle);
+        if (gPagingWarmLookasideInitialized) {
+            ExDeleteNPagedLookasideList(&gPagingWarmLookaside);
+            gPagingWarmLookasideInitialized = FALSE;
+        }
+        if (gPagingL2WorkLookasideInitialized) {
+            ExDeleteNPagedLookasideList(&gPagingL2WorkLookaside);
+            gPagingL2WorkLookasideInitialized = FALSE;
+        }
+        if (gL2AsyncSlotsLookasideInitialized) {
+            ExDeleteNPagedLookasideList(&gL2AsyncSlotsLookaside);
+            gL2AsyncSlotsLookasideInitialized = FALSE;
+        }
+        if (gWriteCtxLookasideInitialized) {
+            ExDeleteNPagedLookasideList(&gWriteCtxLookaside);
+            gWriteCtxLookasideInitialized = FALSE;
+        }
+        if (gReadCtxLookasideInitialized) {
+            ExDeleteNPagedLookasideList(&gReadCtxLookaside);
+            gReadCtxLookasideInitialized = FALSE;
+        }
+        if (gL2LookasideInitialized) {
+            ExDeleteNPagedLookasideList(&gL2ReadLookaside);
+            gL2LookasideInitialized = FALSE;
+        }
+        return status;
+    }
+
+    status = NovacacheStartPagingWorkers();
+    if (!NT_SUCCESS(status)) {
+        FltCloseCommunicationPort(gServerPort);
+        FltUnregisterFilter(gFilterHandle);
+        if (gPagingWarmLookasideInitialized) {
+            ExDeleteNPagedLookasideList(&gPagingWarmLookaside);
+            gPagingWarmLookasideInitialized = FALSE;
+        }
+        if (gPagingL2WorkLookasideInitialized) {
+            ExDeleteNPagedLookasideList(&gPagingL2WorkLookaside);
+            gPagingL2WorkLookasideInitialized = FALSE;
+        }
         if (gL2AsyncSlotsLookasideInitialized) {
             ExDeleteNPagedLookasideList(&gL2AsyncSlotsLookaside);
             gL2AsyncSlotsLookasideInitialized = FALSE;
@@ -1169,6 +1433,15 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     if (!NT_SUCCESS(status)) {
         FltCloseCommunicationPort(gServerPort);
         FltUnregisterFilter(gFilterHandle);
+        NovacacheStopPagingWorkers();
+        if (gPagingWarmLookasideInitialized) {
+            ExDeleteNPagedLookasideList(&gPagingWarmLookaside);
+            gPagingWarmLookasideInitialized = FALSE;
+        }
+        if (gPagingL2WorkLookasideInitialized) {
+            ExDeleteNPagedLookasideList(&gPagingL2WorkLookaside);
+            gPagingL2WorkLookasideInitialized = FALSE;
+        }
         if (gL2AsyncSlotsLookasideInitialized) {
             ExDeleteNPagedLookasideList(&gL2AsyncSlotsLookaside);
             gL2AsyncSlotsLookasideInitialized = FALSE;
@@ -1200,6 +1473,15 @@ NTSTATUS NovacacheUnload(FLT_FILTER_UNLOAD_FLAGS Flags) {
     if (gFilterHandle) {
         FltUnregisterFilter(gFilterHandle);
         gFilterHandle = NULL;
+    }
+    NovacacheStopPagingWorkers();
+    if (gPagingWarmLookasideInitialized) {
+        ExDeleteNPagedLookasideList(&gPagingWarmLookaside);
+        gPagingWarmLookasideInitialized = FALSE;
+    }
+    if (gPagingL2WorkLookasideInitialized) {
+        ExDeleteNPagedLookasideList(&gPagingL2WorkLookaside);
+        gPagingL2WorkLookasideInitialized = FALSE;
     }
     if (gL2AsyncSlotsLookasideInitialized) {
         ExDeleteNPagedLookasideList(&gL2AsyncSlotsLookaside);
@@ -1931,6 +2213,7 @@ NovacacheGetFileId(
                 streamCtx->IoClassSet = 0;
                 streamCtx->CacheableChecked = 0;
                 streamCtx->StreamEpoch = 0;
+                streamCtx->StreamModified = 0;
                 streamCtx->CachedEof = 0;
                 streamCtx->EofValid = 0;
                 streamCtx->WholeFileActiveWrites = 0;
@@ -2035,6 +2318,11 @@ NovacachePostOperationCreate(
         }
 
         ULONG info = (ULONG)Data->IoStatus.Information;
+        if (info == FILE_CREATED || info == FILE_SUPERSEDED || info == FILE_OVERWRITTEN) {
+            if (streamCtx != NULL) {
+                InterlockedExchange(&streamCtx->StreamModified, 1);
+            }
+        }
         if (info == FILE_SUPERSEDED || info == FILE_OVERWRITTEN) {
             if (AcquireSharedMemReference()) {
                 PVOID fileObject = (PVOID)fileId;
@@ -2057,6 +2345,918 @@ NovacachePostOperationCreate(
     }
 
     return FLT_POSTOP_FINISHED_PROCESSING;
+}
+
+static BOOLEAN
+NovacacheServeHitChunks(
+    _In_ ULONG32 VolumeId,
+    _In_ ULONG64 FileId,
+    _In_ ULONG64 Offset,
+    _In_ ULONG32 Length,
+    _In_ ULONG64 StartChunk,
+    _In_ ULONG32 NumChunks,
+    _In_ ULONG32 BlockSize,
+    _In_reads_(NumChunks) const ULONG32 *ChunkSlots,
+    _In_ PVOID UserBuffer,
+    _In_ BOOLEAN AllowL2Io,
+    _In_ ULONG32 StreamEpoch,
+    _In_ UCHAR IoClass,
+    _Out_ PULONG32 OutBytesCopied,
+    _Out_ PBOOLEAN OutDidL2Io
+    )
+{
+    PCACHE_DIRECTORY_ENTRY dir = gCacheDirectory;
+    PCACHE_DIRECTORY_ENTRY l2Dir = gL2CacheDirectory;
+    PUCHAR cacheData = gCacheData;
+    PVOID fileObject = (PVOID)FileId;
+    BOOLEAN copySuccess = TRUE;
+    ULONG32 bytesCopied = 0;
+    ULONG numL2Chunks = 0;
+    BOOLEAN didL2Io = FALSE;
+
+    *OutBytesCopied = 0;
+    *OutDidL2Io = FALSE;
+
+    if (dir == NULL || cacheData == NULL || UserBuffer == NULL || BlockSize == 0) {
+        return FALSE;
+    }
+
+    for (ULONG i = 0; i < NumChunks; i++) {
+        if ((ChunkSlots[i] & 0x80000000) != 0) {
+            numL2Chunks++;
+        }
+    }
+
+    if (numL2Chunks > 0 && l2Dir == NULL) {
+        return FALSE;
+    }
+
+    // Phase 1: Copy all L1 RAM hits immediately (zero I/O)
+    BOOLEAN chunkServed[NOVACACHE_MAX_TRACKED_CHUNKS];
+    RtlZeroMemory(chunkServed, sizeof(chunkServed));
+    for (ULONG i = 0; i < NumChunks; i++) {
+        ULONG32 slotId = ChunkSlots[i];
+        if ((slotId & 0x80000000) != 0) {
+            continue;
+        }
+        ULONG64 chunkOffset = (StartChunk + i) * BlockSize;
+        ULONG32 slot = slotId;
+        volatile ULONG64 seqBefore = dir[slot].SequenceNum;
+        ULONG32 validSnap = (ULONG32)ReadAcquire((volatile LONG *)&dir[slot].Valid);
+
+        ULONG64 chunkStartInRead = (chunkOffset > Offset) ? (chunkOffset - Offset) : 0;
+        ULONG64 chunkDataOffset = (Offset > chunkOffset) ? (Offset - chunkOffset) : 0;
+        ULONG64 copyLen = BlockSize - chunkDataOffset;
+        if (chunkStartInRead + copyLen > Length) {
+            copyLen = Length - chunkStartInRead;
+        }
+
+        ULONG64 exactStart = Offset + chunkStartInRead;
+        ULONG32 exactLen = (ULONG32)copyLen;
+        __try {
+            if (CACHE_DIR_IS_SAME_BYTE(validSnap)) {
+                RtlFillMemory((PUCHAR)UserBuffer + chunkStartInRead, (SIZE_T)copyLen, CACHE_DIR_GET_FILL_BYTE(validSnap));
+            } else {
+                PUCHAR src = cacheData + ((ULONG64)slot * BlockSize) + NovacacheBlockOffset(exactStart, BlockSize);
+                RtlCopyMemory((PUCHAR)UserBuffer + chunkStartInRead, src, (SIZE_T)copyLen);
+            }
+            KeMemoryBarrier();
+            volatile ULONG64 seqAfter = dir[slot].SequenceNum;
+            if (seqBefore != seqAfter || !CACHE_DIR_IS_VALID(dir[slot].Valid) || dir[slot].VolumeId != VolumeId || dir[slot].FileObject != fileObject ||
+                dir[slot].Offset > exactStart || (dir[slot].Offset + dir[slot].Length) < (exactStart + exactLen)) {
+                copySuccess = FALSE;
+                break;
+            }
+            chunkServed[i] = TRUE;
+            bytesCopied += exactLen;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            copySuccess = FALSE;
+            break;
+        }
+    }
+
+    // Phase 1.5: Serve uniform same-byte L2 hits directly with RtlFillMemory (zero SSD I/O, zero L1 RAM)
+    if (copySuccess && numL2Chunks > 0) {
+        for (ULONG i = 0; i < NumChunks; i++) {
+            ULONG32 slotId = ChunkSlots[i];
+            if ((slotId & 0x80000000) == 0 || chunkServed[i]) {
+                continue;
+            }
+            ULONG32 slot = slotId & ~0x80000000;
+            volatile ULONG64 seqBefore = l2Dir[slot].SequenceNum;
+            ULONG32 validSnap = (ULONG32)ReadAcquire((volatile LONG *)&l2Dir[slot].Valid);
+            if (!CACHE_DIR_IS_SAME_BYTE(validSnap)) {
+                continue;
+            }
+            ULONG64 chunkOffset = (StartChunk + i) * BlockSize;
+            ULONG64 chunkStartInRead = (chunkOffset > Offset) ? (chunkOffset - Offset) : 0;
+            ULONG64 chunkDataOffset = (Offset > chunkOffset) ? (Offset - chunkOffset) : 0;
+            ULONG64 copyLen = BlockSize - chunkDataOffset;
+            if (chunkStartInRead + copyLen > Length) {
+                copyLen = Length - chunkStartInRead;
+            }
+            ULONG64 exactStart = Offset + chunkStartInRead;
+            ULONG32 exactLen = (ULONG32)copyLen;
+            __try {
+                RtlFillMemory((PUCHAR)UserBuffer + chunkStartInRead, (SIZE_T)copyLen, CACHE_DIR_GET_FILL_BYTE(validSnap));
+                KeMemoryBarrier();
+                volatile ULONG64 seqAfter = l2Dir[slot].SequenceNum;
+                if (seqBefore != seqAfter || !CACHE_DIR_IS_VALID(l2Dir[slot].Valid) || l2Dir[slot].VolumeId != VolumeId || l2Dir[slot].FileObject != fileObject ||
+                    l2Dir[slot].Offset > exactStart || (l2Dir[slot].Offset + l2Dir[slot].Length) < (exactStart + exactLen)) {
+                    copySuccess = FALSE;
+                    break;
+                }
+                chunkServed[i] = TRUE;
+                numL2Chunks--;
+                bytesCopied += exactLen;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                copySuccess = FALSE;
+                break;
+            }
+        }
+    }
+
+    // Phase 2: Serve L2 hits across heterogeneous backends (parallel async IRPs when numL2Chunks >= 2)
+    if (copySuccess && numL2Chunks > 0) {
+        if (!AllowL2Io || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+            return FALSE;
+        }
+        didL2Io = TRUE;
+        ULONG32 failedBackendMask = 0;
+        ULONG32 l2HitFlags = SHARED_MEM_FLAG_L2_HIT | (((ULONG32)IoClass << SHARED_MEM_IO_CLASS_SHIFT) & SHARED_MEM_IO_CLASS_MASK);
+
+        if (numL2Chunks == 1) {
+            for (ULONG i = 0; i < NumChunks; i++) {
+                ULONG32 slotId = ChunkSlots[i];
+                if ((slotId & 0x80000000) == 0 || chunkServed[i]) {
+                    continue;
+                }
+                ULONG64 chunkOffset = (StartChunk + i) * BlockSize;
+                ULONG32 slot = slotId & ~0x80000000;
+                volatile ULONG64 seqBefore = l2Dir[slot].SequenceNum;
+                ULONG32 validSnap = l2Dir[slot].Valid;
+                ULONG32 backendId = CACHE_DIR_GET_BACKEND(validSnap);
+                PFILE_OBJECT l2Fo = NULL;
+                if (!AcquireL2BackendReference(backendId, &l2Fo)) {
+                    copySuccess = FALSE;
+                    break;
+                }
+                PDEVICE_OBJECT targetDev = IoGetRelatedDeviceObject(l2Fo);
+                BOOLEAN isComp = CACHE_DIR_IS_COMPRESSED(validSnap);
+                ULONG32 compLen = CACHE_DIR_GET_COMP_LEN(validSnap);
+                if (isComp && (compLen == 0 || compLen > BlockSize)) {
+                    isComp = FALSE;
+                    compLen = 0;
+                }
+                ULONG32 readLen = isComp ? ((compLen + 4095) & ~4095) : BlockSize;
+                if (readLen > BlockSize) readLen = BlockSize;
+                ULONG32 l2_slot_index = l2Dir[slot].SlotIndex;
+
+                ULONG64 chunkStartInRead = (chunkOffset > Offset) ? (chunkOffset - Offset) : 0;
+                ULONG64 chunkDataOffset = (Offset > chunkOffset) ? (Offset - chunkOffset) : 0;
+                ULONG64 copyLen = BlockSize - chunkDataOffset;
+                if (chunkStartInRead + copyLen > Length) {
+                    copyLen = Length - chunkStartInRead;
+                }
+                ULONG64 exactStart = Offset + chunkStartInRead;
+                ULONG32 exactLen = (ULONG32)copyLen;
+
+                BOOLEAN fromLookaside = (BlockSize == 65536 && gL2LookasideInitialized);
+                PVOID l2Buf = fromLookaside
+                    ? ExAllocateFromNPagedLookasideList(&gL2ReadLookaside)
+                    : ExAllocatePool2(POOL_FLAG_NON_PAGED, BlockSize, NOVACACHE_TAG);
+                if (l2Buf == NULL) {
+                    ReleaseL2BackendReference(backendId);
+                    copySuccess = FALSE;
+                    break;
+                }
+
+                LARGE_INTEGER blockOffset;
+                blockOffset.QuadPart = (LONGLONG)l2_slot_index * BlockSize;
+                KEVENT readEvent;
+                IO_STATUS_BLOCK ioStatus;
+                KeInitializeEvent(&readEvent, NotificationEvent, FALSE);
+                RtlZeroMemory(&ioStatus, sizeof(ioStatus));
+
+                PIRP irp = IoBuildSynchronousFsdRequest(
+                    IRP_MJ_READ,
+                    targetDev,
+                    l2Buf,
+                    readLen,
+                    &blockOffset,
+                    &readEvent,
+                    &ioStatus
+                );
+                if (irp == NULL) {
+                    if (fromLookaside) ExFreeToNPagedLookasideList(&gL2ReadLookaside, l2Buf);
+                    else ExFreePoolWithTag(l2Buf, NOVACACHE_TAG);
+                    ReleaseL2BackendReference(backendId);
+                    copySuccess = FALSE;
+                    break;
+                }
+
+                irp->Flags |= IRP_NOCACHE;
+                PIO_STACK_LOCATION irpSp = IoGetNextIrpStackLocation(irp);
+                irpSp->FileObject = l2Fo;
+
+                LARGE_INTEGER l2PreTick = KeQueryPerformanceCounter(NULL);
+                NTSTATUS readStatus = IoCallDriver(targetDev, irp);
+                if (readStatus == STATUS_PENDING) {
+                    KeWaitForSingleObject(&readEvent, Executive, KernelMode, FALSE, NULL);
+                    readStatus = ioStatus.Status;
+                }
+                LARGE_INTEGER l2PostTick = KeQueryPerformanceCounter(NULL);
+                if (NT_SUCCESS(readStatus)) {
+                    NovacacheRecordL2ReadLatency(backendId, l2PreTick.QuadPart, l2PostTick.QuadPart);
+                } else if (NovacacheIsL2DeviceError(readStatus)) {
+                    failedBackendMask |= (1u << backendId);
+                }
+
+                ULONG64 sliceOff = NovacacheBlockOffset(exactStart, BlockSize);
+                PVOID decompBuf = NULL;
+                BOOLEAN decompFromLookaside = FALSE;
+                __try {
+                    ULONG64 minNeeded = isComp ? compLen : (sliceOff + copyLen);
+                    if (!NT_SUCCESS(readStatus) || ioStatus.Information < minNeeded) {
+                        copySuccess = FALSE;
+                    } else {
+                        PVOID srcPayload = l2Buf;
+                        ULONG32 payloadLen = (ULONG32)((ioStatus.Information < BlockSize) ? ioStatus.Information : BlockSize);
+                        if (isComp) {
+                            decompFromLookaside = (BlockSize == 65536 && gL2LookasideInitialized);
+                            decompBuf = decompFromLookaside
+                                ? ExAllocateFromNPagedLookasideList(&gL2ReadLookaside)
+                                : ExAllocatePool2(POOL_FLAG_NON_PAGED, BlockSize, NOVACACHE_TAG);
+                            ULONG32 outSize = 0;
+                            if (decompBuf == NULL ||
+                                !NT_SUCCESS(NovacacheLz4DecompressBlock((const UCHAR *)l2Buf, compLen, (UCHAR *)decompBuf, BlockSize, &outSize)) ||
+                                outSize < sliceOff + copyLen) {
+                                copySuccess = FALSE;
+                            } else {
+                                srcPayload = decompBuf;
+                                payloadLen = outSize;
+                            }
+                        }
+                        if (copySuccess) {
+                            RtlCopyMemory((PUCHAR)UserBuffer + chunkStartInRead, (PUCHAR)srcPayload + sliceOff, (SIZE_T)copyLen);
+                            KeMemoryBarrier();
+                            volatile ULONG64 seqAfter = l2Dir[slot].SequenceNum;
+                            if (seqBefore != seqAfter || !CACHE_DIR_IS_VALID(l2Dir[slot].Valid) || l2Dir[slot].VolumeId != VolumeId || l2Dir[slot].FileObject != fileObject ||
+                                l2Dir[slot].Offset > exactStart || (l2Dir[slot].Offset + l2Dir[slot].Length) < (exactStart + exactLen)) {
+                                copySuccess = FALSE;
+                            } else {
+                                bytesCopied += exactLen;
+                                ULONG32 entryLen = l2Dir[slot].Length;
+                                if (CACHE_DIR_GET_FREQ(l2Dir[slot].Valid) == 0 && l2Dir[slot].Offset == chunkOffset && entryLen > 0 && entryLen <= payloadLen) {
+                                    NovacacheWriteToSharedRing(VolumeId, chunkOffset, entryLen, l2HitFlags, 0, 0, fileObject, StreamEpoch, srcPayload);
+                                }
+                            }
+                        }
+                    }
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    copySuccess = FALSE;
+                }
+
+                if (decompBuf != NULL) {
+                    if (decompFromLookaside) ExFreeToNPagedLookasideList(&gL2ReadLookaside, decompBuf);
+                    else ExFreePoolWithTag(decompBuf, NOVACACHE_TAG);
+                }
+                if (fromLookaside) ExFreeToNPagedLookasideList(&gL2ReadLookaside, l2Buf);
+                else ExFreePoolWithTag(l2Buf, NOVACACHE_TAG);
+                ReleaseL2BackendReference(backendId);
+
+                if (!copySuccess) {
+                    break;
+                }
+            }
+        } else {
+            // Parallel async multi-chunk cross-device L2 read in batches of up to NOVACACHE_MAX_ASYNC_L2_BATCH
+            ULONG chunkIdx = 0;
+            while (copySuccess && chunkIdx < NumChunks) {
+                ULONG batchCount = 0;
+                ULONG batchChunkIndices[NOVACACHE_MAX_ASYNC_L2_BATCH];
+                while (chunkIdx < NumChunks && batchCount < NOVACACHE_MAX_ASYNC_L2_BATCH) {
+                    if ((ChunkSlots[chunkIdx] & 0x80000000) != 0 && !chunkServed[chunkIdx]) {
+                        batchChunkIndices[batchCount++] = chunkIdx;
+                    }
+                    chunkIdx++;
+                }
+                if (batchCount == 0) {
+                    break;
+                }
+
+                BOOLEAN slotsFromLookaside = (batchCount <= NOVACACHE_MAX_ASYNC_L2_BATCH && gL2AsyncSlotsLookasideInitialized);
+                PNOVACACHE_L2_ASYNC_SLOT slots = slotsFromLookaside
+                    ? (PNOVACACHE_L2_ASYNC_SLOT)ExAllocateFromNPagedLookasideList(&gL2AsyncSlotsLookaside)
+                    : (PNOVACACHE_L2_ASYNC_SLOT)ExAllocatePool2(
+                        POOL_FLAG_NON_PAGED,
+                        (SIZE_T)batchCount * sizeof(NOVACACHE_L2_ASYNC_SLOT),
+                        NOVACACHE_TAG
+                    );
+                if (slots == NULL) {
+                    copySuccess = FALSE;
+                    break;
+                }
+                RtlZeroMemory(slots, (SIZE_T)batchCount * sizeof(NOVACACHE_L2_ASYNC_SLOT));
+
+                NOVACACHE_L2_ASYNC_BATCH batch;
+                KeInitializeEvent(&batch.DoneEvent, NotificationEvent, FALSE);
+                batch.Remaining = 1;
+                LARGE_INTEGER l2BatchPreTick = KeQueryPerformanceCounter(NULL);
+
+                for (ULONG b = 0; b < batchCount; b++) {
+                    ULONG ci = batchChunkIndices[b];
+                    ULONG32 s = ChunkSlots[ci] & ~0x80000000;
+                    ULONG64 chunkOffset = (StartChunk + ci) * BlockSize;
+                    ULONG64 chunkStartInRead = (chunkOffset > Offset) ? (chunkOffset - Offset) : 0;
+                    ULONG64 chunkDataOffset = (Offset > chunkOffset) ? (Offset - chunkOffset) : 0;
+                    ULONG64 copyLen = BlockSize - chunkDataOffset;
+                    if (chunkStartInRead + copyLen > Length) {
+                        copyLen = Length - chunkStartInRead;
+                    }
+
+                    slots[b].Batch = &batch;
+                    slots[b].L2DirSlot = s;
+                    slots[b].SeqBefore = l2Dir[s].SequenceNum;
+                    slots[b].ChunkOffset = chunkOffset;
+                    slots[b].ExactStart = Offset + chunkStartInRead;
+                    slots[b].ChunkStartInRead = chunkStartInRead;
+                    slots[b].CopyLen = copyLen;
+                    ULONG32 validSnap = l2Dir[s].Valid;
+                    ULONG32 backendId = CACHE_DIR_GET_BACKEND(validSnap);
+                    PFILE_OBJECT slotFo = NULL;
+                    if (!AcquireL2BackendReference(backendId, &slotFo)) {
+                        copySuccess = FALSE;
+                        break;
+                    }
+                    slots[b].BackendId = backendId;
+                    slots[b].L2Fo = slotFo;
+                    PDEVICE_OBJECT targetDev = IoGetRelatedDeviceObject(slotFo);
+
+                    BOOLEAN isComp = CACHE_DIR_IS_COMPRESSED(validSnap);
+                    ULONG32 compLen = CACHE_DIR_GET_COMP_LEN(validSnap);
+                    if (isComp && (compLen == 0 || compLen > BlockSize)) {
+                        isComp = FALSE;
+                        compLen = 0;
+                    }
+                    ULONG32 readLen = isComp ? ((compLen + 4095) & ~4095) : BlockSize;
+                    if (readLen > BlockSize) readLen = BlockSize;
+                    slots[b].IsCompressed = isComp;
+                    slots[b].CompLen = compLen;
+                    slots[b].ReadLen = readLen;
+                    ULONG32 l2_slot_index = l2Dir[s].SlotIndex;
+
+                    BOOLEAN fromLookaside = (BlockSize == 65536 && gL2LookasideInitialized);
+                    PVOID l2Buf = fromLookaside
+                        ? ExAllocateFromNPagedLookasideList(&gL2ReadLookaside)
+                        : ExAllocatePool2(POOL_FLAG_NON_PAGED, BlockSize, NOVACACHE_TAG);
+                    if (l2Buf == NULL) {
+                        copySuccess = FALSE;
+                        break;
+                    }
+                    slots[b].Buffer = l2Buf;
+                    slots[b].FromLookaside = fromLookaside;
+
+                    if ((targetDev->Flags & DO_BUFFERED_IO) != 0) {
+                        LARGE_INTEGER blockOffset;
+                        blockOffset.QuadPart = (LONGLONG)l2_slot_index * BlockSize;
+                        KEVENT syncEv;
+                        KeInitializeEvent(&syncEv, NotificationEvent, FALSE);
+                        RtlZeroMemory(&slots[b].IoStatus, sizeof(slots[b].IoStatus));
+                        PIRP syncIrp = IoBuildSynchronousFsdRequest(
+                            IRP_MJ_READ,
+                            targetDev,
+                            l2Buf,
+                            readLen,
+                            &blockOffset,
+                            &syncEv,
+                            &slots[b].IoStatus
+                        );
+                        if (syncIrp == NULL) {
+                            copySuccess = FALSE;
+                            break;
+                        }
+                        syncIrp->Flags |= IRP_NOCACHE;
+                        PIO_STACK_LOCATION sSp = IoGetNextIrpStackLocation(syncIrp);
+                        sSp->FileObject = slotFo;
+                        slots[b].DispatchTick = KeQueryPerformanceCounter(NULL).QuadPart;
+                        NTSTATUS sSt = IoCallDriver(targetDev, syncIrp);
+                        if (sSt == STATUS_PENDING) {
+                            KeWaitForSingleObject(&syncEv, Executive, KernelMode, FALSE, NULL);
+                        } else if (!NT_SUCCESS(sSt)) {
+                            slots[b].IoStatus.Status = sSt;
+                        }
+                        slots[b].CompleteTick = KeQueryPerformanceCounter(NULL).QuadPart;
+                        slots[b].Dispatched = TRUE;
+                        continue;
+                    }
+
+                    PIRP irp = IoAllocateIrp(targetDev->StackSize, FALSE);
+                    if (irp == NULL) {
+                        copySuccess = FALSE;
+                        break;
+                    }
+                    slots[b].Irp = irp;
+
+                    PMDL mdl = IoAllocateMdl(l2Buf, readLen, FALSE, FALSE, irp);
+                    if (mdl == NULL) {
+                        copySuccess = FALSE;
+                        break;
+                    }
+                    MmBuildMdlForNonPagedPool(mdl);
+                    slots[b].Mdl = mdl;
+
+                    irp->Flags = IRP_NOCACHE | IRP_READ_OPERATION;
+                    irp->RequestorMode = KernelMode;
+                    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+                    irp->IoStatus.Information = 0;
+                    irp->Tail.Overlay.Thread = PsGetCurrentThread();
+                    irp->Tail.Overlay.OriginalFileObject = slotFo;
+                    irp->UserBuffer = l2Buf;
+                    irp->MdlAddress = mdl;
+
+                    PIO_STACK_LOCATION irpSp = IoGetNextIrpStackLocation(irp);
+                    irpSp->MajorFunction = IRP_MJ_READ;
+                    irpSp->FileObject = slotFo;
+                    irpSp->Parameters.Read.Length = readLen;
+                    irpSp->Parameters.Read.ByteOffset.QuadPart = (LONGLONG)l2_slot_index * BlockSize;
+
+                    IoSetCompletionRoutine(irp, NovacacheL2AsyncReadCompletion, &slots[b], TRUE, TRUE, TRUE);
+                    InterlockedIncrement(&batch.Remaining);
+                    slots[b].DispatchTick = KeQueryPerformanceCounter(NULL).QuadPart;
+                    slots[b].Dispatched = TRUE;
+                    (VOID)IoCallDriver(targetDev, irp);
+                }
+
+                if (InterlockedDecrement(&batch.Remaining) > 0) {
+                    KeWaitForSingleObject(&batch.DoneEvent, Executive, KernelMode, FALSE, NULL);
+                }
+                LARGE_INTEGER l2BatchPostTick = KeQueryPerformanceCounter(NULL);
+
+                LONGLONG minDeltaPerBackend[NOVACACHE_MAX_L2_BACKENDS];
+                LONGLONG postTickPerBackend[NOVACACHE_MAX_L2_BACKENDS];
+                RtlZeroMemory(minDeltaPerBackend, sizeof(minDeltaPerBackend));
+                RtlZeroMemory(postTickPerBackend, sizeof(postTickPerBackend));
+
+                for (ULONG b = 0; b < batchCount; b++) {
+                    if (slots[b].Mdl != NULL) {
+                        if (slots[b].Irp != NULL) {
+                            slots[b].Irp->MdlAddress = NULL;
+                        }
+                        IoFreeMdl(slots[b].Mdl);
+                        slots[b].Mdl = NULL;
+                    }
+                    if (slots[b].Irp != NULL) {
+                        IoFreeIrp(slots[b].Irp);
+                        slots[b].Irp = NULL;
+                    }
+
+                    if (slots[b].Dispatched) {
+                        if (NT_SUCCESS(slots[b].IoStatus.Status)) {
+                            ULONG32 bi = slots[b].BackendId;
+                            if (bi < NOVACACHE_MAX_L2_BACKENDS) {
+                                LONGLONG pre = (slots[b].DispatchTick > 0) ? slots[b].DispatchTick : l2BatchPreTick.QuadPart;
+                                LONGLONG post = (slots[b].CompleteTick > pre) ? slots[b].CompleteTick : l2BatchPostTick.QuadPart;
+                                LONGLONG delta = post - pre;
+                                if (delta > 0 && (minDeltaPerBackend[bi] == 0 || delta < minDeltaPerBackend[bi])) {
+                                    minDeltaPerBackend[bi] = delta;
+                                    postTickPerBackend[bi] = post;
+                                }
+                            }
+                        } else if (NovacacheIsL2DeviceError(slots[b].IoStatus.Status)) {
+                            failedBackendMask |= (1u << slots[b].BackendId);
+                        }
+                    }
+
+                    if (copySuccess && slots[b].Dispatched) {
+                        ULONG64 sliceOff = NovacacheBlockOffset(slots[b].ExactStart, BlockSize);
+                        ULONG32 s = slots[b].L2DirSlot;
+                        ULONG32 exactLen = (ULONG32)slots[b].CopyLen;
+                        BOOLEAN isComp = slots[b].IsCompressed;
+                        ULONG32 compLen = slots[b].CompLen;
+                        PVOID decompBuf = NULL;
+                        BOOLEAN decompFromLookaside = FALSE;
+                        __try {
+                            ULONG64 minNeeded = isComp ? compLen : (sliceOff + slots[b].CopyLen);
+                            if (!NT_SUCCESS(slots[b].IoStatus.Status) || slots[b].IoStatus.Information < minNeeded) {
+                                copySuccess = FALSE;
+                            } else {
+                                PVOID srcPayload = slots[b].Buffer;
+                                ULONG32 payloadLen = (ULONG32)((slots[b].IoStatus.Information < BlockSize) ? slots[b].IoStatus.Information : BlockSize);
+                                if (isComp) {
+                                    decompFromLookaside = (BlockSize == 65536 && gL2LookasideInitialized);
+                                    decompBuf = decompFromLookaside
+                                        ? ExAllocateFromNPagedLookasideList(&gL2ReadLookaside)
+                                        : ExAllocatePool2(POOL_FLAG_NON_PAGED, BlockSize, NOVACACHE_TAG);
+                                    ULONG32 outSize = 0;
+                                    if (decompBuf == NULL ||
+                                        !NT_SUCCESS(NovacacheLz4DecompressBlock((const UCHAR *)slots[b].Buffer, compLen, (UCHAR *)decompBuf, BlockSize, &outSize)) ||
+                                        outSize < sliceOff + slots[b].CopyLen) {
+                                        copySuccess = FALSE;
+                                    } else {
+                                        srcPayload = decompBuf;
+                                        payloadLen = outSize;
+                                    }
+                                }
+                                if (copySuccess) {
+                                    RtlCopyMemory((PUCHAR)UserBuffer + slots[b].ChunkStartInRead, (PUCHAR)srcPayload + sliceOff, (SIZE_T)slots[b].CopyLen);
+                                    KeMemoryBarrier();
+                                    volatile ULONG64 seqAfter = l2Dir[s].SequenceNum;
+                                    if (slots[b].SeqBefore != seqAfter || !CACHE_DIR_IS_VALID(l2Dir[s].Valid) || l2Dir[s].VolumeId != VolumeId || l2Dir[s].FileObject != fileObject ||
+                                        l2Dir[s].Offset > slots[b].ExactStart || (l2Dir[s].Offset + l2Dir[s].Length) < (slots[b].ExactStart + exactLen)) {
+                                        copySuccess = FALSE;
+                                    } else {
+                                        bytesCopied += exactLen;
+                                        ULONG32 entryLen = l2Dir[s].Length;
+                                        if (CACHE_DIR_GET_FREQ(l2Dir[s].Valid) == 0 && l2Dir[s].Offset == slots[b].ChunkOffset && entryLen > 0 && entryLen <= payloadLen) {
+                                            NovacacheWriteToSharedRing(VolumeId, slots[b].ChunkOffset, entryLen, l2HitFlags, 0, 0, fileObject, StreamEpoch, srcPayload);
+                                        }
+                                    }
+                                }
+                            }
+                        } __except (EXCEPTION_EXECUTE_HANDLER) {
+                            copySuccess = FALSE;
+                        }
+                        if (decompBuf != NULL) {
+                            if (decompFromLookaside) ExFreeToNPagedLookasideList(&gL2ReadLookaside, decompBuf);
+                            else ExFreePoolWithTag(decompBuf, NOVACACHE_TAG);
+                        }
+                    }
+
+                    if (slots[b].Buffer != NULL) {
+                        if (slots[b].FromLookaside) ExFreeToNPagedLookasideList(&gL2ReadLookaside, slots[b].Buffer);
+                        else ExFreePoolWithTag(slots[b].Buffer, NOVACACHE_TAG);
+                        slots[b].Buffer = NULL;
+                    }
+                    if (slots[b].L2Fo != NULL) {
+                        ReleaseL2BackendReference(slots[b].BackendId);
+                        slots[b].L2Fo = NULL;
+                    }
+                }
+
+                for (ULONG32 bi = 0; bi < NOVACACHE_MAX_L2_BACKENDS; bi++) {
+                    if (minDeltaPerBackend[bi] > 0) {
+                        NovacacheRecordL2ReadLatency(bi, postTickPerBackend[bi] - minDeltaPerBackend[bi], postTickPerBackend[bi]);
+                    }
+                }
+
+                if (slotsFromLookaside) {
+                    ExFreeToNPagedLookasideList(&gL2AsyncSlotsLookaside, slots);
+                } else {
+                    ExFreePoolWithTag(slots, NOVACACHE_TAG);
+                }
+            }
+        }
+
+        if (failedBackendMask != 0) {
+            for (ULONG32 bi = 0; bi < NOVACACHE_MAX_L2_BACKENDS; bi++) {
+                if ((failedBackendMask & (1u << bi)) != 0) {
+                    InterlockedAnd(&gL2Backends[bi].RefAndState, 0x7FFFFFFF);
+                    InterlockedExchange(&gL2Backends[bi].DetachedByDriver, 1);
+                    KdPrint(("Novacache: L2 backend %lu device error during read — isolated backend\n", bi));
+                }
+            }
+        }
+    }
+
+    *OutBytesCopied = bytesCopied;
+    *OutDidL2Io = didL2Io;
+    return (copySuccess && bytesCopied == Length);
+}
+
+static VOID
+NovacachePagingL2WorkerThread(
+    _In_ PVOID Context
+    )
+{
+    UNREFERENCED_PARAMETER(Context);
+
+    for (;;) {
+        KeWaitForSingleObject(&gPagingL2Sem, Executive, KernelMode, FALSE, NULL);
+
+        KIRQL oldIrql;
+        PLIST_ENTRY entry = NULL;
+        KeAcquireSpinLock(&gPagingL2QueueLock, &oldIrql);
+        if (!IsListEmpty(&gPagingL2Queue)) {
+            entry = RemoveHeadList(&gPagingL2Queue);
+        }
+        KeReleaseSpinLock(&gPagingL2QueueLock, oldIrql);
+
+        if (entry == NULL) {
+            if (ReadAcquire(&gPagingWorkersStop) != 0) {
+                break;
+            }
+            continue;
+        }
+
+        PNOVACACHE_PAGING_L2_WORK work = CONTAINING_RECORD(entry, NOVACACHE_PAGING_L2_WORK, ListEntry);
+        PFLT_CALLBACK_DATA data = work->Data;
+        BOOLEAN served = FALSE;
+
+        if (work->StreamCtx != NULL &&
+            ReadAcquire(&work->StreamCtx->StreamModified) == 0 &&
+            ReadAcquire(&work->StreamCtx->WholeFileActiveWrites) == 0 &&
+            !work->StreamCtx->DeleteOnClose &&
+            (ULONG32)ReadAcquire(&work->StreamCtx->StreamEpoch) == work->StreamEpochBefore &&
+            IsVolumeEnabled(work->VolumeId) &&
+            AcquireSharedMemReference()) {
+            PSHARED_MEM_HEADER hdr = gSharedMemHeader;
+            PCACHE_DIRECTORY_ENTRY dir = gCacheDirectory;
+            PCACHE_DIRECTORY_ENTRY l2Dir = gL2CacheDirectory;
+            PMDL mdl = data->Iopb->Parameters.Read.MdlAddress;
+
+            if (hdr != NULL && dir != NULL && hdr->BlockSize == work->BlockSize &&
+                mdl != NULL && mdl->Next == NULL && MmGetMdlByteCount(mdl) >= work->Length) {
+                PVOID userBuffer = MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
+                if (userBuffer != NULL) {
+                    ULONG32 bytesCopied = 0;
+                    BOOLEAN didL2Io = FALSE;
+                    BOOLEAN ok = NovacacheServeHitChunks(
+                        work->VolumeId,
+                        work->FileId,
+                        work->Offset,
+                        work->Length,
+                        work->StartChunk,
+                        work->NumChunks,
+                        work->BlockSize,
+                        work->ChunkSlots,
+                        userBuffer,
+                        TRUE,
+                        work->StreamEpochBefore,
+                        work->IoClass,
+                        &bytesCopied,
+                        &didL2Io
+                    );
+
+                    if (ok && bytesCopied == work->Length) {
+                        if (ReadAcquire(&gActiveFileFences) > 0 &&
+                            NovacacheIsFileFenced(work->VolumeId, work->FileId)) {
+                            ok = FALSE;
+                        }
+                        if (ok && (ReadAcquire(&work->StreamCtx->StreamModified) != 0 ||
+                                   ReadAcquire(&work->StreamCtx->WholeFileActiveWrites) != 0 ||
+                                   work->StreamCtx->DeleteOnClose ||
+                                   (ULONG32)ReadAcquire(&work->StreamCtx->StreamEpoch) != work->StreamEpochBefore)) {
+                            ok = FALSE;
+                        }
+                        if (ok) {
+                            for (ULONG32 i = 0; i < work->NumChunks; i++) {
+                                ULONG32 wb = work->ChunkWbs[i];
+                                if (ReadAcquire(&gInflightWriteCount[wb]) != 0 ||
+                                    (ULONG32)ReadAcquire(&gBlockWriteEpoch[wb]) != work->ChunkEpochs[i]) {
+                                    ok = FALSE;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (ok && bytesCopied == work->Length) {
+                        for (ULONG32 i = 0; i < work->NumChunks; i++) {
+                            ULONG32 sid = work->ChunkSlots[i];
+                            BOOLEAN isL2 = (sid & 0x80000000) != 0;
+                            ULONG32 s = sid & ~0x80000000;
+                            if (isL2) {
+                                if (l2Dir != NULL) NovacacheTouchDirEntry(&l2Dir[s]);
+                            } else {
+                                NovacacheTouchDirEntry(&dir[s]);
+                            }
+                        }
+                        PSHARED_MEM_TELEMETRY_TAIL tel = gTelemetryTail;
+                        if (tel != NULL) {
+                            LARGE_INTEGER hitPostTick = KeQueryPerformanceCounter(NULL);
+                            ULONG64 elapsed = ((LONGLONG)hitPostTick.QuadPart > (LONGLONG)work->PreOpTick)
+                                ? (ULONG64)((LONGLONG)hitPostTick.QuadPart - (LONGLONG)work->PreOpTick)
+                                : 0ULL;
+                            if (didL2Io) {
+                                if (gPerfMaxIrpTicks > 0 && elapsed > gPerfMaxIrpTicks) {
+                                    elapsed = gPerfMaxIrpTicks;
+                                }
+                                InterlockedIncrement64((volatile LONG64 *)&tel->L2HitIrps);
+                                InterlockedAdd64((volatile LONG64 *)&tel->L2HitBytes, (LONG64)bytesCopied);
+                                InterlockedAdd64((volatile LONG64 *)&tel->L2HitTicks, (LONG64)elapsed);
+                                InterlockedIncrement64((volatile LONG64 *)&tel->PagingL2HitIrps);
+                                InterlockedAdd64((volatile LONG64 *)&tel->PagingL2HitBytes, (LONG64)bytesCopied);
+                            } else {
+                                if (gPerfMaxL1Ticks > 0 && elapsed > gPerfMaxL1Ticks) {
+                                    elapsed = gPerfMaxL1Ticks;
+                                }
+                                InterlockedIncrement64((volatile LONG64 *)&tel->L1HitIrps);
+                                InterlockedAdd64((volatile LONG64 *)&tel->L1HitBytes, (LONG64)bytesCopied);
+                                InterlockedAdd64((volatile LONG64 *)&tel->L1HitTicks, (LONG64)elapsed);
+                                InterlockedIncrement64((volatile LONG64 *)&tel->PagingL1HitIrps);
+                                InterlockedAdd64((volatile LONG64 *)&tel->PagingL1HitBytes, (LONG64)bytesCopied);
+                            }
+                        }
+                        InterlockedAdd64(&hdr->CachedHits, work->NumChunks);
+                        data->IoStatus.Status = STATUS_SUCCESS;
+                        data->IoStatus.Information = work->Length;
+                        served = TRUE;
+                    }
+                }
+            }
+
+            if (!served) {
+                NovacacheNoteExternalDiskIo();
+                PSHARED_MEM_TELEMETRY_TAIL tel = gTelemetryTail;
+                if (tel != NULL) {
+                    InterlockedIncrement64((volatile LONG64 *)&tel->PagingBypassIrps);
+                }
+            }
+            ReleaseSharedMemReference();
+        } else {
+            if (AcquireSharedMemReference()) {
+                NovacacheNoteExternalDiskIo();
+                PSHARED_MEM_TELEMETRY_TAIL tel = gTelemetryTail;
+                if (tel != NULL) {
+                    InterlockedIncrement64((volatile LONG64 *)&tel->PagingBypassIrps);
+                }
+                ReleaseSharedMemReference();
+            }
+        }
+
+        if (work->StreamCtx != NULL) {
+            FltReleaseContext(work->StreamCtx);
+            work->StreamCtx = NULL;
+        }
+        if (gPagingL2WorkLookasideInitialized) {
+            ExFreeToNPagedLookasideList(&gPagingL2WorkLookaside, work);
+        } else {
+            ExFreePoolWithTag(work, NOVACACHE_TAG);
+        }
+        InterlockedDecrement(&gPagingL2Queued);
+
+        FltCompletePendedPreOperation(
+            data,
+            served ? FLT_PREOP_COMPLETE : FLT_PREOP_SUCCESS_NO_CALLBACK,
+            NULL
+        );
+    }
+
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static VOID
+NovacachePagingWarmWorkerThread(
+    _In_ PVOID Context
+    )
+{
+    UNREFERENCED_PARAMETER(Context);
+    ULONG pendingSignals = 0;
+
+    for (;;) {
+        KeWaitForSingleObject(&gPagingWarmSem, Executive, KernelMode, FALSE, NULL);
+
+        KIRQL oldIrql;
+        PLIST_ENTRY entry = NULL;
+        KeAcquireSpinLock(&gPagingWarmQueueLock, &oldIrql);
+        if (!IsListEmpty(&gPagingWarmQueue)) {
+            entry = RemoveHeadList(&gPagingWarmQueue);
+        }
+        KeReleaseSpinLock(&gPagingWarmQueueLock, oldIrql);
+
+        if (entry == NULL) {
+            if (pendingSignals > 0 && AcquireSharedMemReference()) {
+                if (gSharedMemEvent != NULL) {
+                    KeSetEvent(gSharedMemEvent, 0, FALSE);
+                }
+                ReleaseSharedMemReference();
+                pendingSignals = 0;
+            }
+            if (ReadAcquire(&gPagingWorkersStop) != 0) {
+                break;
+            }
+            continue;
+        }
+
+        PNOVACACHE_PAGING_WARM_CHUNK item = CONTAINING_RECORD(entry, NOVACACHE_PAGING_WARM_CHUNK, ListEntry);
+
+        if (AcquireSharedMemReference()) {
+            PSHARED_MEM_HEADER hdr = gSharedMemHeader;
+            PSHARED_MEM_TELEMETRY_TAIL tel = gTelemetryTail;
+
+            if (item->RecordMissTelemetry && tel != NULL &&
+                item->PreOpTick > 0 && (LONGLONG)item->PostOpTick > (LONGLONG)item->PreOpTick) {
+                ULONG64 elapsed = (ULONG64)((LONGLONG)item->PostOpTick - (LONGLONG)item->PreOpTick);
+                ULONG64 clamped = (gPerfMaxIrpTicks > 0 && elapsed > gPerfMaxIrpTicks) ? gPerfMaxIrpTicks : elapsed;
+                ULONG64 irpLen = (ULONG64)item->TotalIrpLen;
+                InterlockedIncrement64((volatile LONG64 *)&tel->MissIrps);
+                InterlockedAdd64((volatile LONG64 *)&tel->MissBytes, (LONG64)irpLen);
+                InterlockedAdd64((volatile LONG64 *)&tel->MissTicks, (LONG64)clamped);
+                BOOLEAN isPhys = FALSE;
+                if (gPerfMinPhysTicks > 0 && clamped >= gPerfMinPhysTicks) {
+                    if (gPerfFreq == 0 || gPerfFreq > 4000000000ULL || clamped >= (gPerfFreq / 100ULL)) {
+                        isPhys = TRUE;
+                    } else if ((clamped * 2500000000ULL) >= (irpLen * gPerfFreq)) {
+                        isPhys = TRUE;
+                    }
+                }
+                if (isPhys) {
+                    InterlockedIncrement64((volatile LONG64 *)&tel->PhysMissIrps);
+                    InterlockedAdd64((volatile LONG64 *)&tel->PhysMissBytes, (LONG64)irpLen);
+                    InterlockedAdd64((volatile LONG64 *)&tel->PhysMissTicks, (LONG64)clamped);
+                    if (irpLen >= 131072u) {
+                        InterlockedAdd64((volatile LONG64 *)&tel->LargePhysMissBytes, (LONG64)irpLen);
+                        InterlockedAdd64((volatile LONG64 *)&tel->LargePhysMissTicks, (LONG64)clamped);
+                    }
+                }
+            }
+
+            if (hdr != NULL && hdr->BlockSize > 0 && item->DataBuf != NULL && item->CopyLen > 0 &&
+                item->StreamCtx != NULL &&
+                ReadAcquire(&item->StreamCtx->StreamModified) == 0 &&
+                ReadAcquire(&item->StreamCtx->WholeFileActiveWrites) == 0 &&
+                !item->StreamCtx->DeleteOnClose &&
+                (ULONG32)ReadAcquire(&item->StreamCtx->StreamEpoch) == item->StreamEpochBefore &&
+                IsVolumeEnabled(item->VolumeId) &&
+                !(ReadAcquire(&gActiveFileFences) > 0 && NovacacheIsFileFenced(item->VolumeId, item->FileId))) {
+                ULONG64 ringUsed = hdr->Head - hdr->Tail;
+                ULONG32 ringCap = hdr->RingCapacity;
+                ULONG32 reservedCrit = (ringCap >= 256) ? (ringCap / 4) : 64;
+                if (reservedCrit > 512) reservedCrit = 512;
+
+                if (ringCap > reservedCrit + 64 && ringUsed + 1 + reservedCrit < (ULONG64)ringCap) {
+                    BOOLEAN isCached = FALSE;
+                    PCACHE_DIRECTORY_ENTRY dir = gCacheDirectory;
+                    ULONG32 capacity = hdr->Capacity;
+                    if (dir != NULL && capacity > 0) {
+                        ULONG32 numBuckets = capacity / 4;
+                        if (numBuckets > 0) {
+                            ULONG64 chunkIdx = NovacacheBlockIdx(item->ExactOffset, hdr->BlockSize);
+                            ULONG32 bucket = NovacacheHashBucket(item->VolumeId, item->FileId, chunkIdx, numBuckets);
+                            ULONG32 l1Base = bucket * 4;
+                            for (ULONG w = 0; w < 4; w++) {
+                                ULONG32 s = l1Base + w;
+                                if (s < capacity && CACHE_DIR_IS_VALID(dir[s].Valid) &&
+                                    dir[s].VolumeId == item->VolumeId &&
+                                    dir[s].FileObject == (PVOID)item->FileId &&
+                                    dir[s].Offset <= item->ExactOffset &&
+                                    (dir[s].Offset + dir[s].Length) >= (item->ExactOffset + item->CopyLen)) {
+                                    isCached = TRUE;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (!isCached) {
+                        ULONG32 ringFlags = ((ULONG32)item->IoClass << SHARED_MEM_IO_CLASS_SHIFT) & SHARED_MEM_IO_CLASS_MASK;
+                        if (NovacacheWriteToSharedRingEx(
+                                item->VolumeId,
+                                item->ExactOffset,
+                                item->CopyLen,
+                                ringFlags,
+                                item->PreOpTick,
+                                item->PostOpTick,
+                                (PVOID)item->FileId,
+                                item->StreamEpochBefore,
+                                item->DataBuf,
+                                TRUE,
+                                item->WriteBucket,
+                                item->ExpectedBlockEpoch,
+                                item->StreamCtx,
+                                FALSE,
+                                NULL)) {
+                            InterlockedIncrement64(&hdr->CachedReadsTotal);
+                            if (tel != NULL) {
+                                InterlockedIncrement64((volatile LONG64 *)&tel->PagingWarmChunks);
+                            }
+                            pendingSignals++;
+                        }
+                    }
+                }
+            }
+
+            if (pendingSignals > 0 && (pendingSignals >= 8 || ReadAcquire(&gPagingWarmQueuedChunks) <= 1)) {
+                if (gSharedMemEvent != NULL) {
+                    KeSetEvent(gSharedMemEvent, 0, FALSE);
+                }
+                pendingSignals = 0;
+            }
+            ReleaseSharedMemReference();
+        }
+
+        if (item->DataBuf != NULL) {
+            if (item->FromLookaside) {
+                ExFreeToNPagedLookasideList(&gL2ReadLookaside, item->DataBuf);
+            } else {
+                ExFreePoolWithTag(item->DataBuf, NOVACACHE_TAG);
+            }
+            item->DataBuf = NULL;
+        }
+        if (item->StreamCtx != NULL) {
+            FltReleaseContext(item->StreamCtx);
+            item->StreamCtx = NULL;
+        }
+        if (gPagingWarmLookasideInitialized) {
+            ExFreeToNPagedLookasideList(&gPagingWarmLookaside, item);
+        } else {
+            ExFreePoolWithTag(item, NOVACACHE_TAG);
+        }
+        InterlockedDecrement(&gPagingWarmQueuedChunks);
+    }
+
+    PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 FLT_PREOP_CALLBACK_STATUS
@@ -2084,17 +3284,8 @@ NovacachePreOperationReadWrite(
             return FLT_PREOP_SUCCESS_NO_CALLBACK;
         }
 
-        if (FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO)) {
-            InterlockedIncrement64(&ctx->ReadOps);
-            FltReleaseContext(ctx);
-            return FLT_PREOP_SUCCESS_NO_CALLBACK;
-        }
-
-        if (Data->Iopb->Parameters.Read.ByteOffset.QuadPart < 0) {
-            InterlockedIncrement64(&ctx->ReadOps);
-            FltReleaseContext(ctx);
-            return FLT_PREOP_SUCCESS_NO_CALLBACK;
-        }
+        BOOLEAN isPagingIo = FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO);
+        BOOLEAN isNestedOuterRead = FALSE;
 
         if (!IsVolumeEnabled(volId)) {
             InterlockedIncrement64(&ctx->ReadOps);
@@ -2102,24 +3293,111 @@ NovacachePreOperationReadWrite(
             return FLT_PREOP_SUCCESS_NO_CALLBACK;
         }
 
+        if (isPagingIo && AcquireSharedMemReference()) {
+            PSHARED_MEM_TELEMETRY_TAIL tel = gTelemetryTail;
+            if (tel != NULL) {
+                InterlockedIncrement64((volatile LONG64 *)&tel->PagingReadIrps);
+                InterlockedAdd64((volatile LONG64 *)&tel->PagingReadBytes, (LONG64)Data->Iopb->Parameters.Read.Length);
+            }
+            ReleaseSharedMemReference();
+        }
+
+        if (Data->Iopb->Parameters.Read.ByteOffset.QuadPart < 0) {
+            if (isPagingIo && AcquireSharedMemReference()) {
+                NovacacheNoteExternalDiskIo();
+                PSHARED_MEM_TELEMETRY_TAIL tel = gTelemetryTail;
+                if (tel != NULL) {
+                    InterlockedIncrement64((volatile LONG64 *)&tel->PagingBypassIrps);
+                }
+                ReleaseSharedMemReference();
+            }
+            InterlockedIncrement64(&ctx->ReadOps);
+            FltReleaseContext(ctx);
+            return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        }
+
+        ULONG64 offset = (ULONG64)Data->Iopb->Parameters.Read.ByteOffset.QuadPart;
+        ULONG length = Data->Iopb->Parameters.Read.Length;
+
+        if (isPagingIo) {
+            PMDL pMdl = Data->Iopb->Parameters.Read.MdlAddress;
+            PIRP topLevel = IoGetTopLevelIrp();
+            BOOLEAN validPaging =
+                FLT_IS_IRP_OPERATION(Data) &&
+                KeGetCurrentIrql() <= APC_LEVEL &&
+                length > 0 &&
+                pMdl != NULL &&
+                pMdl->Next == NULL &&
+                MmGetMdlByteCount(pMdl) >= length &&
+                !FsRtlIsPagingFile(FltObjects->FileObject) &&
+                topLevel != (PIRP)FSRTL_MOD_WRITE_TOP_LEVEL_IRP;
+
+            if (!validPaging) {
+                if (AcquireSharedMemReference()) {
+                    NovacacheNoteExternalDiskIo();
+                    PSHARED_MEM_TELEMETRY_TAIL tel = gTelemetryTail;
+                    if (tel != NULL) {
+                        InterlockedIncrement64((volatile LONG64 *)&tel->PagingBypassIrps);
+                    }
+                    ReleaseSharedMemReference();
+                }
+                InterlockedIncrement64(&ctx->ReadOps);
+                FltReleaseContext(ctx);
+                return FLT_PREOP_SUCCESS_NO_CALLBACK;
+            }
+
+            isNestedOuterRead =
+                (topLevel == (PIRP)FSRTL_FAST_IO_TOP_LEVEL_IRP) ||
+                ((ULONG_PTR)topLevel > FSRTL_MAX_TOP_LEVEL_IRP_FLAG);
+        }
+
         PNOVACACHE_STREAM_CONTEXT cachedSc = NULL;
         if (!NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject, (PFLT_CONTEXT *)&cachedSc))) {
             cachedSc = NULL;
         }
 
+        if (isPagingIo) {
+            if (cachedSc == NULL ||
+                cachedSc->CacheableChecked == 0 ||
+                cachedSc->FileId == 0 ||
+                cachedSc->DeleteOnClose ||
+                ReadAcquire(&cachedSc->StreamModified) != 0 ||
+                ReadAcquire(&cachedSc->WholeFileActiveWrites) != 0 ||
+                ReadAcquire(&cachedSc->EofValid) == 0 ||
+                offset >= (ULONG64)ReadAcquire64(&cachedSc->CachedEof)) {
+                if (AcquireSharedMemReference()) {
+                    NovacacheNoteExternalDiskIo();
+                    PSHARED_MEM_TELEMETRY_TAIL tel = gTelemetryTail;
+                    if (tel != NULL) {
+                        InterlockedIncrement64((volatile LONG64 *)&tel->PagingBypassIrps);
+                    }
+                    ReleaseSharedMemReference();
+                }
+                if (cachedSc != NULL) FltReleaseContext(cachedSc);
+                InterlockedIncrement64(&ctx->ReadOps);
+                FltReleaseContext(ctx);
+                return FLT_PREOP_SUCCESS_NO_CALLBACK;
+            }
+        }
+
         if (!NovacacheIsCacheableFileObjectFast(FltObjects, cachedSc)) {
+            if (AcquireSharedMemReference()) {
+                NovacacheNoteExternalDiskIo();
+                if (isPagingIo && gTelemetryTail != NULL) {
+                    InterlockedIncrement64((volatile LONG64 *)&gTelemetryTail->PagingBypassIrps);
+                }
+                ReleaseSharedMemReference();
+            }
             if (cachedSc != NULL) FltReleaseContext(cachedSc);
             InterlockedIncrement64(&ctx->ReadOps);
             FltReleaseContext(ctx);
             return FLT_PREOP_SUCCESS_NO_CALLBACK;
         }
 
-        ULONG64 offset = Data->Iopb->Parameters.Read.ByteOffset.QuadPart;
-        ULONG length = Data->Iopb->Parameters.Read.Length;
-
         if (length > 0) {
-            // Lock user buffer if it's a user-mode address and we don't have MDL yet, so it is safe in PostOp
-            if (FLT_IS_IRP_OPERATION(Data)) {
+            // Lock user buffer if it's a user-mode address and we don't have MDL yet, so it is safe in PostOp.
+            // Never call FltLockUserBuffer on IRP_PAGING_IO (already validated single MDL above).
+            if (!isPagingIo && FLT_IS_IRP_OPERATION(Data)) {
                 if (Data->Iopb->Parameters.Read.MdlAddress == NULL) {
                     PVOID rawBuffer = Data->Iopb->Parameters.Read.ReadBuffer;
                     if (rawBuffer != NULL && (ULONG_PTR)rawBuffer < MmUserProbeAddress) {
@@ -2146,6 +3424,9 @@ NovacachePreOperationReadWrite(
             ULONG64 missFileId = 0;
             ULONG32 missStreamEpoch = 0;
             ULONG missOrigNumChunks = 0;
+            LONGLONG missCachedEof = 0;
+            BOOLEAN missEofValid = FALSE;
+            UCHAR missIoClass = IO_CLASS_NORMAL;
             BOOLEAN allowMissCallback = FALSE;
 
             if (AcquireSharedMemReference()) {
@@ -2172,18 +3453,30 @@ NovacachePreOperationReadWrite(
                             fileId = cachedSc->FileId;
                             eofValid = (ReadAcquire(&cachedSc->EofValid) != 0);
                             cachedEof = eofValid ? ReadAcquire64(&cachedSc->CachedEof) : 0;
-                        } else if (!NT_SUCCESS(NovacacheGetStreamInfo(FltObjects->Instance, FltObjects->FileObject, TRUE, &fileId, &cachedEof, &eofValid))) {
+                            missIoClass = cachedSc->IoClass;
+                        } else if (!isPagingIo && NT_SUCCESS(NovacacheGetStreamInfo(FltObjects->Instance, FltObjects->FileObject, TRUE, &fileId, &cachedEof, &eofValid))) {
+                            // fetched stream info
+                        } else {
+                            if (isPagingIo && gTelemetryTail != NULL) {
+                                InterlockedIncrement64((volatile LONG64 *)&gTelemetryTail->PagingBypassIrps);
+                            }
                             ReleaseSharedMemReference();
+                            if (cachedSc != NULL) FltReleaseContext(cachedSc);
                             FltReleaseContext(ctx);
                             return FLT_PREOP_SUCCESS_NO_CALLBACK;
                         }
                         fileObject = (PVOID)fileId;
                         missFileId = fileId;
+                        missCachedEof = cachedEof;
+                        missEofValid = eofValid;
 
                         if (cachedSc != NULL) {
                             LONG wfActive = ReadAcquire(&cachedSc->WholeFileActiveWrites);
                             missStreamEpoch = (ULONG32)ReadAcquire(&cachedSc->StreamEpoch);
-                            if (wfActive != 0) {
+                            if (wfActive != 0 || (isPagingIo && ReadAcquire(&cachedSc->StreamModified) != 0)) {
+                                if (isPagingIo && gTelemetryTail != NULL) {
+                                    InterlockedIncrement64((volatile LONG64 *)&gTelemetryTail->PagingBypassIrps);
+                                }
                                 ReleaseSharedMemReference();
                                 FltReleaseContext(cachedSc);
                                 FltReleaseContext(ctx);
@@ -2192,6 +3485,14 @@ NovacachePreOperationReadWrite(
                         }
 
                         if (!trackRead) {
+                            PSHARED_MEM_TELEMETRY_TAIL tel = gTelemetryTail;
+                            if (tel != NULL) {
+                                InterlockedIncrement64((volatile LONG64 *)&tel->OversizedReadIrps);
+                                InterlockedAdd64((volatile LONG64 *)&tel->OversizedReadBytes, (LONG64)length);
+                                if (isPagingIo) {
+                                    InterlockedIncrement64((volatile LONG64 *)&tel->PagingBypassIrps);
+                                }
+                            }
                             ReleaseSharedMemReference();
                             if (cachedSc != NULL) FltReleaseContext(cachedSc);
                             InterlockedIncrement64(&ctx->ReadOps);
@@ -2202,11 +3503,15 @@ NovacachePreOperationReadWrite(
                         if (numBuckets > 0) {
                             ULONG32 chunkSlots[NOVACACHE_MAX_TRACKED_CHUNKS];
                             BOOLEAN allChunksInL1OrL2 = TRUE;
+                            BOOLEAN needsL2DiskIo = FALSE;
                             ULONG64 curTail = (ULONG64)ReadAcquire64((volatile LONG64 *)&hdr->Tail);
                             for (ULONG i = 0; i < numChunks; i++) {
                                 ULONG32 wb = NovacacheHashBucket(volId, fileId, startChunk + i, NOVACACHE_WRITE_BUCKETS);
                                 chunkWbs[i] = wb;
                                 if (ReadAcquire(&gInflightWriteCount[wb]) != 0) {
+                                    if (isPagingIo && gTelemetryTail != NULL) {
+                                        InterlockedIncrement64((volatile LONG64 *)&gTelemetryTail->PagingBypassIrps);
+                                    }
                                     ReleaseSharedMemReference();
                                     if (cachedSc != NULL) FltReleaseContext(cachedSc);
                                     InterlockedIncrement64(&ctx->ReadOps);
@@ -2230,6 +3535,9 @@ NovacachePreOperationReadWrite(
                                 for (ULONG32 bi = 0; bi < NOVACACHE_MAX_L2_BACKENDS; bi++) {
                                     LONG st = ReadAcquire(&gL2Backends[bi].RefAndState);
                                     if ((st & 0x80000000) == 0) {
+                                        continue;
+                                    }
+                                    if (isPagingIo && gL2Backends[bi].VolumeId == volId) {
                                         continue;
                                     }
                                     ULONG32 inflight = (ULONG32)(st & 0x7FFFFFFF);
@@ -2300,6 +3608,9 @@ NovacachePreOperationReadWrite(
                                                     l2Dir[s].Offset <= exactStart && (l2Dir[s].Offset + l2Dir[s].Length) >= (exactStart + exactLen)) {
                                                     l2HitWay = (LONG)j;
                                                     chunkSlots[i] = 0x80000000 | s;
+                                                    if (!CACHE_DIR_IS_SAME_BYTE(v)) {
+                                                        needsL2DiskIo = TRUE;
+                                                    }
                                                     break;
                                                 }
                                             }
@@ -2319,7 +3630,10 @@ NovacachePreOperationReadWrite(
                                 // Fast path: skip FltQueryInformationFile when cached EOF covers this read
                                 BOOLEAN safeToComplete = TRUE;
                                 if (!eofValid || (LONGLONG)(offset + length) > cachedEof) {
-                                    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                                    if (isPagingIo) {
+                                        // Never query EOF or serve EOF-straddling pages from cache on paging I/O.
+                                        safeToComplete = FALSE;
+                                    } else if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
                                         FILE_STANDARD_INFORMATION stdInfo;
                                         NTSTATUS qStatus = FltQueryInformationFile(
                                             FltObjects->Instance,
@@ -2365,493 +3679,85 @@ NovacachePreOperationReadWrite(
                                     allChunksInL1OrL2 = FALSE;
                                 }
                             }
-                            
+
+                            if (allChunksInL1OrL2 && isPagingIo && needsL2DiskIo) {
+                                if (gPagingL2ThreadCount > 0 && gPagingL2WorkLookasideInitialized && cachedSc != NULL) {
+                                    LONG q = InterlockedIncrement(&gPagingL2Queued);
+                                    if (q <= NOVACACHE_PAGING_L2_MAX_QUEUE) {
+                                        PNOVACACHE_PAGING_L2_WORK work = (PNOVACACHE_PAGING_L2_WORK)ExAllocateFromNPagedLookasideList(&gPagingL2WorkLookaside);
+                                        if (work != NULL) {
+                                            work->Data = Data;
+                                            work->StreamCtx = cachedSc;
+                                            cachedSc = NULL; // ownership transferred to worker
+                                            work->PreOpTick = (ULONG64)preOpTick.QuadPart;
+                                            work->FileId = fileId;
+                                            work->Offset = offset;
+                                            work->StartChunk = startChunk;
+                                            work->VolumeId = volId;
+                                            work->Length = length;
+                                            work->NumChunks = numChunks;
+                                            work->BlockSize = blockSizeHdr;
+                                            work->StreamEpochBefore = missStreamEpoch;
+                                            work->IoClass = missIoClass;
+                                            RtlCopyMemory(work->ChunkSlots, chunkSlots, numChunks * sizeof(ULONG32));
+                                            RtlCopyMemory(work->ChunkWbs, chunkWbs, numChunks * sizeof(ULONG32));
+                                            RtlCopyMemory(work->ChunkEpochs, chunkEpochs, numChunks * sizeof(ULONG32));
+
+                                            // CRITICAL: release shared-mem & instance refs BEFORE enqueueing so worker can complete immediately.
+                                            ReleaseSharedMemReference();
+                                            FltReleaseContext(ctx);
+
+                                            KIRQL oldIrql;
+                                            KeAcquireSpinLock(&gPagingL2QueueLock, &oldIrql);
+                                            InsertTailList(&gPagingL2Queue, &work->ListEntry);
+                                            KeReleaseSpinLock(&gPagingL2QueueLock, oldIrql);
+                                            KeReleaseSemaphore(&gPagingL2Sem, IO_NO_INCREMENT, 1, FALSE);
+                                            return FLT_PREOP_PENDING;
+                                        }
+                                    }
+                                    InterlockedDecrement(&gPagingL2Queued);
+                                }
+                                // Queue full / OOM fallback: pass through to NTFS without blocking.
+                                allChunksInL1OrL2 = FALSE;
+                                allowMissCallback = FALSE;
+                            }
+
                             if (allChunksInL1OrL2) {
                                 PVOID userBuffer = NULL;
                                 if (FLT_IS_IRP_OPERATION(Data)) {
                                     if (Data->Iopb->Parameters.Read.MdlAddress != NULL) {
                                         userBuffer = MmGetSystemAddressForMdlSafe(Data->Iopb->Parameters.Read.MdlAddress, NormalPagePriority | MdlMappingNoExecute);
-                                    } else {
+                                    } else if (!isPagingIo) {
                                         PVOID rawBuffer = Data->Iopb->Parameters.Read.ReadBuffer;
                                         if (rawBuffer != NULL && (ULONG_PTR)rawBuffer >= MmUserProbeAddress) {
                                             userBuffer = rawBuffer;
                                         }
                                     }
-                                } else {
+                                } else if (!isPagingIo) {
                                     userBuffer = Data->Iopb->Parameters.Read.ReadBuffer;
                                 }
-                                
+
                                 if (userBuffer != NULL) {
-                                    BOOLEAN copySuccess = TRUE;
-                                    ULONG bytesCopied = 0;
-                                    ULONG numL2Chunks = 0;
-                                    ULONG32 blockSize = CACHE_BLOCK_SIZE;
+                                    ULONG32 bytesCopied = 0;
+                                    BOOLEAN didL2Io = FALSE;
+                                    BOOLEAN allowL2Io = (!isPagingIo && KeGetCurrentIrql() == PASSIVE_LEVEL);
+                                    BOOLEAN copySuccess = NovacacheServeHitChunks(
+                                        volId,
+                                        fileId,
+                                        offset,
+                                        length,
+                                        startChunk,
+                                        numChunks,
+                                        CACHE_BLOCK_SIZE,
+                                        chunkSlots,
+                                        userBuffer,
+                                        allowL2Io,
+                                        missStreamEpoch,
+                                        missIoClass,
+                                        &bytesCopied,
+                                        &didL2Io
+                                    );
 
-                                    for (ULONG i = 0; i < numChunks; i++) {
-                                        if ((chunkSlots[i] & 0x80000000) != 0) {
-                                            numL2Chunks++;
-                                        }
-                                    }
-
-                                    // Phase 1: Copy all L1 RAM hits immediately (zero I/O)
-                                    for (ULONG i = 0; i < numChunks; i++) {
-                                        ULONG32 slotId = chunkSlots[i];
-                                        if ((slotId & 0x80000000) != 0) {
-                                            continue;
-                                        }
-                                        ULONG64 chunkOffset = (startChunk + i) * blockSize;
-                                        ULONG32 slot = slotId;
-                                        volatile ULONG64 seqBefore = dir[slot].SequenceNum;
-
-                                        ULONG64 chunkStartInRead = (chunkOffset > offset) ? (chunkOffset - offset) : 0;
-                                        ULONG64 chunkDataOffset = (offset > chunkOffset) ? (offset - chunkOffset) : 0;
-                                        ULONG64 copyLen = blockSize - chunkDataOffset;
-                                        if (chunkStartInRead + copyLen > length) {
-                                            copyLen = length - chunkStartInRead;
-                                        }
-
-                                        ULONG64 exactStart = offset + chunkStartInRead;
-                                        ULONG32 exactLen = (ULONG32)copyLen;
-                                        __try {
-                                            PUCHAR src = cacheData + ((ULONG64)slot * blockSize) + NovacacheBlockOffset(exactStart, blockSize);
-                                            RtlCopyMemory((PUCHAR)userBuffer + chunkStartInRead, src, (SIZE_T)copyLen);
-                                            KeMemoryBarrier();
-                                            volatile ULONG64 seqAfter = dir[slot].SequenceNum;
-                                            if (seqBefore != seqAfter || !CACHE_DIR_IS_VALID(dir[slot].Valid) || dir[slot].VolumeId != volId || dir[slot].FileObject != fileObject ||
-                                                dir[slot].Offset > exactStart || (dir[slot].Offset + dir[slot].Length) < (exactStart + exactLen)) {
-                                                copySuccess = FALSE;
-                                                break;
-                                            }
-                                            bytesCopied += (ULONG)copyLen;
-                                        } __except (EXCEPTION_EXECUTE_HANDLER) {
-                                            copySuccess = FALSE;
-                                            break;
-                                        }
-                                    }
-
-                                    // Phase 2: Serve L2 hits across heterogeneous backends (parallel async IRPs when numL2Chunks >= 2)
-                                    if (copySuccess && numL2Chunks > 0) {
-                                        ULONG32 failedBackendMask = 0;
-                                        if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
-                                            copySuccess = FALSE;
-                                        } else {
-                                            ULONG32 streamEpoch = (cachedSc != NULL) ? (ULONG32)ReadAcquire(&cachedSc->StreamEpoch) : 0;
-                                            UCHAR ioClass = (cachedSc != NULL) ? cachedSc->IoClass : IO_CLASS_NORMAL;
-                                            ULONG32 l2HitFlags = SHARED_MEM_FLAG_L2_HIT | (((ULONG32)ioClass << SHARED_MEM_IO_CLASS_SHIFT) & SHARED_MEM_IO_CLASS_MASK);
-
-                                            if (numL2Chunks == 1) {
-                                                for (ULONG i = 0; i < numChunks; i++) {
-                                                    ULONG32 slotId = chunkSlots[i];
-                                                    if ((slotId & 0x80000000) == 0) {
-                                                        continue;
-                                                    }
-                                                    ULONG64 chunkOffset = (startChunk + i) * blockSize;
-                                                    ULONG32 slot = slotId & ~0x80000000;
-                                                    volatile ULONG64 seqBefore = l2Dir[slot].SequenceNum;
-                                                    ULONG32 validSnap = l2Dir[slot].Valid;
-                                                    ULONG32 backendId = CACHE_DIR_GET_BACKEND(validSnap);
-                                                    PFILE_OBJECT l2Fo = NULL;
-                                                    if (!AcquireL2BackendReference(backendId, &l2Fo)) {
-                                                        copySuccess = FALSE;
-                                                        break;
-                                                    }
-                                                    PDEVICE_OBJECT targetDev = IoGetRelatedDeviceObject(l2Fo);
-                                                    BOOLEAN isComp = CACHE_DIR_IS_COMPRESSED(validSnap);
-                                                    ULONG32 compLen = CACHE_DIR_GET_COMP_LEN(validSnap);
-                                                    if (isComp && (compLen == 0 || compLen > blockSize)) {
-                                                        isComp = FALSE;
-                                                        compLen = 0;
-                                                    }
-                                                    ULONG32 readLen = isComp ? ((compLen + 4095) & ~4095) : blockSize;
-                                                    if (readLen > blockSize) readLen = blockSize;
-                                                    ULONG32 l2_slot_index = l2Dir[slot].SlotIndex;
-
-                                                    ULONG64 chunkStartInRead = (chunkOffset > offset) ? (chunkOffset - offset) : 0;
-                                                    ULONG64 chunkDataOffset = (offset > chunkOffset) ? (offset - chunkOffset) : 0;
-                                                    ULONG64 copyLen = blockSize - chunkDataOffset;
-                                                    if (chunkStartInRead + copyLen > length) {
-                                                        copyLen = length - chunkStartInRead;
-                                                    }
-                                                    ULONG64 exactStart = offset + chunkStartInRead;
-                                                    ULONG32 exactLen = (ULONG32)copyLen;
-
-                                                    BOOLEAN fromLookaside = (blockSize == 65536 && gL2LookasideInitialized);
-                                                    PVOID l2Buf = fromLookaside
-                                                        ? ExAllocateFromNPagedLookasideList(&gL2ReadLookaside)
-                                                        : ExAllocatePool2(POOL_FLAG_NON_PAGED, blockSize, NOVACACHE_TAG);
-                                                    if (l2Buf == NULL) {
-                                                        ReleaseL2BackendReference(backendId);
-                                                        copySuccess = FALSE;
-                                                        break;
-                                                    }
-
-                                                    LARGE_INTEGER blockOffset;
-                                                    blockOffset.QuadPart = (LONGLONG)l2_slot_index * blockSize;
-                                                    KEVENT readEvent;
-                                                    IO_STATUS_BLOCK ioStatus;
-                                                    KeInitializeEvent(&readEvent, NotificationEvent, FALSE);
-                                                    RtlZeroMemory(&ioStatus, sizeof(ioStatus));
-
-                                                    PIRP irp = IoBuildSynchronousFsdRequest(
-                                                        IRP_MJ_READ,
-                                                        targetDev,
-                                                        l2Buf,
-                                                        readLen,
-                                                        &blockOffset,
-                                                        &readEvent,
-                                                        &ioStatus
-                                                    );
-                                                    if (irp == NULL) {
-                                                        if (fromLookaside) ExFreeToNPagedLookasideList(&gL2ReadLookaside, l2Buf);
-                                                        else ExFreePoolWithTag(l2Buf, NOVACACHE_TAG);
-                                                        ReleaseL2BackendReference(backendId);
-                                                        copySuccess = FALSE;
-                                                        break;
-                                                    }
-
-                                                    irp->Flags |= IRP_NOCACHE;
-                                                    PIO_STACK_LOCATION irpSp = IoGetNextIrpStackLocation(irp);
-                                                    irpSp->FileObject = l2Fo;
-
-                                                    LARGE_INTEGER l2PreTick = KeQueryPerformanceCounter(NULL);
-                                                    NTSTATUS readStatus = IoCallDriver(targetDev, irp);
-                                                    if (readStatus == STATUS_PENDING) {
-                                                        KeWaitForSingleObject(&readEvent, Executive, KernelMode, FALSE, NULL);
-                                                        readStatus = ioStatus.Status;
-                                                    }
-                                                    LARGE_INTEGER l2PostTick = KeQueryPerformanceCounter(NULL);
-                                                    if (NT_SUCCESS(readStatus)) {
-                                                        NovacacheRecordL2ReadLatency(backendId, l2PreTick.QuadPart, l2PostTick.QuadPart);
-                                                    } else if (NovacacheIsL2DeviceError(readStatus)) {
-                                                        failedBackendMask |= (1u << backendId);
-                                                    }
-
-                                                    ULONG64 sliceOff = NovacacheBlockOffset(exactStart, blockSize);
-                                                    PVOID decompBuf = NULL;
-                                                    BOOLEAN decompFromLookaside = FALSE;
-                                                    __try {
-                                                        ULONG64 minNeeded = isComp ? compLen : (sliceOff + copyLen);
-                                                        if (!NT_SUCCESS(readStatus) || ioStatus.Information < minNeeded) {
-                                                            copySuccess = FALSE;
-                                                        } else {
-                                                            PVOID srcPayload = l2Buf;
-                                                            ULONG32 payloadLen = (ULONG32)((ioStatus.Information < blockSize) ? ioStatus.Information : blockSize);
-                                                            if (isComp) {
-                                                                decompFromLookaside = (blockSize == 65536 && gL2LookasideInitialized);
-                                                                decompBuf = decompFromLookaside
-                                                                    ? ExAllocateFromNPagedLookasideList(&gL2ReadLookaside)
-                                                                    : ExAllocatePool2(POOL_FLAG_NON_PAGED, blockSize, NOVACACHE_TAG);
-                                                                ULONG32 outSize = 0;
-                                                                if (decompBuf == NULL ||
-                                                                    !NT_SUCCESS(NovacacheLz4DecompressBlock((const UCHAR *)l2Buf, compLen, (UCHAR *)decompBuf, blockSize, &outSize)) ||
-                                                                    outSize < sliceOff + copyLen) {
-                                                                    copySuccess = FALSE;
-                                                                } else {
-                                                                    srcPayload = decompBuf;
-                                                                    payloadLen = outSize;
-                                                                }
-                                                            }
-                                                            if (copySuccess) {
-                                                                RtlCopyMemory((PUCHAR)userBuffer + chunkStartInRead, (PUCHAR)srcPayload + sliceOff, (SIZE_T)copyLen);
-                                                                KeMemoryBarrier();
-                                                                volatile ULONG64 seqAfter = l2Dir[slot].SequenceNum;
-                                                                if (seqBefore != seqAfter || !CACHE_DIR_IS_VALID(l2Dir[slot].Valid) || l2Dir[slot].VolumeId != volId || l2Dir[slot].FileObject != fileObject ||
-                                                                    l2Dir[slot].Offset > exactStart || (l2Dir[slot].Offset + l2Dir[slot].Length) < (exactStart + exactLen)) {
-                                                                    copySuccess = FALSE;
-                                                                } else {
-                                                                    bytesCopied += (ULONG)copyLen;
-                                                                    ULONG32 entryLen = l2Dir[slot].Length;
-                                                                    if (CACHE_DIR_GET_FREQ(l2Dir[slot].Valid) == 0 && l2Dir[slot].Offset == chunkOffset && entryLen > 0 && entryLen <= payloadLen) {
-                                                                        NovacacheWriteToSharedRing(volId, chunkOffset, entryLen, l2HitFlags, 0, 0, fileObject, streamEpoch, srcPayload);
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    } __except (EXCEPTION_EXECUTE_HANDLER) {
-                                                        copySuccess = FALSE;
-                                                    }
-
-                                                    if (decompBuf != NULL) {
-                                                        if (decompFromLookaside) ExFreeToNPagedLookasideList(&gL2ReadLookaside, decompBuf);
-                                                        else ExFreePoolWithTag(decompBuf, NOVACACHE_TAG);
-                                                    }
-                                                    if (fromLookaside) ExFreeToNPagedLookasideList(&gL2ReadLookaside, l2Buf);
-                                                    else ExFreePoolWithTag(l2Buf, NOVACACHE_TAG);
-                                                    ReleaseL2BackendReference(backendId);
-
-                                                    if (!copySuccess) {
-                                                        break;
-                                                    }
-                                                }
-                                            } else {
-                                                // Parallel async multi-chunk cross-device L2 read in batches of up to NOVACACHE_MAX_ASYNC_L2_BATCH
-                                                ULONG chunkIdx = 0;
-                                                while (copySuccess && chunkIdx < numChunks) {
-                                                    ULONG batchCount = 0;
-                                                    ULONG batchChunkIndices[NOVACACHE_MAX_ASYNC_L2_BATCH];
-                                                    while (chunkIdx < numChunks && batchCount < NOVACACHE_MAX_ASYNC_L2_BATCH) {
-                                                        if ((chunkSlots[chunkIdx] & 0x80000000) != 0) {
-                                                            batchChunkIndices[batchCount++] = chunkIdx;
-                                                        }
-                                                        chunkIdx++;
-                                                    }
-                                                    if (batchCount == 0) {
-                                                        break;
-                                                    }
-
-                                                    BOOLEAN slotsFromLookaside = (batchCount <= NOVACACHE_MAX_ASYNC_L2_BATCH && gL2AsyncSlotsLookasideInitialized);
-                                                    PNOVACACHE_L2_ASYNC_SLOT slots = slotsFromLookaside
-                                                        ? (PNOVACACHE_L2_ASYNC_SLOT)ExAllocateFromNPagedLookasideList(&gL2AsyncSlotsLookaside)
-                                                        : (PNOVACACHE_L2_ASYNC_SLOT)ExAllocatePool2(
-                                                            POOL_FLAG_NON_PAGED,
-                                                            (SIZE_T)batchCount * sizeof(NOVACACHE_L2_ASYNC_SLOT),
-                                                            NOVACACHE_TAG
-                                                        );
-                                                    if (slots == NULL) {
-                                                        copySuccess = FALSE;
-                                                        break;
-                                                    }
-                                                    RtlZeroMemory(slots, (SIZE_T)batchCount * sizeof(NOVACACHE_L2_ASYNC_SLOT));
-
-                                                    NOVACACHE_L2_ASYNC_BATCH batch;
-                                                    KeInitializeEvent(&batch.DoneEvent, NotificationEvent, FALSE);
-                                                    batch.Remaining = 1;
-                                                    LARGE_INTEGER l2BatchPreTick = KeQueryPerformanceCounter(NULL);
-
-                                                    for (ULONG b = 0; b < batchCount; b++) {
-                                                        ULONG ci = batchChunkIndices[b];
-                                                        ULONG32 s = chunkSlots[ci] & ~0x80000000;
-                                                        ULONG64 chunkOffset = (startChunk + ci) * blockSize;
-                                                        ULONG64 chunkStartInRead = (chunkOffset > offset) ? (chunkOffset - offset) : 0;
-                                                        ULONG64 chunkDataOffset = (offset > chunkOffset) ? (offset - chunkOffset) : 0;
-                                                        ULONG64 copyLen = blockSize - chunkDataOffset;
-                                                        if (chunkStartInRead + copyLen > length) {
-                                                            copyLen = length - chunkStartInRead;
-                                                        }
-
-                                                        slots[b].Batch = &batch;
-                                                        slots[b].L2DirSlot = s;
-                                                        slots[b].SeqBefore = l2Dir[s].SequenceNum;
-                                                        slots[b].ChunkOffset = chunkOffset;
-                                                        slots[b].ExactStart = offset + chunkStartInRead;
-                                                        slots[b].ChunkStartInRead = chunkStartInRead;
-                                                        slots[b].CopyLen = copyLen;
-                                                        ULONG32 validSnap = l2Dir[s].Valid;
-                                                        ULONG32 backendId = CACHE_DIR_GET_BACKEND(validSnap);
-                                                        PFILE_OBJECT slotFo = NULL;
-                                                        if (!AcquireL2BackendReference(backendId, &slotFo)) {
-                                                            copySuccess = FALSE;
-                                                            break;
-                                                        }
-                                                        slots[b].BackendId = backendId;
-                                                        slots[b].L2Fo = slotFo;
-                                                        PDEVICE_OBJECT targetDev = IoGetRelatedDeviceObject(slotFo);
-
-                                                        BOOLEAN isComp = CACHE_DIR_IS_COMPRESSED(validSnap);
-                                                        ULONG32 compLen = CACHE_DIR_GET_COMP_LEN(validSnap);
-                                                        if (isComp && (compLen == 0 || compLen > blockSize)) {
-                                                            isComp = FALSE;
-                                                            compLen = 0;
-                                                        }
-                                                        ULONG32 readLen = isComp ? ((compLen + 4095) & ~4095) : blockSize;
-                                                        if (readLen > blockSize) readLen = blockSize;
-                                                        slots[b].IsCompressed = isComp;
-                                                        slots[b].CompLen = compLen;
-                                                        slots[b].ReadLen = readLen;
-                                                        ULONG32 l2_slot_index = l2Dir[s].SlotIndex;
-
-                                                        BOOLEAN fromLookaside = (blockSize == 65536 && gL2LookasideInitialized);
-                                                        PVOID l2Buf = fromLookaside
-                                                            ? ExAllocateFromNPagedLookasideList(&gL2ReadLookaside)
-                                                            : ExAllocatePool2(POOL_FLAG_NON_PAGED, blockSize, NOVACACHE_TAG);
-                                                        if (l2Buf == NULL) {
-                                                            copySuccess = FALSE;
-                                                            break;
-                                                        }
-                                                        slots[b].Buffer = l2Buf;
-                                                        slots[b].FromLookaside = fromLookaside;
-
-                                                        if ((targetDev->Flags & DO_BUFFERED_IO) != 0) {
-                                                            LARGE_INTEGER blockOffset;
-                                                            blockOffset.QuadPart = (LONGLONG)l2_slot_index * blockSize;
-                                                            KEVENT syncEv;
-                                                            KeInitializeEvent(&syncEv, NotificationEvent, FALSE);
-                                                            RtlZeroMemory(&slots[b].IoStatus, sizeof(slots[b].IoStatus));
-                                                            PIRP syncIrp = IoBuildSynchronousFsdRequest(
-                                                                IRP_MJ_READ,
-                                                                targetDev,
-                                                                l2Buf,
-                                                                readLen,
-                                                                &blockOffset,
-                                                                &syncEv,
-                                                                &slots[b].IoStatus
-                                                            );
-                                                            if (syncIrp == NULL) {
-                                                                copySuccess = FALSE;
-                                                                break;
-                                                            }
-                                                            syncIrp->Flags |= IRP_NOCACHE;
-                                                            PIO_STACK_LOCATION sSp = IoGetNextIrpStackLocation(syncIrp);
-                                                            sSp->FileObject = slotFo;
-                                                            NTSTATUS sSt = IoCallDriver(targetDev, syncIrp);
-                                                            if (sSt == STATUS_PENDING) {
-                                                                KeWaitForSingleObject(&syncEv, Executive, KernelMode, FALSE, NULL);
-                                                            } else if (!NT_SUCCESS(sSt)) {
-                                                                slots[b].IoStatus.Status = sSt;
-                                                            }
-                                                            slots[b].Dispatched = TRUE;
-                                                            continue;
-                                                        }
-
-                                                        PIRP irp = IoAllocateIrp(targetDev->StackSize, FALSE);
-                                                        if (irp == NULL) {
-                                                            copySuccess = FALSE;
-                                                            break;
-                                                        }
-                                                        slots[b].Irp = irp;
-
-                                                        PMDL mdl = IoAllocateMdl(l2Buf, readLen, FALSE, FALSE, irp);
-                                                        if (mdl == NULL) {
-                                                            copySuccess = FALSE;
-                                                            break;
-                                                        }
-                                                        MmBuildMdlForNonPagedPool(mdl);
-                                                        slots[b].Mdl = mdl;
-
-                                                        irp->Flags = IRP_NOCACHE | IRP_READ_OPERATION;
-                                                        irp->RequestorMode = KernelMode;
-                                                        irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
-                                                        irp->IoStatus.Information = 0;
-                                                        irp->Tail.Overlay.Thread = PsGetCurrentThread();
-                                                        irp->Tail.Overlay.OriginalFileObject = slotFo;
-                                                        irp->UserBuffer = l2Buf;
-                                                        irp->MdlAddress = mdl;
-
-                                                        PIO_STACK_LOCATION irpSp = IoGetNextIrpStackLocation(irp);
-                                                        irpSp->MajorFunction = IRP_MJ_READ;
-                                                        irpSp->FileObject = slotFo;
-                                                        irpSp->Parameters.Read.Length = readLen;
-                                                        irpSp->Parameters.Read.ByteOffset.QuadPart = (LONGLONG)l2_slot_index * blockSize;
-
-                                                        IoSetCompletionRoutine(irp, NovacacheL2AsyncReadCompletion, &slots[b], TRUE, TRUE, TRUE);
-                                                        InterlockedIncrement(&batch.Remaining);
-                                                        slots[b].Dispatched = TRUE;
-                                                        (VOID)IoCallDriver(targetDev, irp);
-                                                    }
-
-                                                    if (InterlockedDecrement(&batch.Remaining) > 0) {
-                                                        KeWaitForSingleObject(&batch.DoneEvent, Executive, KernelMode, FALSE, NULL);
-                                                    }
-                                                    LARGE_INTEGER l2BatchPostTick = KeQueryPerformanceCounter(NULL);
-
-                                                    for (ULONG b = 0; b < batchCount; b++) {
-                                                        if (slots[b].Mdl != NULL) {
-                                                            if (slots[b].Irp != NULL) {
-                                                                slots[b].Irp->MdlAddress = NULL;
-                                                            }
-                                                            IoFreeMdl(slots[b].Mdl);
-                                                            slots[b].Mdl = NULL;
-                                                        }
-                                                        if (slots[b].Irp != NULL) {
-                                                            IoFreeIrp(slots[b].Irp);
-                                                            slots[b].Irp = NULL;
-                                                        }
-
-                                                        if (slots[b].Dispatched) {
-                                                            if (NT_SUCCESS(slots[b].IoStatus.Status)) {
-                                                                NovacacheRecordL2ReadLatency(slots[b].BackendId, l2BatchPreTick.QuadPart, l2BatchPostTick.QuadPart);
-                                                            } else if (NovacacheIsL2DeviceError(slots[b].IoStatus.Status)) {
-                                                                failedBackendMask |= (1u << slots[b].BackendId);
-                                                            }
-                                                        }
-
-                                                        if (copySuccess && slots[b].Dispatched) {
-                                                            ULONG64 sliceOff = NovacacheBlockOffset(slots[b].ExactStart, blockSize);
-                                                            ULONG32 s = slots[b].L2DirSlot;
-                                                            ULONG32 exactLen = (ULONG32)slots[b].CopyLen;
-                                                            BOOLEAN isComp = slots[b].IsCompressed;
-                                                            ULONG32 compLen = slots[b].CompLen;
-                                                            PVOID decompBuf = NULL;
-                                                            BOOLEAN decompFromLookaside = FALSE;
-                                                            __try {
-                                                                ULONG64 minNeeded = isComp ? compLen : (sliceOff + slots[b].CopyLen);
-                                                                if (!NT_SUCCESS(slots[b].IoStatus.Status) || slots[b].IoStatus.Information < minNeeded) {
-                                                                    copySuccess = FALSE;
-                                                                } else {
-                                                                    PVOID srcPayload = slots[b].Buffer;
-                                                                    ULONG32 payloadLen = (ULONG32)((slots[b].IoStatus.Information < blockSize) ? slots[b].IoStatus.Information : blockSize);
-                                                                    if (isComp) {
-                                                                        decompFromLookaside = (blockSize == 65536 && gL2LookasideInitialized);
-                                                                        decompBuf = decompFromLookaside
-                                                                            ? ExAllocateFromNPagedLookasideList(&gL2ReadLookaside)
-                                                                            : ExAllocatePool2(POOL_FLAG_NON_PAGED, blockSize, NOVACACHE_TAG);
-                                                                        ULONG32 outSize = 0;
-                                                                        if (decompBuf == NULL ||
-                                                                            !NT_SUCCESS(NovacacheLz4DecompressBlock((const UCHAR *)slots[b].Buffer, compLen, (UCHAR *)decompBuf, blockSize, &outSize)) ||
-                                                                            outSize < sliceOff + slots[b].CopyLen) {
-                                                                            copySuccess = FALSE;
-                                                                        } else {
-                                                                            srcPayload = decompBuf;
-                                                                            payloadLen = outSize;
-                                                                        }
-                                                                    }
-                                                                    if (copySuccess) {
-                                                                        RtlCopyMemory((PUCHAR)userBuffer + slots[b].ChunkStartInRead, (PUCHAR)srcPayload + sliceOff, (SIZE_T)slots[b].CopyLen);
-                                                                        KeMemoryBarrier();
-                                                                        volatile ULONG64 seqAfter = l2Dir[s].SequenceNum;
-                                                                        if (slots[b].SeqBefore != seqAfter || !CACHE_DIR_IS_VALID(l2Dir[s].Valid) || l2Dir[s].VolumeId != volId || l2Dir[s].FileObject != fileObject ||
-                                                                            l2Dir[s].Offset > slots[b].ExactStart || (l2Dir[s].Offset + l2Dir[s].Length) < (slots[b].ExactStart + exactLen)) {
-                                                                            copySuccess = FALSE;
-                                                                        } else {
-                                                                            bytesCopied += exactLen;
-                                                                            ULONG32 entryLen = l2Dir[s].Length;
-                                                                            if (CACHE_DIR_GET_FREQ(l2Dir[s].Valid) == 0 && l2Dir[s].Offset == slots[b].ChunkOffset && entryLen > 0 && entryLen <= payloadLen) {
-                                                                                NovacacheWriteToSharedRing(volId, slots[b].ChunkOffset, entryLen, l2HitFlags, 0, 0, fileObject, streamEpoch, srcPayload);
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                }
-                                                            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                                                                copySuccess = FALSE;
-                                                            }
-                                                            if (decompBuf != NULL) {
-                                                                if (decompFromLookaside) ExFreeToNPagedLookasideList(&gL2ReadLookaside, decompBuf);
-                                                                else ExFreePoolWithTag(decompBuf, NOVACACHE_TAG);
-                                                            }
-                                                        }
-
-                                                        if (slots[b].Buffer != NULL) {
-                                                            if (slots[b].FromLookaside) ExFreeToNPagedLookasideList(&gL2ReadLookaside, slots[b].Buffer);
-                                                            else ExFreePoolWithTag(slots[b].Buffer, NOVACACHE_TAG);
-                                                            slots[b].Buffer = NULL;
-                                                        }
-                                                        if (slots[b].L2Fo != NULL) {
-                                                            ReleaseL2BackendReference(slots[b].BackendId);
-                                                            slots[b].L2Fo = NULL;
-                                                        }
-                                                    }
-
-                                                    if (slotsFromLookaside) {
-                                                        ExFreeToNPagedLookasideList(&gL2AsyncSlotsLookaside, slots);
-                                                    } else {
-                                                        ExFreePoolWithTag(slots, NOVACACHE_TAG);
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        if (failedBackendMask != 0) {
-                                            // All backend refs are released above; atomically trip only the faulted backends.
-                                            for (ULONG32 bi = 0; bi < NOVACACHE_MAX_L2_BACKENDS; bi++) {
-                                                if ((failedBackendMask & (1u << bi)) != 0) {
-                                                    InterlockedAnd(&gL2Backends[bi].RefAndState, 0x7FFFFFFF);
-                                                    InterlockedExchange(&gL2Backends[bi].DetachedByDriver, 1);
-                                                    KdPrint(("Novacache: L2 backend %lu device error during read — isolated backend\n", bi));
-                                                }
-                                            }
-                                        }
-                                    }
-                                    
                                     if (copySuccess && bytesCopied == length) {
                                         if (ReadAcquire(&gActiveFileFences) > 0 &&
                                             NovacacheIsFileFenced(volId, fileId)) {
@@ -2859,7 +3765,8 @@ NovacachePreOperationReadWrite(
                                         }
                                         if (copySuccess && cachedSc != NULL) {
                                             if (ReadAcquire(&cachedSc->WholeFileActiveWrites) != 0 ||
-                                                (ULONG32)ReadAcquire(&cachedSc->StreamEpoch) != missStreamEpoch) {
+                                                (ULONG32)ReadAcquire(&cachedSc->StreamEpoch) != missStreamEpoch ||
+                                                (isPagingIo && (cachedSc->DeleteOnClose || ReadAcquire(&cachedSc->StreamModified) != 0))) {
                                                 copySuccess = FALSE;
                                             }
                                         }
@@ -2882,9 +3789,40 @@ NovacachePreOperationReadWrite(
                                             ULONG32 s = sid & ~0x80000000;
                                             NovacacheTouchDirEntry(isL2 ? &l2Dir[s] : &dir[s]);
                                         }
-                                        if (FlagOn(FltObjects->FileObject->Flags, FO_SYNCHRONOUS_IO) &&
-                                            !FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO)) {
+                                        if (!isPagingIo && FlagOn(FltObjects->FileObject->Flags, FO_SYNCHRONOUS_IO)) {
                                             FltObjects->FileObject->CurrentByteOffset.QuadPart = (LONGLONG)(offset + length);
+                                        }
+                                        {
+                                            PSHARED_MEM_TELEMETRY_TAIL tel = gTelemetryTail;
+                                            if (tel != NULL) {
+                                                LARGE_INTEGER hitPostTick = KeQueryPerformanceCounter(NULL);
+                                                ULONG64 elapsed = (hitPostTick.QuadPart > preOpTick.QuadPart)
+                                                    ? (ULONG64)(hitPostTick.QuadPart - preOpTick.QuadPart)
+                                                    : 0ULL;
+                                                if (didL2Io) {
+                                                    if (gPerfMaxIrpTicks > 0 && elapsed > gPerfMaxIrpTicks) {
+                                                        elapsed = gPerfMaxIrpTicks;
+                                                    }
+                                                    InterlockedIncrement64((volatile LONG64 *)&tel->L2HitIrps);
+                                                    InterlockedAdd64((volatile LONG64 *)&tel->L2HitBytes, (LONG64)bytesCopied);
+                                                    InterlockedAdd64((volatile LONG64 *)&tel->L2HitTicks, (LONG64)elapsed);
+                                                    if (isPagingIo) {
+                                                        InterlockedIncrement64((volatile LONG64 *)&tel->PagingL2HitIrps);
+                                                        InterlockedAdd64((volatile LONG64 *)&tel->PagingL2HitBytes, (LONG64)bytesCopied);
+                                                    }
+                                                } else {
+                                                    if (gPerfMaxL1Ticks > 0 && elapsed > gPerfMaxL1Ticks) {
+                                                        elapsed = gPerfMaxL1Ticks;
+                                                    }
+                                                    InterlockedIncrement64((volatile LONG64 *)&tel->L1HitIrps);
+                                                    InterlockedAdd64((volatile LONG64 *)&tel->L1HitBytes, (LONG64)bytesCopied);
+                                                    InterlockedAdd64((volatile LONG64 *)&tel->L1HitTicks, (LONG64)elapsed);
+                                                    if (isPagingIo) {
+                                                        InterlockedIncrement64((volatile LONG64 *)&tel->PagingL1HitIrps);
+                                                        InterlockedAdd64((volatile LONG64 *)&tel->PagingL1HitBytes, (LONG64)bytesCopied);
+                                                    }
+                                                }
+                                            }
                                         }
                                         InterlockedAdd64(&gSharedMemHeader->CachedHits, numChunks);
                                         Data->IoStatus.Status = STATUS_SUCCESS;
@@ -2900,12 +3838,46 @@ NovacachePreOperationReadWrite(
                         }
                     }
                 }
+                NovacacheNoteExternalDiskIo();
+                if (isPagingIo && gTelemetryTail != NULL && (!allowMissCallback || isNestedOuterRead)) {
+                    InterlockedIncrement64((volatile LONG64 *)&gTelemetryTail->PagingBypassIrps);
+                }
                 ReleaseSharedMemReference();
             }
 
-            if (cachedSc != NULL) FltReleaseContext(cachedSc);
             InterlockedIncrement64(&ctx->ReadOps);
             FltReleaseContext(ctx);
+
+            if (isPagingIo) {
+                if (allowMissCallback && !isNestedOuterRead &&
+                    gPagingWarmThreadStarted && gPagingWarmLookasideInitialized && gReadCtxLookasideInitialized &&
+                    missOrigNumChunks <= NOVACACHE_MAX_TRACKED_CHUNKS && cachedSc != NULL) {
+                    PNOVACACHE_READ_CTX rctx = (PNOVACACHE_READ_CTX)ExAllocateFromNPagedLookasideList(&gReadCtxLookaside);
+                    if (rctx != NULL) {
+                        rctx->PreOpTick = (ULONG64)preOpTick.QuadPart;
+                        rctx->FileId = missFileId;
+                        rctx->StartChunk = startChunk;
+                        rctx->StreamCtx = cachedSc;
+                        cachedSc = NULL; // ownership transferred to PostRead
+                        rctx->CachedEof = missCachedEof;
+                        rctx->VolumeId = volId;
+                        rctx->NumChunks = missOrigNumChunks;
+                        rctx->BlockSize = blockSizeHdr;
+                        rctx->StreamEpochBefore = missStreamEpoch;
+                        rctx->IoClass = missIoClass;
+                        rctx->EofValid = missEofValid;
+                        rctx->IsPagingIo = TRUE;
+                        rctx->IsNestedOuterRead = FALSE;
+                        RtlCopyMemory(rctx->ChunkEpochs, chunkEpochs, missOrigNumChunks * sizeof(ULONG32));
+                        *CompletionContext = rctx;
+                        return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+                    }
+                }
+                if (cachedSc != NULL) FltReleaseContext(cachedSc);
+                return FLT_PREOP_SUCCESS_NO_CALLBACK;
+            }
+
+            if (cachedSc != NULL) FltReleaseContext(cachedSc);
 
             if (allowMissCallback && gReadCtxLookasideInitialized && missOrigNumChunks <= NOVACACHE_MAX_TRACKED_CHUNKS) {
                 PNOVACACHE_READ_CTX rctx = (PNOVACACHE_READ_CTX)ExAllocateFromNPagedLookasideList(&gReadCtxLookaside);
@@ -2913,9 +3885,16 @@ NovacachePreOperationReadWrite(
                     rctx->PreOpTick = (ULONG64)preOpTick.QuadPart;
                     rctx->FileId = missFileId;
                     rctx->StartChunk = startChunk;
+                    rctx->StreamCtx = NULL;
+                    rctx->CachedEof = 0;
                     rctx->VolumeId = volId;
                     rctx->NumChunks = missOrigNumChunks;
+                    rctx->BlockSize = blockSizeHdr;
                     rctx->StreamEpochBefore = missStreamEpoch;
+                    rctx->IoClass = missIoClass;
+                    rctx->EofValid = FALSE;
+                    rctx->IsPagingIo = FALSE;
+                    rctx->IsNestedOuterRead = FALSE;
                     RtlCopyMemory(rctx->ChunkEpochs, chunkEpochs, missOrigNumChunks * sizeof(ULONG32));
                     *CompletionContext = rctx;
                     return FLT_PREOP_SUCCESS_WITH_CALLBACK;
@@ -2945,12 +3924,155 @@ NovacachePostOperationReadWrite(
 {
     PNOVACACHE_READ_CTX readCtx = (PNOVACACHE_READ_CTX)CompletionContext;
 
+    if (readCtx == NULL) {
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    // Non-blocking DISPATCH_LEVEL-safe PostRead warm-up for non-modified IRP_PAGING_IO reads.
+    // Never calls FltDoCompletionProcessingWhenSafe and never touches gSharedMemView/gRingBufferLock.
+    if (readCtx->IsPagingIo) {
+        if (!(Flags & FLTFL_POST_OPERATION_DRAINING) &&
+            NT_SUCCESS(Data->IoStatus.Status) &&
+            Data->IoStatus.Information > 0 &&
+            gPagingWarmThreadStarted &&
+            gPagingWarmLookasideInitialized &&
+            readCtx->StreamCtx != NULL &&
+            readCtx->EofValid &&
+            readCtx->BlockSize > 0 &&
+            ReadAcquire(&readCtx->StreamCtx->StreamModified) == 0 &&
+            ReadAcquire(&readCtx->StreamCtx->WholeFileActiveWrites) == 0 &&
+            !readCtx->StreamCtx->DeleteOnClose &&
+            (ULONG32)ReadAcquire(&readCtx->StreamCtx->StreamEpoch) == readCtx->StreamEpochBefore &&
+            Data->Iopb->Parameters.Read.ByteOffset.QuadPart >= 0) {
+            PMDL mdl = Data->Iopb->Parameters.Read.MdlAddress;
+            ULONG64 offset = (ULONG64)Data->Iopb->Parameters.Read.ByteOffset.QuadPart;
+            if (mdl != NULL && mdl->Next == NULL && offset < (ULONG64)readCtx->CachedEof) {
+                ULONG mdlBytes = MmGetMdlByteCount(mdl);
+                ULONG64 infoBytes = Data->IoStatus.Information;
+                ULONG64 maxLen = (infoBytes < mdlBytes) ? infoBytes : (ULONG64)mdlBytes;
+                ULONG64 eofRem = (ULONG64)readCtx->CachedEof - offset;
+                if (maxLen > eofRem) {
+                    maxLen = eofRem;
+                }
+                ULONG length = (ULONG)maxLen;
+                if (length > 0) {
+                    PVOID buffer = MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
+                    if (buffer != NULL) {
+                        LARGE_INTEGER postOpTick = KeQueryPerformanceCounter(NULL);
+                        ULONG32 blockSize = readCtx->BlockSize;
+                        ULONG64 startChunk = NovacacheBlockIdx(offset, blockSize);
+                        ULONG64 endChunk = NovacacheBlockIdx(offset + length - 1, blockSize);
+                        ULONG numChunks = (ULONG)(endChunk - startChunk + 1);
+
+                        if (ReadAcquire(&gPagingWarmQueuedChunks) + (LONG)numChunks <= NOVACACHE_PAGING_WARM_MAX_CHUNKS) {
+                            LIST_ENTRY batchList;
+                            InitializeListHead(&batchList);
+                            LONG batchCount = 0;
+
+                            for (ULONG i = 0; i < numChunks; i++) {
+                                ULONG64 chunkIdx = startChunk + i;
+                                if (chunkIdx < readCtx->StartChunk || (chunkIdx - readCtx->StartChunk) >= readCtx->NumChunks) {
+                                    continue;
+                                }
+                                ULONG32 epIdx = (ULONG32)(chunkIdx - readCtx->StartChunk);
+                                ULONG32 wb = NovacacheHashBucket(readCtx->VolumeId, readCtx->FileId, chunkIdx, NOVACACHE_WRITE_BUCKETS);
+                                if (ReadAcquire(&gInflightWriteCount[wb]) != 0 ||
+                                    (ULONG32)ReadAcquire(&gBlockWriteEpoch[wb]) != readCtx->ChunkEpochs[epIdx]) {
+                                    continue;
+                                }
+
+                                ULONG64 chunkOffset = chunkIdx * blockSize;
+                                ULONG64 chunkStartInRead = (chunkOffset > offset) ? (chunkOffset - offset) : 0;
+                                ULONG64 chunkDataOffset = (offset > chunkOffset) ? (offset - chunkOffset) : 0;
+                                ULONG64 copyLen = blockSize - chunkDataOffset;
+                                if (chunkStartInRead + copyLen > length) {
+                                    copyLen = length - chunkStartInRead;
+                                }
+                                if (copyLen == 0 || copyLen > blockSize) {
+                                    continue;
+                                }
+
+                                if (InterlockedIncrement(&gPagingWarmQueuedChunks) > NOVACACHE_PAGING_WARM_MAX_CHUNKS) {
+                                    InterlockedDecrement(&gPagingWarmQueuedChunks);
+                                    break;
+                                }
+
+                                PNOVACACHE_PAGING_WARM_CHUNK item = (PNOVACACHE_PAGING_WARM_CHUNK)ExAllocateFromNPagedLookasideList(&gPagingWarmLookaside);
+                                if (item == NULL) {
+                                    InterlockedDecrement(&gPagingWarmQueuedChunks);
+                                    break;
+                                }
+
+                                BOOLEAN fromLookaside = (blockSize == 65536 && gL2LookasideInitialized);
+                                PVOID dataBuf = fromLookaside
+                                    ? ExAllocateFromNPagedLookasideList(&gL2ReadLookaside)
+                                    : ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)copyLen, NOVACACHE_TAG);
+                                if (dataBuf == NULL) {
+                                    ExFreeToNPagedLookasideList(&gPagingWarmLookaside, item);
+                                    InterlockedDecrement(&gPagingWarmQueuedChunks);
+                                    break;
+                                }
+
+                                BOOLEAN copied = FALSE;
+                                __try {
+                                    RtlCopyMemory(dataBuf, (PUCHAR)buffer + chunkStartInRead, (SIZE_T)copyLen);
+                                    copied = TRUE;
+                                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                                    copied = FALSE;
+                                }
+                                if (!copied) {
+                                    if (fromLookaside) ExFreeToNPagedLookasideList(&gL2ReadLookaside, dataBuf);
+                                    else ExFreePoolWithTag(dataBuf, NOVACACHE_TAG);
+                                    ExFreeToNPagedLookasideList(&gPagingWarmLookaside, item);
+                                    InterlockedDecrement(&gPagingWarmQueuedChunks);
+                                    continue;
+                                }
+
+                                FltReferenceContext(readCtx->StreamCtx);
+                                item->StreamCtx = readCtx->StreamCtx;
+                                item->DataBuf = dataBuf;
+                                item->PreOpTick = readCtx->PreOpTick;
+                                item->PostOpTick = (ULONG64)postOpTick.QuadPart;
+                                item->FileId = readCtx->FileId;
+                                item->ExactOffset = offset + chunkStartInRead;
+                                item->VolumeId = readCtx->VolumeId;
+                                item->CopyLen = (ULONG32)copyLen;
+                                item->TotalIrpLen = length;
+                                item->WriteBucket = wb;
+                                item->ExpectedBlockEpoch = readCtx->ChunkEpochs[epIdx];
+                                item->StreamEpochBefore = readCtx->StreamEpochBefore;
+                                item->IoClass = readCtx->IoClass;
+                                item->FromLookaside = fromLookaside;
+                                item->RecordMissTelemetry = (batchCount == 0);
+                                InsertTailList(&batchList, &item->ListEntry);
+                                batchCount++;
+                            }
+
+                            if (batchCount > 0) {
+                                KIRQL oldIrql;
+                                KeAcquireSpinLock(&gPagingWarmQueueLock, &oldIrql);
+                                while (!IsListEmpty(&batchList)) {
+                                    PLIST_ENTRY e = RemoveHeadList(&batchList);
+                                    InsertTailList(&gPagingWarmQueue, e);
+                                }
+                                KeReleaseSpinLock(&gPagingWarmQueueLock, oldIrql);
+                                KeReleaseSemaphore(&gPagingWarmSem, IO_NO_INCREMENT, batchCount, FALSE);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        NovacacheFreeReadCtx(readCtx);
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
     if (Flags & FLTFL_POST_OPERATION_DRAINING) {
         NovacacheFreeReadCtx(readCtx);
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
-    if (!NT_SUCCESS(Data->IoStatus.Status) || Data->IoStatus.Information == 0 || readCtx == NULL) {
+    if (!NT_SUCCESS(Data->IoStatus.Status) || Data->IoStatus.Information == 0) {
         NovacacheFreeReadCtx(readCtx);
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
@@ -3073,6 +4195,34 @@ NovacacheSafePostOperationReadWrite(
             if (length > 0) {
                 LARGE_INTEGER perfFreq;
                 LARGE_INTEGER postOpTick = KeQueryPerformanceCounter(&perfFreq);
+
+                {
+                    PSHARED_MEM_TELEMETRY_TAIL tel = gTelemetryTail;
+                    if (tel != NULL && readCtx->PreOpTick > 0 && postOpTick.QuadPart > (LONGLONG)readCtx->PreOpTick) {
+                        ULONG64 elapsed = (ULONG64)(postOpTick.QuadPart - (LONGLONG)readCtx->PreOpTick);
+                        ULONG64 clamped = (gPerfMaxIrpTicks > 0 && elapsed > gPerfMaxIrpTicks) ? gPerfMaxIrpTicks : elapsed;
+                        InterlockedIncrement64((volatile LONG64 *)&tel->MissIrps);
+                        InterlockedAdd64((volatile LONG64 *)&tel->MissBytes, (LONG64)length);
+                        InterlockedAdd64((volatile LONG64 *)&tel->MissTicks, (LONG64)clamped);
+                        BOOLEAN isPhys = FALSE;
+                        if (gPerfMinPhysTicks > 0 && clamped >= gPerfMinPhysTicks) {
+                            if (gPerfFreq == 0 || gPerfFreq > 4000000000ULL || clamped >= (gPerfFreq / 100ULL)) {
+                                isPhys = TRUE;
+                            } else if ((clamped * 2500000000ULL) >= ((ULONG64)length * gPerfFreq)) {
+                                isPhys = TRUE;
+                            }
+                        }
+                        if (isPhys) {
+                            InterlockedIncrement64((volatile LONG64 *)&tel->PhysMissIrps);
+                            InterlockedAdd64((volatile LONG64 *)&tel->PhysMissBytes, (LONG64)length);
+                            InterlockedAdd64((volatile LONG64 *)&tel->PhysMissTicks, (LONG64)clamped);
+                            if (length >= 131072u) {
+                                InterlockedAdd64((volatile LONG64 *)&tel->LargePhysMissBytes, (LONG64)length);
+                                InterlockedAdd64((volatile LONG64 *)&tel->LargePhysMissTicks, (LONG64)clamped);
+                            }
+                        }
+                    }
+                }
 
                 ULONG64 startChunk = offset / CACHE_BLOCK_SIZE;
                 ULONG64 endChunk = (offset + length - 1) / CACHE_BLOCK_SIZE;
@@ -3263,6 +4413,7 @@ NovacachePortConnect(
         ObDereferenceObject(gSharedMemSectionObject);
         gSharedMemSectionObject = NULL;
         gSharedMemHeader = NULL;
+        gTelemetryTail = NULL;
         ExReleaseFastMutex(&gConnectionLock);
         *ConnectionCookie = NULL;
         FltCloseClientPort(gFilterHandle, &ClientPort);
@@ -3296,6 +4447,7 @@ NovacachePortConnect(
         ObDereferenceObject(gSharedMemSectionObject);
         gSharedMemSectionObject = NULL;
         gSharedMemHeader = NULL;
+        gTelemetryTail = NULL;
         ExReleaseFastMutex(&gConnectionLock);
         *ConnectionCookie = NULL;
         FltCloseClientPort(gFilterHandle, &ClientPort);
@@ -3332,10 +4484,31 @@ NovacachePortConnect(
     LARGE_INTEGER freq;
     KeQueryPerformanceCounter(&freq);
     gSharedMemHeader->PerfCounterFreq = freq.QuadPart;
+    gPerfFreq = (ULONG64)freq.QuadPart;
+    gPerfMinPhysTicks = (gPerfFreq * 150ULL) / 1000000ULL;
+    gPerfMaxIrpTicks = gPerfFreq / 4ULL;
+    gPerfMaxL1Ticks = gPerfFreq / 40ULL;
     gSharedMemHeader->CachedHits = 0;
     gSharedMemHeader->CachedReadsTotal = 0;
     gSharedMemHeader->CachedWritesTotal = 0;
     gSharedMemHeader->DirtyCount = 0;
+
+    // Initialize optional 64-byte-aligned telemetry tail when the section includes it.
+    {
+        SIZE_T tailOffset = (requiredSize + 63ULL) & ~(SIZE_T)63ULL;
+        if (tailOffset >= requiredSize &&
+            tailOffset + sizeof(SHARED_MEM_TELEMETRY_TAIL) >= tailOffset &&
+            tailOffset + sizeof(SHARED_MEM_TELEMETRY_TAIL) <= viewSize) {
+            PSHARED_MEM_TELEMETRY_TAIL tel = (PSHARED_MEM_TELEMETRY_TAIL)((PUCHAR)gSharedMemView + tailOffset);
+            RtlZeroMemory((PVOID)tel, sizeof(SHARED_MEM_TELEMETRY_TAIL));
+            tel->Version = NOVACACHE_TELEMETRY_VERSION;
+            KeMemoryBarrier();
+            InterlockedExchange((volatile LONG *)&tel->Magic, (LONG)NOVACACHE_TELEMETRY_MAGIC);
+            gTelemetryTail = tel;
+        } else {
+            gTelemetryTail = NULL;
+        }
+    }
 
     // CRITICAL: Invalidate ALL cache directory entries from previous sessions.
     // Without this, stale Valid=1 entries cause the driver to serve wrong data.
@@ -3431,6 +4604,7 @@ NovacachePortDisconnect(
     }
 
     // 3. Cleanup pointers first (before unmapping) to prevent concurrent dereference of unmapped memory
+    gTelemetryTail = NULL;
     gSharedMemHeader = NULL;
     gSharedMemDescriptors = NULL;
     gSharedMemData = NULL;
@@ -3686,6 +4860,8 @@ NovacachePreOperationWrite(
     BOOLEAN isPagingIo = FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO);
     LONGLONG writeOffsetSigned = Data->Iopb->Parameters.Write.ByteOffset.QuadPart;
     ULONG length = Data->Iopb->Parameters.Write.Length;
+    PVOID svcPid = ReadPointerAcquire(&gServiceProcessId);
+    BOOLEAN isSvc = (svcPid != NULL && PsGetCurrentProcessId() == svcPid);
 
     if (!IsVolumeEnabled(volId) || length == 0) {
         InterlockedIncrement64(&ctx->WriteOps);
@@ -3699,6 +4875,10 @@ NovacachePreOperationWrite(
     }
 
     if (!NovacacheIsCacheableFileObjectFast(FltObjects, streamCtx)) {
+        if (!isSvc && AcquireSharedMemReference()) {
+            NovacacheNoteExternalDiskIo();
+            ReleaseSharedMemReference();
+        }
         if (streamCtx != NULL) FltReleaseContext(streamCtx);
         InterlockedIncrement64(&ctx->WriteOps);
         FltReleaseContext(ctx);
@@ -3712,10 +4892,21 @@ NovacachePreOperationWrite(
         fileId = streamCtx->FileId;
     } else if (!NT_SUCCESS(NovacacheGetFileId(FltObjects->Instance, FltObjects->FileObject, !isPagingIo, &fileId))) {
         fileId = 0;
+    } else if (!isPagingIo) {
+        if (!NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject, (PFLT_CONTEXT *)&streamCtx))) {
+            streamCtx = NULL;
+        }
+    }
+
+    if (streamCtx != NULL) {
+        InterlockedExchange(&streamCtx->StreamModified, 1);
     }
 
     ULONG32 blockSize = 65536;
     if (AcquireSharedMemReference()) {
+        if (!isSvc) {
+            NovacacheNoteExternalDiskIo();
+        }
         if (gSharedMemHeader != NULL && gSharedMemHeader->BlockSize > 0) {
             blockSize = gSharedMemHeader->BlockSize;
         }
@@ -4137,11 +5328,21 @@ NovacachePreOperationFsControl(
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
+    if (streamCtx != NULL) {
+        InterlockedExchange(&streamCtx->StreamModified, 1);
+    }
+
     ULONG64 fileId = 0;
     if (streamCtx != NULL) {
         fileId = streamCtx->FileId;
     } else if (!NT_SUCCESS(NovacacheGetFileId(FltObjects->Instance, FltObjects->FileObject, TRUE, &fileId))) {
         fileId = 0;
+    } else {
+        if (NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject, (PFLT_CONTEXT *)&streamCtx)) && streamCtx != NULL) {
+            InterlockedExchange(&streamCtx->StreamModified, 1);
+        } else {
+            streamCtx = NULL;
+        }
     }
 
     ULONG32 blockSize = 65536;
@@ -4401,8 +5602,14 @@ NovacachePreOperationSetInfo(
             fileId = streamCtx->FileId;
             eofValid = (ReadAcquire(&streamCtx->EofValid) != 0);
             cachedEof = eofValid ? ReadAcquire64(&streamCtx->CachedEof) : 0;
+            InterlockedExchange(&streamCtx->StreamModified, 1);
         } else {
             (VOID)NovacacheGetFileId(FltObjects->Instance, FltObjects->FileObject, TRUE, &fileId);
+            if (NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject, (PFLT_CONTEXT *)&streamCtx)) && streamCtx != NULL) {
+                InterlockedExchange(&streamCtx->StreamModified, 1);
+            } else {
+                streamCtx = NULL;
+            }
         }
 
         if (infoClass == FileAllocationInformation || infoClass == FileEndOfFileInformation) {

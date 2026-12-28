@@ -392,6 +392,13 @@ impl<K: Hash + Eq + Clone, V> Inner<K, V> {
     // GET
     // -----------------------------------------------------------------------
 
+    fn peek(&self, key: &K) -> Option<V>
+    where
+        V: Clone,
+    {
+        self.values.get(key).cloned()
+    }
+
     /// Look up `key`.  Returns a clone of the value on hit (after
     /// promoting to T2), or `None` on miss.
     fn get(&mut self, key: &K) -> Option<V>
@@ -852,6 +859,11 @@ where
     ///
     /// The value is cloned while holding the internal lock.  Wrap
     /// expensive values in `Arc<V>` to keep the clone cheap.
+    /// Read-only lookup: returns a clone of the value without promoting T1->T2 or mutating stats.
+    pub fn peek(&self, key: &K) -> Option<V> {
+        self.inner.lock().peek(key)
+    }
+
     pub fn get(&self, key: &K) -> Option<V> {
         self.inner.lock().get(key)
     }

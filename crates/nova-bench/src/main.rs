@@ -545,11 +545,141 @@ fn send_ipc_command(json: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn run_l1_simulation() -> anyhow::Result<()> {
+    use nova_cache_core::arc::ArcCache;
+    use nova_cache_core::learned_policy::GroupLearnedPolicy;
+    use nova_cache_core::s3fifo::S3FifoCache;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    println!();
+    println!("  === Offline L1 MRC & Policy Simulator (64 KB blocks) ===");
+    println!("  Workload: 120,000 ops (55% Zipf hot assets, 25% hot random meta, 20% seq scans)");
+    println!();
+
+    // Deterministic synthetic workload trace: (key, io_class, is_seq, miss_latency_us)
+    let mut rng = StdRng::seed_from_u64(0x2026_1227_CACA_CAFE);
+    let total_ops = 120_000usize;
+    let mut trace: Vec<(u64, u8, bool, u64)> = Vec::with_capacity(total_ops);
+    let mut seq_cursor = 1_000_000u64;
+    for i in 0..total_ops {
+        let r: u32 = rng.random_range(0..100);
+        if i % 25_000 < 5_000 {
+            // Sequential one-shot scan burst
+            seq_cursor += 1;
+            trace.push((seq_cursor, 0, true, 400));
+        } else if r < 68 {
+            // Game asset working set (~30,000 unique blocks with skew)
+            let bucket = rng.random_range(0..100);
+            let k = if bucket < 70 {
+                rng.random_range(0..10_000u64)
+            } else {
+                rng.random_range(10_000..32_000u64)
+            };
+            trace.push((k, 2, false, 6_000));
+        } else {
+            // Small random metadata (~4,000 blocks, high HDD seek penalty)
+            let k = 500_000 + rng.random_range(0..4_000u64);
+            trace.push((k, 3, false, 9_500));
+        }
+    }
+
+    println!(
+        "  {:>8} | {:<14} | {:>9} | {:>11} | {:>14}",
+        "L1 Size", "Policy", "Hit Rate", "Rand Misses", "Est. Time (ms)"
+    );
+    println!("  {}", "-".repeat(66));
+
+    for &mb in &[512usize, 1024, 1536, 2048] {
+        let cap = (mb * 1024 * 1024) / 65_536;
+
+        // 1. Plain S3-FIFO
+        let s3 = S3FifoCache::<u64, ()>::new(cap);
+        let (mut hits, mut rand_misses, mut total_us) = (0u64, 0u64, 0u64);
+        for &(k, _cls, is_seq, miss_us) in &trace {
+            if s3.get(&k).is_some() {
+                hits += 1;
+                total_us += 1;
+            } else {
+                if !is_seq {
+                    rand_misses += 1;
+                }
+                total_us += miss_us;
+                s3.insert(k, ());
+            }
+        }
+        println!(
+            "  {:>5} MB | {:<14} | {:>8.2}% | {:>11} | {:>14.1}",
+            mb,
+            "S3-FIFO",
+            (hits as f64 / total_ops as f64) * 100.0,
+            rand_misses,
+            total_us as f64 / 1000.0
+        );
+
+        // 2. S3-FIFO + GL-Cache/HALP cost hints
+        let s3h = S3FifoCache::<u64, ()>::new(cap);
+        let policy = GroupLearnedPolicy::new();
+        let (mut hits, mut rand_misses, mut total_us) = (0u64, 0u64, 0u64);
+        for &(k, cls, is_seq, miss_us) in &trace {
+            if s3h.get(&k).is_some() {
+                hits += 1;
+                total_us += 1;
+                policy.record_reuse(cls, is_seq);
+            } else {
+                if !is_seq {
+                    rand_misses += 1;
+                }
+                total_us += miss_us;
+                policy.record_admission(cls, is_seq, miss_us);
+                let hint = policy.l1_cost_hint(cls, is_seq, false);
+                s3h.insert_with_hint(k, (), hint);
+            }
+        }
+        println!(
+            "  {:>5} MB | {:<14} | {:>8.2}% | {:>11} | {:>14.1}",
+            mb,
+            "S3-FIFO+HALP",
+            (hits as f64 / total_ops as f64) * 100.0,
+            rand_misses,
+            total_us as f64 / 1000.0
+        );
+
+        // 3. ARC
+        let arc = ArcCache::<u64, ()>::new(cap);
+        let (mut hits, mut rand_misses, mut total_us) = (0u64, 0u64, 0u64);
+        for &(k, _cls, is_seq, miss_us) in &trace {
+            if arc.get(&k).is_some() {
+                hits += 1;
+                total_us += 1;
+            } else {
+                if !is_seq {
+                    rand_misses += 1;
+                }
+                total_us += miss_us;
+                arc.insert(k, ());
+            }
+        }
+        println!(
+            "  {:>5} MB | {:<14} | {:>8.2}% | {:>11} | {:>14.1}",
+            mb,
+            "ARC",
+            (hits as f64 / total_ops as f64) * 100.0,
+            rand_misses,
+            total_us as f64 / 1000.0
+        );
+    }
+
+    println!();
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut drive: char = 'C';
     let mut size_gb: u64 = 2;
     let mut pause_cache = false;
+    let mut simulate_l1 = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -575,6 +705,9 @@ fn main() -> anyhow::Result<()> {
             "--no-cache" => {
                 pause_cache = true;
             }
+            "--simulate-l1" => {
+                simulate_l1 = true;
+            }
             "--help" | "-h" => {
                 println!("NovaCache L2 Benchmark v2.0");
                 println!();
@@ -584,12 +717,17 @@ fn main() -> anyhow::Result<()> {
                 println!("  -d, --drive <LETTER>  Drive letter (default: C)");
                 println!("  -s, --size <GB>       Test file size in GB (default: 2)");
                 println!("  --no-cache            Pause NovaCache during benchmark (raw disk)");
+                println!("  --simulate-l1         Run offline L1 MRC & policy simulation");
                 println!("  -h, --help            Show this help");
                 return Ok(());
             }
             _ => {}
         }
         i += 1;
+    }
+
+    if simulate_l1 {
+        return run_l1_simulation();
     }
 
     run_benchmarks(drive, size_gb, pause_cache)

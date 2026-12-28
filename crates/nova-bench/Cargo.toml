@@ -1,6 +1,6 @@
 [package]
 name = "nova-bench"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 license-file = "../../LICENSE"
 publish = false
@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 anyhow = { workspace = true }
 rand = { workspace = true }
+nova-cache-core = { path = "../nova-cache-core" }
 
 [dependencies.windows]
 workspace = true

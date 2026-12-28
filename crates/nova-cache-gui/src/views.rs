@@ -18,6 +18,8 @@ pub struct UiSnapshot {
     pub l2_topology: Vec<crate::ipc_client::L2BackendTelemetry>,
     pub estimated_makespan_us: f64,
     pub rebalance: crate::ipc_client::RebalanceStatus,
+    pub defrag_status: Option<crate::ipc_client::DefragStatusUi>,
+    pub defrag_config: Option<crate::ipc_client::DefragConfigUi>,
     pub error_msg: Option<String>,
 }
 
@@ -50,10 +52,18 @@ pub fn render_app(app: &mut NovaCacheApp, ctx: &egui::Context, p: &Palette, snap
         .frame(
             egui::Frame::NONE
                 .fill(p.bg_canvas)
-                .inner_margin(Margin::symmetric(20, 12)),
+                .inner_margin(Margin {
+                    left: 20,
+                    right: 20,
+                    top: 12,
+                    bottom: 6,
+                }),
         )
         .show(ctx, |ui| {
-            let rect = ui.max_rect().expand2(Vec2::new(20.0, 12.0));
+            let rect = Rect::from_min_max(
+                ui.max_rect().min - Vec2::new(20.0, 12.0),
+                ui.max_rect().max + Vec2::new(20.0, 6.0),
+            );
             let mut wash = egui::Mesh::default();
             wash.colored_vertex(rect.left_top(), p.bg_sidebar);
             wash.colored_vertex(
@@ -80,7 +90,7 @@ pub fn render_app(app: &mut NovaCacheApp, ctx: &egui::Context, p: &Palette, snap
                         ui.painter().circle_filled(r.center(), 4.5, accent);
                         ui.vertical(|ui| {
                             ui.set_max_width((ui.available_width() - 50.0).max(100.0));
-                            ui.label(theme::semibold_text(msg, 13.5, p.text_primary));
+                            ui.label(theme::body_text(msg, 13.0, p.text_primary));
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
@@ -111,9 +121,12 @@ pub fn render_app(app: &mut NovaCacheApp, ctx: &egui::Context, p: &Palette, snap
                 ui.add_space(14.0);
             }
 
+            let footer_reserve = 22.0;
+            let scroll_max_h = (ui.available_height() - footer_reserve).max(120.0);
             egui::ScrollArea::vertical()
                 .id_salt(("page", app.active_tab as u8))
                 .auto_shrink([false, false])
+                .max_height(scroll_max_h)
                 .show(ui, |ui| match app.active_tab {
                     NavTab::Overview => render_overview(app, ui, p, snapshot),
                     NavTab::Storage => render_storage(app, ui, p, snapshot),
@@ -121,6 +134,7 @@ pub fn render_app(app: &mut NovaCacheApp, ctx: &egui::Context, p: &Palette, snap
                     NavTab::Diagnostics => render_diagnostics(app, ui, p, snapshot),
                     NavTab::Settings => render_settings(app, ui, p, snapshot),
                 });
+            render_footer(ui, p);
         });
 }
 
@@ -280,18 +294,47 @@ fn render_page_header(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, sn
 }
 
 fn muted_link(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
+    let id = ui.make_persistent_id(("footer_link", text));
+    let was_hovered = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let color = if was_hovered { p.accent_cyan } else { p.text_muted };
     let resp = ui.add(
-        egui::Label::new(theme::bold_text(text, 13.0, p.violet)).sense(Sense::click()),
+        egui::Label::new(theme::body_text(text, 12.0, color)).sense(Sense::click()),
     );
+    ui.ctx().data_mut(|d| d.insert_temp(id, resp.hovered()));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         let r = resp.rect;
+        let y = (r.bottom() - 1.0).round();
         ui.painter().line_segment(
-            [Pos2::new(r.left(), r.bottom()), Pos2::new(r.right(), r.bottom())],
-            Stroke::new(1.5, p.accent_cyan),
+            [Pos2::new(r.left(), y), Pos2::new(r.right(), y)],
+            Stroke::new(1.0, p.accent_cyan),
         );
     }
     resp
+}
+
+fn render_footer(ui: &mut egui::Ui, p: &Palette) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), 20.0),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if muted_link(ui, p, "Telegram")
+                .on_hover_text("Telegram group — https://t.me/nova_txt")
+                .clicked()
+            {
+                crate::open_url("https://t.me/nova_txt");
+            }
+            ui.label(theme::body_text("·", 12.0, p.text_muted));
+            if muted_link(ui, p, "nova.gratis")
+                .on_hover_text("Support / Благодарности — https://nova.gratis")
+                .clicked()
+            {
+                crate::open_url("https://nova.gratis");
+            }
+            ui.label(theme::body_text("Support:", 12.0, p.text_muted));
+        },
+    );
 }
 
 fn render_overview(
@@ -329,7 +372,7 @@ fn render_overview(
                                 .error_msg
                                 .as_deref()
                                 .unwrap_or("Waiting for IPC named pipe to come online...");
-                            ui.label(theme::semibold_text(msg, 14.0, p.text_secondary));
+                            ui.label(theme::body_text(msg, 14.0, p.text_secondary));
                             ui.add_space(20.0);
                             ui.horizontal(|ui| {
                                 let inner_w = ui.available_width();
@@ -426,13 +469,21 @@ fn render_overview(
         ),
         (
             "SPEED BOOST",
-            format!("{:.2}×", stats.perf_multiplier),
+            format_speed_boost(stats.perf_multiplier),
             boost_col,
-            format!(
-                "L1 {}  ·  HDD {}",
-                latency(stats.l1_read_latency_us),
-                latency(stats.hdd_read_latency_us)
-            ),
+            if stats.effective_read_mbps > 0.0 && stats.baseline_read_mbps > 0.0 {
+                format!(
+                    "{} vs {}",
+                    format_throughput(stats.effective_read_mbps),
+                    format_throughput(stats.baseline_read_mbps)
+                )
+            } else {
+                format!(
+                    "L1 {}  ·  HDD {}",
+                    latency(stats.l1_read_latency_us),
+                    latency(stats.hdd_read_latency_us)
+                )
+            },
         ),
         (
             "TOTAL I/O REQUESTS",
@@ -666,6 +717,26 @@ fn saved_space(bytes: u64) -> String {
     }
 }
 
+fn format_speed_boost(mult: f64) -> String {
+    if mult >= 10_000.0 {
+        format!("{mult:.0}×")
+    } else if mult >= 1_000.0 {
+        format!("{mult:.1}×")
+    } else {
+        format!("{mult:.2}×")
+    }
+}
+
+fn format_throughput(mbps: f64) -> String {
+    if mbps >= 1000.0 {
+        format!("{:.1} GB/s", mbps / 1000.0)
+    } else if mbps >= 10.0 {
+        format!("{mbps:.0} MB/s")
+    } else {
+        format!("{mbps:.1} MB/s")
+    }
+}
+
 fn latency(us: f64) -> String {
     if us >= 1000.0 {
         format!("{:.2} ms", us / 1000.0)
@@ -724,7 +795,7 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
             });
             ui.add_space(5.0);
             ui.horizontal(|ui| {
-                ui.label(theme::semibold_text("Size (MB)", 13.0, p.text_secondary));
+                ui.label(theme::body_text("Size (MB)", 13.0, p.text_secondary));
                 ui.add(
                     egui::TextEdit::singleline(&mut app.l1_input)
                         .desired_width(110.0)
@@ -780,7 +851,7 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                 0.0
             };
             theme::progress_bar(ui, p, l1_pct, p.emerald, 8.0);
-            ui.label(theme::semibold_text(
+            ui.label(theme::body_text(
                 format!(
                     "{:.1}% used  ·  {} / {} blocks",
                     l1_pct * 100.0,
@@ -810,13 +881,12 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                 });
             });
             ui.add_space(8.0);
-            ui.label(theme::semibold_text(
+            ui.label(theme::body_text(
                 if snap.flush_status.write_back_enabled {
                     "Write-back active: writes buffer in RAM/L2 before periodic flush."
                 } else {
                     "Write-through mode: writes commit directly to backend storage."
-                },
-                12.5,
+                }, 12.0,
                 p.text_secondary,
             ));
             ui.add_space(5.0);
@@ -900,9 +970,9 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                 };
                 ui.horizontal(|ui| {
                     ui.label(theme::bold_text("Rebalancing L2", 13.0, p.accent_cyan));
-                    ui.label(theme::semibold_text(&snap.rebalance.reason, 12.5, p.text_secondary));
+                    ui.label(theme::body_text(&snap.rebalance.reason, 12.0, p.text_secondary));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(theme::semibold_text(
+                        ui.label(theme::body_text(
                             format!(
                                 "{} / {} blocks",
                                 snap.rebalance.moved_blocks, snap.rebalance.total_candidates
@@ -928,7 +998,7 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                 ));
                 if snap.estimated_makespan_us > 0.0 {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(theme::semibold_text(
+                        ui.label(theme::body_text(
                             format!("16×64KB est. {:.2} ms", snap.estimated_makespan_us / 1000.0),
                             12.0,
                             p.text_muted,
@@ -965,7 +1035,7 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                         } else {
                             b.rand_read_latency_us
                         };
-                        ui.label(theme::semibold_text(
+                        ui.label(theme::body_text(
                             format!("{:.0} MB/s · {:.2} ms", b.seq_read_mbps, lat_us / 1000.0),
                             12.0,
                             p.text_secondary,
@@ -1000,12 +1070,11 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                         theme::progress_bar(ui, p, pct, p.accent_cyan, 6.0);
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.label(theme::semibold_text(
+                            ui.label(theme::body_text(
                                 format!(
                                     "{} GB · {} / {} slots used · {}",
                                     b.size_gb, used, b.total_slots, media_name(&b.media_kind)
-                                ),
-                                11.5,
+                                ), 12.0,
                                 p.text_muted,
                             ));
                             if snap.connected {
@@ -1035,7 +1104,7 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                                             );
                                         }
                                     }
-                                    ui.label(theme::semibold_text("GB", 11.5, p.text_muted));
+                                    ui.label(theme::body_text("GB", 12.0, p.text_muted));
                                     ui.add(
                                         egui::TextEdit::singleline(entry)
                                             .desired_width(54.0)
@@ -1078,7 +1147,7 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
             .sum();
 
         ui.horizontal(|ui| {
-            ui.label(theme::semibold_text("L2 Size (GB)", 13.0, p.text_secondary));
+            ui.label(theme::body_text("L2 Size (GB)", 13.0, p.text_secondary));
             ui.add(
                 egui::TextEdit::singleline(&mut app.l2_input)
                     .desired_width(105.0)
@@ -1106,16 +1175,15 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                 }
             }
             if max_l2_gb > 0 {
-                ui.label(theme::semibold_text(
-                    format!("Max available: {} GB", max_l2_gb),
-                    12.5,
+                ui.label(theme::body_text(
+                    format!("Max available: {} GB", max_l2_gb), 12.0,
                     p.text_muted,
                 ));
             }
         });
 
         ui.add_space(14.0);
-        ui.label(theme::semibold_text(
+        ui.label(theme::body_text(
             "Select L2 backend drives (NTFS 64 KB cluster recommended)",
             13.0,
             p.text_secondary,
@@ -1257,7 +1325,7 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                         },
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(theme::semibold_text(caption, 12.5, p.text_muted));
+                        ui.label(theme::body_text(caption, 12.0, p.text_muted));
                     });
                 });
             });
@@ -1280,7 +1348,7 @@ fn render_storage(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                     14.5,
                     p.coral,
                 ));
-                ui.label(theme::semibold_text(
+                ui.label(theme::body_text(
                     "All existing files on this drive will be permanently deleted.",
                     13.0,
                     p.text_secondary,
@@ -1311,7 +1379,7 @@ fn kv_chip(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, value_col: 
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(theme::semibold_text(label, 12.0, p.text_muted));
+                ui.label(theme::body_text(label, 12.0, p.text_muted));
                 ui.label(theme::bold_text(value, 13.0, value_col));
             });
         });
@@ -1334,9 +1402,8 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
         if snap.volumes.is_empty() {
             theme::subtle_card_frame(p).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.label(theme::semibold_text(
-                    "No volumes are currently configured for caching.",
-                    13.5,
+                ui.label(theme::body_text(
+                    "No volumes are currently configured for caching.", 13.0,
                     p.text_muted,
                 ));
             });
@@ -1369,13 +1436,12 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                         if let Some(d) = info {
                             let (bt, bfg, bbg) = d.badge(p);
                             theme::pill_badge(ui, bt, bfg, bbg);
-                            ui.label(theme::semibold_text(
+                            ui.label(theme::body_text(
                                 format!(
                                     "{} free / {}",
                                     format_gb(d.free_gb),
                                     format_gb(d.total_gb)
-                                ),
-                                12.5,
+                                ), 12.0,
                                 p.text_muted,
                             ));
                         }
@@ -1388,6 +1454,27 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                                 _ => (p.text_muted, p.tint_slate),
                             };
                             theme::pill_badge(ui, &vol.workload_profile, wp_fg, wp_bg);
+                        }
+
+                        if let Some(df) = &snap.defrag_status {
+                            if df.enabled {
+                                let key = format!("{}:", letter_str);
+                                if let Some(dv) = df.volumes.iter().find(|v| v.volume.eq_ignore_ascii_case(&key)) {
+                                    if dv.is_smr_suspected {
+                                        theme::pill_badge(ui, "SMR Blocked", p.coral, p.tint_coral);
+                                    } else if dv.existing_vss_snapshots > 0 && !dv.eligible {
+                                        theme::pill_badge(ui, "VSS Snapshots", p.amber, p.tint_amber);
+                                    } else if dv.eligible {
+                                        let active = df.active_volume.as_deref() == Some(key.as_str())
+                                            && df.phase == "defragmenting";
+                                        if active {
+                                            theme::pill_badge(ui, "Defragging", p.accent_cyan, p.tint_cyan);
+                                        } else {
+                                            theme::pill_badge(ui, "CMR Ready", p.emerald, p.tint_emerald);
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1444,7 +1531,7 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 14.0;
-                            ui.label(theme::semibold_text(
+                            ui.label(theme::body_text(
                                 format!(
                                     "Hit rate: {:.1}%  ·  {} / {} reads",
                                     vol.hit_rate_pct,
@@ -1454,7 +1541,7 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                                 12.0,
                                 p.text_secondary,
                             ));
-                            ui.label(theme::semibold_text(
+                            ui.label(theme::body_text(
                                 format!("Sequential: {:.0}%", vol.seq_ratio_pct),
                                 12.0,
                                 p.text_muted,
@@ -1486,9 +1573,8 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
             .collect();
 
         if available.is_empty() {
-            ui.label(theme::semibold_text(
-                "All detected drives are already configured.",
-                13.5,
+            ui.label(theme::body_text(
+                "All detected drives are already configured.", 13.0,
                 p.text_muted,
             ));
         } else {
@@ -1507,13 +1593,12 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
                         if !drive.fs_type.is_empty() {
                             theme::pill_badge(ui, &drive.fs_type, p.text_secondary, p.bg_input);
                         }
-                        ui.label(theme::semibold_text(
+                        ui.label(theme::body_text(
                             format!(
                                 "{} free / {}",
                                 format_gb(drive.free_gb),
                                 format_gb(drive.total_gb)
-                            ),
-                            12.5,
+                            ), 12.0,
                             p.text_muted,
                         ));
 
@@ -1544,7 +1629,7 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
     ui.add_space(6.0);
     theme::warning_card_frame(p, p.accent_cyan).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.label(theme::semibold_text(
+        ui.label(theme::body_text(
             "Volume changes take effect immediately. L2 adapts to the workload on each drive.",
             13.0,
             p.text_secondary,
@@ -1562,7 +1647,7 @@ fn render_diagnostics(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, sn
             ui.set_min_height(diag_h);
             ui.label(theme::heading_text("Drive Integrity Check", 16.0, p.text_primary));
             ui.add_space(6.0);
-            ui.label(theme::semibold_text(
+            ui.label(theme::body_text(
                 "Check reads and writes on all mounted drives with memtest.exe.",
                 13.0,
                 p.text_secondary,
@@ -1587,7 +1672,7 @@ fn render_diagnostics(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, sn
             ui.set_min_height(diag_h);
             ui.label(theme::heading_text("L2 Speed Benchmark", 16.0, p.text_primary));
             ui.add_space(6.0);
-            ui.label(theme::semibold_text(
+            ui.label(theme::body_text(
                 "Measure throughput on the active L2 drive with nova-bench.exe.",
                 13.0,
                 p.text_secondary,
@@ -1647,9 +1732,8 @@ fn render_diagnostics(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, sn
                     ui.painter().circle_filled(r.center(), 19.0, p.tint_violet);
                     theme::paint_nav_icon(ui.painter(), r, NavIconKind::Diagnostics, p.violet);
                     ui.label(theme::heading_text("Ready to run", 16.0, p.text_primary));
-                    ui.label(theme::semibold_text(
-                        "Results will appear here when you start a test.",
-                        13.5,
+                    ui.label(theme::body_text(
+                        "Results will appear here when you start a test.", 13.0,
                         p.text_muted,
                     ));
                 });
@@ -1708,7 +1792,7 @@ fn render_diagnostics(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, sn
                 15.0,
                 p.coral,
             ));
-            ui.label(theme::semibold_text(
+            ui.label(theme::body_text(
                 "Run chkdsk to repair filesystem errors.",
                 13.0,
                 p.text_secondary,
@@ -1754,9 +1838,8 @@ fn render_diagnostics(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, sn
 }
 
 fn render_startup_setup_screen(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette) {
-    ui.label(theme::semibold_text(
-        "Nova Cache loads a self-signed kernel minifilter (Novacache.sys) and needs Windows Test Mode.",
-        13.5,
+    ui.label(theme::body_text(
+        "Nova Cache loads a self-signed kernel minifilter (Novacache.sys) and needs Windows Test Mode.", 13.0,
         p.text_secondary,
     ));
     ui.add_space(10.0);
@@ -1795,7 +1878,7 @@ fn render_startup_setup_screen(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Pa
                 p.text_primary,
             ));
             ui.add_space(4.0);
-            ui.label(theme::semibold_text(
+            ui.label(theme::body_text(
                 "Software cannot disable Secure Boot automatically. Follow these steps once in BIOS/UEFI, then return to Windows:",
                 13.0,
                 p.text_secondary,
@@ -1810,9 +1893,8 @@ fn render_startup_setup_screen(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Pa
                 ui.add_space(4.0);
             }
             ui.add_space(4.0);
-            ui.label(theme::semibold_text(
-                "Note: If BitLocker is enabled on your Windows drive, back up your recovery key before changing Secure Boot.",
-                12.5,
+            ui.label(theme::body_text(
+                "Note: If BitLocker is enabled on your Windows drive, back up your recovery key before changing Secure Boot.", 12.0,
                 p.text_muted,
             ));
             ui.add_space(8.0);
@@ -1896,7 +1978,7 @@ fn render_startup_setup_screen(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Pa
                 p.text_primary,
             ));
             ui.add_space(4.0);
-            ui.label(theme::semibold_text(
+            ui.label(theme::body_text(
                 "Secure Boot is disabled. Nova Cache can automatically trust its signing certificate, enable Windows Test Mode (bcdedit /set testsigning on), and reopen itself after restart.",
                 13.0,
                 p.text_secondary,
@@ -2023,7 +2105,7 @@ fn render_startup_setup_screen(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Pa
     }
 
     ui.add_space(10.0);
-    ui.label(theme::semibold_text(
+    ui.label(theme::body_text(
         "Note: Kernel anti-cheats (Vanguard, FACEIT, EAAC, etc.) block Test Mode. You can turn Test Mode off anytime in Settings.",
         12.0,
         p.text_muted,
@@ -2054,7 +2136,7 @@ fn render_test_mode_banner(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palett
                         p.coral,
                     ));
                 } else {
-                    ui.label(theme::semibold_text(
+                    ui.label(theme::body_text(
                         "Nova Cache can enable Test Mode automatically. Your PC will restart automatically in 5 seconds after confirmation.",
                         13.0,
                         p.text_secondary,
@@ -2250,9 +2332,8 @@ fn render_system_driver_mode_card(
         });
 
         ui.add_space(6.0);
-        ui.label(theme::semibold_text(
-            "Windows stores Test Mode permanently in BCD until disabled here or uninstalled via Uninstall-NovaCache.cmd.",
-            12.5,
+        ui.label(theme::body_text(
+            "Windows stores Test Mode permanently in BCD until disabled here or uninstalled via Uninstall-NovaCache.cmd.", 12.0,
             p.text_muted,
         ));
         if !app.system_mode.test_mode && app.system_mode.secure_boot {
@@ -2597,9 +2678,8 @@ fn render_settings(
                     }
                 });
                 ui.add_space(2.0);
-                ui.label(theme::semibold_text(
-                    "Opens the dashboard when you sign in to Windows.",
-                    12.5,
+                ui.label(theme::body_text(
+                    "Opens the dashboard when you sign in to Windows.", 12.0,
                     p.text_muted,
                 ));
             });
@@ -2640,9 +2720,8 @@ fn render_settings(
             ui.vertical(|ui| {
                 ui.label(theme::semibold_text("Color Theme", 14.0, p.text_primary));
                 ui.add_space(2.0);
-                ui.label(theme::semibold_text(
-                    "Choose Light, follow Windows, or use Dark.",
-                    12.5,
+                ui.label(theme::body_text(
+                    "Choose Light, follow Windows, or use Dark.", 12.0,
                     p.text_muted,
                 ));
             });
@@ -2657,13 +2736,215 @@ fn render_settings(
     ui.add_space(8.0);
     render_system_driver_mode_card(app, ui, p, snap);
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        if muted_link(ui, p, "nova.gratis").clicked() {
-            crate::open_url("https://nova.gratis");
+    render_defrag_settings_card(app, ui, p, snap);
+}
+
+fn render_defrag_settings_card(
+    app: &mut NovaCacheApp,
+    ui: &mut egui::Ui,
+    p: &Palette,
+    snap: &UiSnapshot,
+) {
+    let df_cfg = snap.defrag_config.clone().unwrap_or_default();
+    let df_st = snap.defrag_status.clone().unwrap_or_default();
+    let connected = snap.connected;
+
+    let (phase_label, phase_fg, phase_bg) = if !df_cfg.enabled {
+        ("Disabled", p.text_secondary, p.tint_slate)
+    } else {
+        match df_st.phase.as_str() {
+            "defragmenting" => ("Active (Micro-Chunks)", p.emerald, p.tint_emerald),
+            "scanning" => ("Scanning", p.accent_cyan, p.tint_cyan),
+            "yielded_busy" => ("Yielded — HDD Busy", p.amber, p.tint_amber),
+            "vss_grace_window" => ("VSS Grace Window", p.amber, p.tint_amber),
+            "thermal_pause" => ("Thermal Pause", p.coral, p.tint_coral),
+            "quiet_hours" => ("Quiet Hours", p.text_secondary, p.tint_slate),
+            "budget_reached" => ("Daily Budget Reached", p.text_secondary, p.tint_slate),
+            _ => ("Idle", p.accent_cyan, p.tint_cyan),
         }
-        if muted_link(ui, p, "Telegram").clicked() {
-            crate::open_url("https://t.me/nova_txt");
-        }
+    };
+
+    theme::card_frame(p).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(theme::heading_text(
+                "Smart HDD Defragmentation (Opt-In)",
+                16.0,
+                p.text_primary,
+            ));
+            theme::pill_badge(ui, phase_label, phase_fg, phase_bg);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let target = !df_cfg.enabled;
+                let btn = if df_cfg.enabled {
+                    theme::secondary_button_enabled(p, "Disable", connected)
+                } else {
+                    theme::primary_button_enabled(p, "Enable", connected)
+                };
+                if ui.add_enabled(connected, btn).clicked() {
+                    let _ = app.command_tx.send(IpcCommand::SetDefragConfig {
+                        enabled: Some(target),
+                        pause_vss_during_defrag: None,
+                        enable_colocation: None,
+                        enable_zbr_zoning: None,
+                        disable_windows_scheduled_defrag: None,
+                        allow_with_existing_snapshots: None,
+                    });
+                }
+                if df_cfg.enabled {
+                    if ui
+                        .add_enabled(
+                            connected,
+                            theme::secondary_button_enabled(p, "Scan Now (Idle)", connected),
+                        )
+                        .clicked()
+                    {
+                        let _ = app.command_tx.send(IpcCommand::TriggerDefragScan);
+                    }
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(theme::body_text(
+            "CMR NTFS HDDs only. Uses crash-safe in-volume FSCTL_MOVE_FILE micro-chunks with instant pause on any external HDD I/O. SSDs and suspected SMR drives are automatically blocked.", 12.0,
+            p.text_muted,
+        ));
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        let mut row = |title: &str, desc: &str, value: bool, on_toggle: &mut dyn FnMut(bool)| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(theme::semibold_text(title, 13.5, p.text_primary));
+                    ui.label(theme::body_text(desc, 12.0, p.text_muted));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if value { "On" } else { "Off" };
+                    let btn = if value {
+                        theme::primary_button_enabled(p, label, connected)
+                    } else {
+                        theme::secondary_button_enabled(p, label, connected)
+                    };
+                    if ui.add_enabled(connected, btn).clicked() {
+                        on_toggle(!value);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        };
+
+        let tx = app.command_tx.clone();
+        row(
+            "Trace-Driven Cold-Start Co-Location",
+            "Packs LaunchReplay boot/game sequences contiguously on outer HDD tracks.",
+            df_cfg.enable_colocation,
+            &mut |v| {
+                let _ = tx.send(IpcCommand::SetDefragConfig {
+                    enabled: None,
+                    pause_vss_during_defrag: None,
+                    enable_colocation: Some(v),
+                    enable_zbr_zoning: None,
+                    disable_windows_scheduled_defrag: None,
+                    allow_with_existing_snapshots: None,
+                });
+            },
+        );
+        let tx = app.command_tx.clone();
+        row(
+            "ZBR Hot/Cold Track Zoning",
+            "Keeps hot data on faster outer tracks and moves large cold/torrent files inward.",
+            df_cfg.enable_zbr_zoning,
+            &mut |v| {
+                let _ = tx.send(IpcCommand::SetDefragConfig {
+                    enabled: None,
+                    pause_vss_during_defrag: None,
+                    enable_colocation: None,
+                    enable_zbr_zoning: Some(v),
+                    disable_windows_scheduled_defrag: None,
+                    allow_with_existing_snapshots: None,
+                });
+            },
+        );
+        let tx = app.command_tx.clone();
+        row(
+            "Pause New VSS Shadow Copies (Max 24h)",
+            "Pauses VSS while defrag runs, then restores it for a 30m grace window so shadow copies run. Volumes with pre-existing snapshots are still skipped by default.",
+            df_cfg.pause_vss_during_defrag,
+            &mut |v| {
+                let _ = tx.send(IpcCommand::SetDefragConfig {
+                    enabled: None,
+                    pause_vss_during_defrag: Some(v),
+                    enable_colocation: None,
+                    enable_zbr_zoning: None,
+                    disable_windows_scheduled_defrag: None,
+                    allow_with_existing_snapshots: None,
+                });
+            },
+        );
+        let tx = app.command_tx.clone();
+        row(
+            "Disable Windows ScheduledDefrag",
+            "Replaces Windows HDD scheduled defrag while preserving weekly TRIM-only on fixed SSDs.",
+            df_cfg.disable_windows_scheduled_defrag,
+            &mut |v| {
+                let _ = tx.send(IpcCommand::SetDefragConfig {
+                    enabled: None,
+                    pause_vss_during_defrag: None,
+                    enable_colocation: None,
+                    enable_zbr_zoning: None,
+                    disable_windows_scheduled_defrag: Some(v),
+                    allow_with_existing_snapshots: None,
+                });
+            },
+        );
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            ui.label(theme::body_text(
+                format!(
+                    "Daily budget: {} / {} MB",
+                    df_st.daily_moved_mb,
+                    df_st.daily_budget_mb.max((df_cfg.daily_move_budget_gb as u64) * 1024)
+                ), 12.0,
+                p.text_secondary,
+            ));
+            ui.label(theme::body_text(
+                format!("Files optimized: {}", df_st.total_files_optimized), 12.0,
+                p.text_secondary,
+            ));
+            ui.label(theme::body_text(
+                format!("Fragments reduced: {}", df_st.total_fragments_reduced), 12.0,
+                p.text_secondary,
+            ));
+            if df_st.vss_paused {
+                ui.label(theme::semibold_text(
+                    format!(
+                        "VSS paused: {}m / {}h max",
+                        df_st.vss_paused_secs / 60,
+                        df_st.vss_max_pause_secs / 3600
+                    ),
+                    12.5,
+                    p.amber,
+                ));
+            } else if df_st.vss_grace_remaining_secs > 0 {
+                ui.label(theme::semibold_text(
+                    format!("VSS grace: {}m left", df_st.vss_grace_remaining_secs / 60),
+                    12.5,
+                    p.amber,
+                ));
+            }
+            if let Some(reason) = &df_st.last_yield_reason {
+                if df_cfg.enabled {
+                    ui.label(theme::body_text(
+                        format!("Last pause: {}", reason),
+                        12.0,
+                        p.text_muted,
+                    ));
+                }
+            }
+        });
     });
 }
 

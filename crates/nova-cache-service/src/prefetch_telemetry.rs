@@ -262,11 +262,13 @@ struct TelemetryInner {
     leap_worker: SourceWorkerStats,
     bundle_head_worker: SourceWorkerStats,
     subblock_worker: SourceWorkerStats,
+    trace_replay_worker: SourceWorkerStats,
     markov_funnel: MarkovFunnelStats,
     leap_funnel: LeapFunnelStats,
     markov_time: SourceTimeliness,
     leap_time: SourceTimeliness,
     bundle_head_time: SourceTimeliness,
+    trace_replay_time: SourceTimeliness,
     sec_start_ms: u64,
     reads_this_sec: u64,
     next_burst_id: u64,
@@ -287,11 +289,13 @@ impl Default for TelemetryInner {
             leap_worker: Default::default(),
             bundle_head_worker: Default::default(),
             subblock_worker: Default::default(),
+            trace_replay_worker: Default::default(),
             markov_funnel: Default::default(),
             leap_funnel: Default::default(),
             markov_time: Default::default(),
             leap_time: Default::default(),
             bundle_head_time: Default::default(),
+            trace_replay_time: Default::default(),
             sec_start_ms: 0,
             reads_this_sec: 0,
             next_burst_id: 1,
@@ -310,6 +314,7 @@ impl TelemetryInner {
             PrefetchSource::Leap => &mut self.leap_worker,
             PrefetchSource::BundleHead => &mut self.bundle_head_worker,
             PrefetchSource::SubblockFill => &mut self.subblock_worker,
+            PrefetchSource::TraceReplay => &mut self.trace_replay_worker,
         }
     }
 
@@ -319,6 +324,7 @@ impl TelemetryInner {
             PrefetchSource::Leap => Some(&mut self.leap_time),
             PrefetchSource::BundleHead => Some(&mut self.bundle_head_time),
             PrefetchSource::SubblockFill => None,
+            PrefetchSource::TraceReplay => Some(&mut self.trace_replay_time),
         }
     }
 
@@ -1032,11 +1038,15 @@ impl PrefetchTelemetry {
                 "subblock_fill": {
                     "worker": inner.subblock_worker,
                 },
+                "trace_replay": {
+                    "worker": inner.trace_replay_worker,
+                },
             });
             let timeliness = json!({
                 "markov": inner.markov_time,
                 "leap": inner.leap_time,
                 "bundle_head": inner.bundle_head_time,
+                "trace_replay": inner.trace_replay_time,
                 "tracked_inflight": self.inflight.len(),
             });
             let bursts: Vec<BurstSummary> = inner.recent_bursts.iter().cloned().collect();

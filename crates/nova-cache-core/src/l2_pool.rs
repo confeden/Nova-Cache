@@ -119,6 +119,7 @@ pub struct L2Pool {
     backends: [Option<L2Backend>; MAX_L2_BACKENDS],
     plan: PlacementPlan,
     block_size: usize,
+    hot_demote_strikes: [u8; MAX_L2_BACKENDS],
 }
 
 /// Measure real unbuffered device profile: 2 MB sequential write/read throughput
@@ -288,6 +289,7 @@ impl L2Pool {
             backends: std::array::from_fn(|_| None),
             plan: PlacementPlan::default(),
             block_size,
+            hot_demote_strikes: [0; MAX_L2_BACKENDS],
         }
     }
 
@@ -445,30 +447,81 @@ impl L2Pool {
     }
 
     /// Decay live latencies and recompute the placement plan.
-    /// Returns `true` if any backend changed tier role or shifted stripe share by >= 12%.
+    /// Requires 3 consecutive bad ticks before demoting a fixed `HotStripe` SSD to `ColdOverflow`.
+    /// Returns `true` if any backend changed tier role or shifted stripe share by >= 20%
+    /// with a >= 5% estimated makespan change.
     pub fn refresh_placement_plan(&mut self) -> bool {
+        use crate::l2_placement::BackendTierRole;
         self.decay_live_latencies();
-        let prev: Vec<(u8, crate::l2_placement::BackendTierRole, f64)> = self
-            .plan
+        let prev_plan = self.plan.clone();
+        let prev: Vec<(u8, BackendTierRole, f64)> = prev_plan
             .weights
             .iter()
             .map(|w| (w.backend_id, w.role, w.share_pct))
             .collect();
-        self.recompute_plan();
-        if prev.len() != self.plan.weights.len() {
-            return true;
-        }
-        for w in &self.plan.weights {
-            match prev.iter().find(|&&(id, _, _)| id == w.backend_id) {
-                Some(&(_, old_role, old_share)) => {
-                    if old_role != w.role || (old_share - w.share_pct).abs() >= 12.0 {
-                        return true;
-                    }
+        let metrics = self.backend_metrics();
+        let candidate_plan = compute_placement_plan(&metrics, DEFAULT_REFERENCE_CHUNKS);
+
+        let mut suppress_demotion = false;
+        for w in &candidate_plan.weights {
+            let idx = w.backend_id as usize;
+            if idx >= MAX_L2_BACKENDS {
+                continue;
+            }
+            let old_role = prev
+                .iter()
+                .find(|&&(id, _, _)| id == w.backend_id)
+                .map(|&(_, r, _)| r);
+            let m_opt = metrics.iter().find(|m| m.backend_id == w.backend_id);
+            let is_fixed_online = m_opt
+                .map(|m| m.online && !m.draining && !m.removable)
+                .unwrap_or(false);
+            if old_role == Some(BackendTierRole::HotStripe)
+                && w.role == BackendTierRole::ColdOverflow
+                && is_fixed_online
+            {
+                self.hot_demote_strikes[idx] = self.hot_demote_strikes[idx].saturating_add(1);
+                if self.hot_demote_strikes[idx] < 3 {
+                    suppress_demotion = true;
                 }
-                None => return true,
+            } else if w.role == BackendTierRole::HotStripe
+                || !m_opt.map(|m| m.online && !m.draining).unwrap_or(false)
+            {
+                self.hot_demote_strikes[idx] = 0;
             }
         }
-        false
+
+        if suppress_demotion {
+            return false;
+        }
+
+        let len_changed = prev.len() != candidate_plan.weights.len();
+        let mut role_changed = false;
+        let mut large_share_shift = false;
+        for w in &candidate_plan.weights {
+            match prev.iter().find(|&&(id, _, _)| id == w.backend_id) {
+                Some(&(_, old_role, old_share)) => {
+                    if old_role != w.role {
+                        role_changed = true;
+                    } else if (old_share - w.share_pct).abs() >= 20.0 {
+                        large_share_shift = true;
+                    }
+                }
+                None => role_changed = true,
+            }
+        }
+        let makespan_changed = prev_plan.estimated_makespan_us <= 0.0
+            || ((candidate_plan.estimated_makespan_us - prev_plan.estimated_makespan_us).abs()
+                / prev_plan.estimated_makespan_us)
+                >= 0.05;
+
+        if len_changed || role_changed || (large_share_shift && makespan_changed) {
+            self.plan = candidate_plan;
+            true
+        } else {
+            self.plan = prev_plan;
+            false
+        }
     }
 
     pub fn placement_plan(&self) -> &PlacementPlan {
@@ -744,6 +797,116 @@ impl L2Pool {
         slot.comp_len = 0;
         slot.valid_len = raw.len() as u32;
         Ok((false, crc))
+    }
+
+    /// Batch-write multiple slots with LZ4 compression + CRC32 computation outside backend locks
+    /// and true overlapped NCQ batching per backend (`QD=16` on Windows 10+).
+    pub fn write_batch_with_crc(
+        &self,
+        items: &mut [(L2Slot, &[u8], bool)],
+    ) -> Vec<Result<(bool, u32), String>> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        // Prepare compressed payloads + CRCs for each item
+        struct Prepared {
+            did_comp: bool,
+            comp_len: u16,
+            valid_len: u32,
+            crc: u32,
+            comp_buf: Option<Vec<u8>>,
+        }
+        let mut prepared = Vec::with_capacity(items.len());
+        for &mut (_, raw, allow_compress) in items.iter_mut() {
+            let mut did_comp = false;
+            let mut comp_len = 0u16;
+            let mut comp_buf = None;
+            if raw.len() == self.block_size && raw.len() == 65_536 && allow_compress {
+                if let Some(c) = crate::lz4_codec::try_compress_l2_block(raw) {
+                    comp_len = c.len() as u16;
+                    did_comp = true;
+                    comp_buf = Some(c);
+                }
+            }
+            let crc = if let Some(ref c) = comp_buf {
+                crate::persistence::crc32_ieee(c)
+            } else {
+                crate::persistence::crc32_ieee(raw)
+            };
+            prepared.push(Prepared {
+                did_comp,
+                comp_len,
+                valid_len: raw.len() as u32,
+                crc,
+                comp_buf,
+            });
+        }
+
+        let mut results: Vec<Result<(bool, u32), String>> = (0..items.len())
+            .map(|_| Err("uninitialized batch result".to_string()))
+            .collect();
+
+        // Group indices by backend ID
+        let mut by_backend: [Vec<usize>; MAX_L2_BACKENDS] = Default::default();
+        for (idx, (slot, _, _)) in items.iter().enumerate() {
+            let b = slot.backend as usize;
+            if b < MAX_L2_BACKENDS {
+                by_backend[b].push(idx);
+            } else {
+                results[idx] = Err(format!("Invalid backend ID {}", slot.backend));
+            }
+        }
+
+        for (bid, indices) in by_backend.iter().enumerate() {
+            if indices.is_empty() {
+                continue;
+            }
+            let Some(backend) = self.backends.get(bid).and_then(|o| o.as_ref()) else {
+                for &idx in indices {
+                    results[idx] = Err(format!("Invalid or offline backend ID {}", bid));
+                }
+                continue;
+            };
+            if indices.len() == 1 {
+                let idx = indices[0];
+                let slot_id = items[idx].0.slot as usize;
+                let payload = prepared[idx].comp_buf.as_deref().unwrap_or(items[idx].1);
+                let wres = if prepared[idx].did_comp || payload.len() < self.block_size {
+                    backend.tier.write_trimmed(slot_id, payload)
+                } else {
+                    backend.tier.write(slot_id, payload)
+                };
+                match wres {
+                    Ok(()) => {
+                        items[idx].0.comp_len = prepared[idx].comp_len;
+                        items[idx].0.valid_len = prepared[idx].valid_len;
+                        results[idx] = Ok((prepared[idx].did_comp, prepared[idx].crc));
+                    }
+                    Err(e) => results[idx] = Err(e),
+                }
+            } else {
+                let batch_args: Vec<(usize, &[u8])> = indices
+                    .iter()
+                    .map(|&idx| {
+                        let slot_id = items[idx].0.slot as usize;
+                        let payload = prepared[idx].comp_buf.as_deref().unwrap_or(items[idx].1);
+                        (slot_id, payload)
+                    })
+                    .collect();
+                let batch_res = backend.tier.write_batch(&batch_args);
+                for (&idx, wres) in indices.iter().zip(batch_res.into_iter()) {
+                    match wres {
+                        Ok(()) => {
+                            items[idx].0.comp_len = prepared[idx].comp_len;
+                            items[idx].0.valid_len = prepared[idx].valid_len;
+                            results[idx] = Ok((prepared[idx].did_comp, prepared[idx].crc));
+                        }
+                        Err(e) => results[idx] = Err(e),
+                    }
+                }
+            }
+        }
+        results
     }
 
     pub fn write_raw_payload(&self, slot: &L2Slot, payload: &[u8]) -> Result<(), String> {
@@ -1073,7 +1236,21 @@ mod tests {
         assert_eq!(pool.placement_plan().role_of(0), BackendTierRole::HotStripe);
         assert_eq!(pool.placement_plan().role_of(1), BackendTierRole::HotStripe);
 
-        // Inject a 20 ms live latency spike on backend 1 -> must demote to ColdOverflow
+        // Sustained 20 ms live latency spike on backend 1 -> must require 3 consecutive bad ticks to demote
+        pool.backends[1]
+            .as_ref()
+            .unwrap()
+            .live_read_latency_us
+            .store(20_000, Ordering::Relaxed);
+        assert!(!pool.refresh_placement_plan());
+        assert_eq!(pool.placement_plan().role_of(1), BackendTierRole::HotStripe);
+        pool.backends[1]
+            .as_ref()
+            .unwrap()
+            .live_read_latency_us
+            .store(20_000, Ordering::Relaxed);
+        assert!(!pool.refresh_placement_plan());
+        assert_eq!(pool.placement_plan().role_of(1), BackendTierRole::HotStripe);
         pool.backends[1]
             .as_ref()
             .unwrap()
@@ -1094,6 +1271,62 @@ mod tests {
             }
         }
         assert!(recovered, "backend 1 should recover to HotStripe after decay");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_refresh_placement_plan_ignores_small_latency_jitter() {
+        let dir = std::env::temp_dir().join(format!(
+            "nova_l2_jitter_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p0 = dir.join("ssd0.dat");
+        let p1 = dir.join("ssd1.dat");
+        let bs = 65_536usize;
+        let b0 = Some(DeviceBench {
+            seq_read_mbps: 450.0,
+            seq_write_mbps: 400.0,
+            rand_read_latency_us: 250.0,
+        });
+        let b1 = Some(DeviceBench {
+            seq_read_mbps: 330.0,
+            seq_write_mbps: 400.0,
+            rand_read_latency_us: 400.0,
+        });
+        let mut pool = L2Pool::new_from_specs_with_bench(
+            &[
+                (0, 1, p0, (bs * 4) as u64, b0),
+                (1, 2, p1, (bs * 4) as u64, b1),
+            ],
+            bs,
+        )
+        .unwrap();
+        let initial_weights: Vec<(u8, f64)> = pool
+            .placement_plan()
+            .weights
+            .iter()
+            .map(|w| (w.backend_id, w.share_pct))
+            .collect();
+
+        // Small live latency jitter on backend 1 must not trigger plan churn
+        pool.backends[1]
+            .as_ref()
+            .unwrap()
+            .live_read_latency_us
+            .store(450, Ordering::Relaxed);
+        assert!(!pool.refresh_placement_plan());
+        let after_weights: Vec<(u8, f64)> = pool
+            .placement_plan()
+            .weights
+            .iter()
+            .map(|w| (w.backend_id, w.share_pct))
+            .collect();
+        assert_eq!(initial_weights, after_weights);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

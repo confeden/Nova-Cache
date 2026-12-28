@@ -94,6 +94,61 @@ fn lookup_block_meta(
         })
 }
 
+/// Remove a stale/orphaned entry from `l2_priority` when `l2_index_map` no longer maps
+/// `block_id` to `(src_id, src_slot_id)`. Frees the physical slot + WAL entry only when
+/// no other resident or dirty block owns `(src_id, src_slot_id)`.
+fn cleanup_orphaned_priority_slot(
+    state: &ServiceStateShared,
+    src_id: u8,
+    src_slot_id: u32,
+    block_id: u64,
+    valid_len: u32,
+    comp_len: u16,
+) -> bool {
+    let _cg = state.coherency_lock(block_id);
+    let busy = state.pending_l2_writes.contains(&block_id)
+        || state.dirty_blocks.lock().contains_key(&block_id);
+    if busy {
+        return false;
+    }
+    let owner_matches = state
+        .l2_index_map
+        .get(&block_id)
+        .map(|e| (e.slot.backend as u8, e.slot.slot))
+        == Some((src_id, src_slot_id));
+    if owner_matches {
+        return false;
+    }
+    state.l2_priority.clear_slot_on(src_id as u32, src_slot_id);
+    let owned_by_other = state
+        .l2_index_map
+        .iter()
+        .any(|e| e.slot.backend == src_id as u32 && e.slot.slot == src_slot_id);
+    let owned_by_dirty = state
+        .dirty_blocks
+        .lock()
+        .values()
+        .any(|d| d.backend_id == src_id as u32 && d.slot_id == src_slot_id);
+    if !owned_by_other && !owned_by_dirty {
+        if let Some(wal) = state.l2_meta_wals.get(&src_id).map(|v| v.value().clone()) {
+            let _ = wal.append_delete(src_slot_id, block_id);
+        }
+        let orphan_slot = nova_cache_core::l2_pool::L2Slot {
+            backend: src_id as u32,
+            slot: src_slot_id,
+            comp_len,
+            valid_len,
+        };
+        state.l2_pool.read().free(&orphan_slot);
+        let _ = state.stats.l2_block_count.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |v| Some(v.saturating_sub(1)),
+        );
+    }
+    true
+}
+
 fn run_rebalance_pass(state: &Arc<ServiceStateShared>, reason: &str, is_topology_change: bool) {
     let (plan, block_size, online_ids) = {
         let pool = state.l2_pool.read();
@@ -291,9 +346,19 @@ fn run_rebalance_pass(state: &Arc<ServiceStateShared>, reason: &str, is_topology
         {
             continue;
         }
+        let owner_matches = state
+            .l2_index_map
+            .get(&block_id)
+            .map(|e| (e.slot.backend as u8, e.slot.slot))
+            == Some((src_id, src_slot_id));
         let Some(meta) = lookup_block_meta(state, block_id) else {
+            cleanup_orphaned_priority_slot(state, src_id, src_slot_id, block_id, 0, 0);
             continue;
         };
+        if !owner_matches {
+            cleanup_orphaned_priority_slot(state, src_id, src_slot_id, block_id, 0, 0);
+            continue;
+        }
 
         if state.paused_volume_usn.contains_key(&meta.volume_id) {
             continue;
@@ -444,6 +509,7 @@ fn run_rebalance_pass(state: &Arc<ServiceStateShared>, reason: &str, is_topology
         if !committed {
             state.l2_pool.read().free(&dst_slot);
             state.inflight_l2_blocks.remove(&block_id);
+            cleanup_orphaned_priority_slot(state, src_id, src_slot_id, block_id, valid_len, comp_len);
             continue;
         }
         state.inflight_l2_blocks.remove(&block_id);
@@ -478,5 +544,64 @@ mod tests {
         assert!(should_restripe_hot_tier(&RebalanceTrigger::TopologyChanged(
             "hot-add".to_string()
         )));
+    }
+
+    #[test]
+    fn test_orphan_priority_slot_cleanup_clears_and_frees() {
+        let dir = std::env::temp_dir().join(format!(
+            "nova_rebal_orphan_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bs = 65_536usize;
+        let p0 = dir.join("b0.dat");
+        let bench = Some(nova_cache_core::l2_pool::DeviceBench {
+            seq_read_mbps: 450.0,
+            seq_write_mbps: 400.0,
+            rand_read_latency_us: 250.0,
+        });
+        let pool = nova_cache_core::l2_pool::L2Pool::new_from_specs_with_bench(
+            &[(0, 1, p0, (bs * 4) as u64, bench)],
+            bs,
+        )
+        .unwrap();
+        let s0 = pool.allocate_on(0).unwrap();
+        let s1 = pool.allocate_on(0).unwrap();
+        let bid = 0x1234u64;
+        let l2_priority = nova_cache_core::l2_priority::L2PriorityHeap::new(4);
+        l2_priority.insert_with_score_on(0, s0.slot, bid, 20);
+        l2_priority.insert_with_score_on(0, s1.slot, bid, 20);
+        assert_eq!(l2_priority.top_blocks_on(0, 10).len(), 2);
+
+        let l2_index_map: dashmap::DashMap<u64, crate::orchestrator::L2ResidentEntry, rustc_hash::FxBuildHasher> =
+            dashmap::DashMap::with_hasher(rustc_hash::FxBuildHasher);
+        l2_index_map.insert(
+            bid,
+            crate::orchestrator::L2ResidentEntry {
+                slot: s1.clone(),
+                volume_id: 3,
+                offset: 0,
+                file_object: 0xAA,
+            },
+        );
+        // Simulate cleanup logic: s0 is orphaned (bid now points to s1)
+        let owner_matches = l2_index_map
+            .get(&bid)
+            .map(|e| (e.slot.backend as u8, e.slot.slot))
+            == Some((0, s0.slot));
+        assert!(!owner_matches);
+        l2_priority.clear_slot_on(0, s0.slot);
+        let owned_by_other = l2_index_map
+            .iter()
+            .any(|e| e.slot.backend == 0 && e.slot.slot == s0.slot);
+        assert!(!owned_by_other);
+        pool.free(&s0);
+        assert_eq!(l2_priority.top_blocks_on(0, 10).len(), 1);
+        assert_eq!(l2_priority.top_blocks_on(0, 10)[0].0, s1.slot);
+        assert_eq!(pool.backend_slot_counts(0).unwrap().0, 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

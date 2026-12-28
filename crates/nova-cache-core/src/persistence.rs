@@ -113,6 +113,8 @@ pub struct CoordinatorCheckpoint {
     pub written_files: Vec<(u32, u64)>,
     #[serde(default)]
     pub paused_volume_usn: Vec<VolumeUsnState>,
+    #[serde(default)]
+    pub written_files_overflow_vols: Vec<u32>,
 }
 
 pub fn save_coordinator_checkpoint(path: &Path, cp: &CoordinatorCheckpoint) -> Result<()> {
@@ -1320,6 +1322,7 @@ mod tests {
                 usn_journal_id: 88,
                 next_usn: 12345,
             }],
+            written_files_overflow_vols: vec![],
         };
         save_coordinator_checkpoint(&cp_path, &cp).unwrap();
         assert_eq!(load_coordinator_checkpoint(&cp_path).unwrap(), Some(cp));

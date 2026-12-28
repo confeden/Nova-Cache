@@ -27,6 +27,13 @@ impl<K: Hash + Eq + Clone + Send, V: Clone + Send> CacheEngine<K, V> {
         }
     }
 
+    pub fn peek(&self, key: &K) -> Option<V> {
+        match self {
+            Self::Arc(c) => c.peek(key),
+            Self::S3Fifo(c) => c.peek(key),
+        }
+    }
+
     pub fn get(&self, key: &K) -> Option<V> {
         match self {
             Self::Arc(c) => c.get(key),
@@ -48,16 +55,24 @@ impl<K: Hash + Eq + Clone + Send, V: Clone + Send> CacheEngine<K, V> {
     }
 
     pub fn insert(&self, key: K, value: V) -> Option<(K, V)> {
+        self.insert_with_hint(key, value, 0)
+    }
+
+    pub fn insert_with_hint(&self, key: K, value: V, cost_hint: u8) -> Option<(K, V)> {
         match self {
             Self::Arc(c) => c.insert(key, value),
-            Self::S3Fifo(c) => c.insert(key, value),
+            Self::S3Fifo(c) => c.insert_with_hint(key, value, cost_hint),
         }
     }
 
     pub fn insert_t2(&self, key: K, value: V) -> Option<(K, V)> {
+        self.insert_t2_with_hint(key, value, 0)
+    }
+
+    pub fn insert_t2_with_hint(&self, key: K, value: V, cost_hint: u8) -> Option<(K, V)> {
         match self {
             Self::Arc(c) => c.insert_t2(key, value),
-            Self::S3Fifo(c) => c.insert_t2(key, value),
+            Self::S3Fifo(c) => c.insert_t2_with_hint(key, value, cost_hint),
         }
     }
 

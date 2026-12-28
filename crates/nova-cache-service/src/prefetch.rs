@@ -34,6 +34,7 @@ pub enum PrefetchSource {
     Leap,
     BundleHead,
     SubblockFill,
+    TraceReplay,
 }
 
 /// Maximum entries for the unopenable-file negative cache.
@@ -409,7 +410,7 @@ pub fn check_prefetch_effectiveness(
 
 fn is_block_in_l1(state: &crate::orchestrator::ServiceStateShared, block_id: u64) -> bool {
     let cache = state.arc_cache.read().clone();
-    if let Some(cached) = cache.get(&block_id) {
+    if let Some(cached) = cache.peek(&block_id) {
         matches!(cached.slot, SlotLocation::Pool(_))
     } else {
         false
@@ -497,7 +498,13 @@ fn record_prefetched_block(
     {
         let cache_seq = state.config.read().cache.l2.cache_sequential;
         let vol_prof = state.volume_stats.volume_intensity_profile(volume_id);
-        let (should_admit, initial_score) = crate::orchestrator::decide_l2_admission(
+        let l2_total = state.l2_pool.read().total_slots().max(1) as f64;
+        let l2_used = state
+            .stats
+            .l2_block_count
+            .load(std::sync::atomic::Ordering::Relaxed) as f64;
+        let l2_util_pct = (l2_used / l2_total) * 100.0;
+        let (should_admit, initial_score) = crate::orchestrator::decide_l2_admission_with_util(
             io_class,
             false,
             cache_seq,
@@ -506,6 +513,7 @@ fn record_prefetched_block(
             block_id,
             vol_prof.l2_score_delta,
             vol_prof.suppress_seq_normal,
+            l2_util_pct,
         );
         if should_admit {
             let placement_class = match io_class {
@@ -579,6 +587,20 @@ impl Drop for SubblockFillGuard<'_> {
     }
 }
 
+struct PrefetchInflightGuard<'a> {
+    set: &'a DashSet<u64>,
+    items: [(u64, u64); COALESCE_MAX_BLOCKS],
+    len: usize,
+}
+
+impl Drop for PrefetchInflightGuard<'_> {
+    fn drop(&mut self) {
+        for i in 0..self.len {
+            self.set.remove(&self.items[i].1);
+        }
+    }
+}
+
 fn process_prefetch_job(
     state: &Arc<crate::orchestrator::ServiceStateShared>,
     job: PrefetchJob,
@@ -607,6 +629,11 @@ fn process_prefetch_job(
     if all_len == 0 {
         return;
     }
+    let _inflight_guard = PrefetchInflightGuard {
+        set: &state.inflight_prefetch_blocks,
+        items: all_buf,
+        len: all_len,
+    };
     let all_items = &all_buf[..all_len];
 
     let now_ms = crate::orchestrator::monotonic_ms();
@@ -623,10 +650,13 @@ fn process_prefetch_job(
     let mut rem_buf = [(0u64, 0u64); COALESCE_MAX_BLOCKS];
     let mut rem_len = 0usize;
     for &(blk_off, bid) in all_items {
-        let cached_opt = arc_cache_snap.get(&bid);
+        let cached_opt = arc_cache_snap.peek(&bid);
         if cached_opt
             .as_ref()
-            .map(|c| matches!(c.slot, SlotLocation::Pool(_)))
+            .map(|c| {
+                matches!(c.slot, SlotLocation::Pool(_))
+                    && (job.source != PrefetchSource::SubblockFill || c.size >= block_size)
+            })
             .unwrap_or(false)
         {
             skipped_l1 += 1;
@@ -701,8 +731,11 @@ fn process_prefetch_job(
         return;
     }
 
-    // BundleHead and Markov are strictly L2 SSD -> L1 RAM pre-warmers (0.35 ms, zero HDD contention).
-    if matches!(job.source, PrefetchSource::BundleHead | PrefetchSource::Markov) {
+    // BundleHead, Markov, and TraceReplay are strictly L2 SSD -> L1 RAM pre-warmers (0.35 ms, zero HDD contention).
+    if matches!(
+        job.source,
+        PrefetchSource::BundleHead | PrefetchSource::Markov | PrefetchSource::TraceReplay
+    ) {
         cancel_inflight_all(state, &remaining);
         return;
     }
@@ -739,8 +772,8 @@ fn process_prefetch_job(
             .last_foreground_miss_ms
             .load(std::sync::atomic::Ordering::Relaxed);
         let hdd_busy =
-            last_miss > 0 && crate::orchestrator::monotonic_ms().saturating_sub(last_miss) < 25;
-        if stride != block_size as i64 || hdd_busy {
+            last_miss > 0 && crate::orchestrator::monotonic_ms().saturating_sub(last_miss) < 100;
+        if job.io_class != IoClass::GameAndShader || stride != block_size as i64 || hdd_busy {
             let first_in_l2 = state.l2_index_map.contains_key(&remaining[0].1);
             state.prefetch_telemetry.record_worker_skip_hdd_busy(
                 job.source,
@@ -1118,6 +1151,7 @@ fn fetch_from_hdd(
 fn prefetch_worker_loop(
     state: Arc<crate::orchestrator::ServiceStateShared>,
     receiver: Receiver<PrefetchJob>,
+    subblock_rx: Receiver<PrefetchJob>,
     shutdown_rx: crossbeam::channel::Receiver<()>,
     block_size: usize,
     worker_id: usize,
@@ -1131,14 +1165,34 @@ fn prefetch_worker_loop(
             let mut hdd_buf: Option<AlignedBuffer> = None;
 
             loop {
+                if shutdown_rx.try_recv().is_ok() {
+                    break;
+                }
+                // Strict priority: always drain fast Markov/Leap/BundleHead jobs before SubblockFill.
+                if let Ok(job) = receiver.try_recv() {
+                    process_prefetch_job(&state, job, block_size, &mut l2_scratch, &mut hdd_buf);
+                    continue;
+                }
                 crossbeam::select! {
+                    recv(shutdown_rx) -> _ => break,
                     recv(receiver) -> msg => match msg {
                         Ok(job) => {
                             process_prefetch_job(&state, job, block_size, &mut l2_scratch, &mut hdd_buf);
                         }
                         Err(_) => break,
                     },
-                    recv(shutdown_rx) -> _ => break,
+                    recv(subblock_rx) -> msg => match msg {
+                        Ok(job) => {
+                            process_prefetch_job(&state, job, block_size, &mut l2_scratch, &mut hdd_buf);
+                        }
+                        Err(_) => {
+                            if let Ok(job) = receiver.recv() {
+                                process_prefetch_job(&state, job, block_size, &mut l2_scratch, &mut hdd_buf);
+                            } else {
+                                break;
+                            }
+                        }
+                    },
                 }
             }
             info!("Prefetch worker {} exiting.", worker_id);
@@ -1149,6 +1203,7 @@ fn prefetch_worker_loop(
 pub fn start_prefetch_workers(
     state: Arc<crate::orchestrator::ServiceStateShared>,
     receiver: Receiver<PrefetchJob>,
+    subblock_rx: Receiver<PrefetchJob>,
     shutdown_rx: crossbeam::channel::Receiver<()>,
     block_size: usize,
     worker_count: usize,
@@ -1158,6 +1213,7 @@ pub fn start_prefetch_workers(
         let h = prefetch_worker_loop(
             state.clone(),
             receiver.clone(),
+            subblock_rx.clone(),
             shutdown_rx.clone(),
             block_size,
             i,

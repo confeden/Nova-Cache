@@ -29,6 +29,44 @@ pub struct SharedMemHeader {
     pub reserved: [u32; 1],
 }
 
+pub const NOVACACHE_TELEMETRY_MAGIC: u32 = 0x4E43_544D;
+pub const NOVACACHE_TELEMETRY_VERSION: u32 = 3;
+
+/// Optional 64-byte-aligned telemetry tail appended after `CacheData`.
+/// Must match `SHARED_MEM_TELEMETRY_TAIL` in `driver/novacache/Novacache.h` byte-for-byte.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SharedMemTelemetryTail {
+    pub magic: u32,
+    pub version: u32,
+    pub l1_hit_irps: u64,
+    pub l1_hit_bytes: u64,
+    pub l1_hit_ticks: u64,
+    pub l2_hit_irps: u64,
+    pub l2_hit_bytes: u64,
+    pub l2_hit_ticks: u64,
+    pub miss_irps: u64,
+    pub miss_bytes: u64,
+    pub miss_ticks: u64,
+    pub phys_miss_irps: u64,
+    pub phys_miss_bytes: u64,
+    pub phys_miss_ticks: u64,
+    pub large_phys_miss_bytes: u64,
+    pub large_phys_miss_ticks: u64,
+    pub external_disk_io_seq: u64,
+    pub last_external_io_tick: u64,
+    pub paging_read_irps: u64,
+    pub paging_read_bytes: u64,
+    pub oversized_read_irps: u64,
+    pub oversized_read_bytes: u64,
+    pub paging_l1_hit_irps: u64,
+    pub paging_l1_hit_bytes: u64,
+    pub paging_l2_hit_irps: u64,
+    pub paging_l2_hit_bytes: u64,
+    pub paging_warm_chunks: u64,
+    pub paging_bypass_irps: u64,
+}
+
 pub const SHARED_MEM_IO_CLASS_SHIFT: u32 = 4;
 pub const SHARED_MEM_IO_CLASS_MASK: u32 = 0x0000_00F0;
 pub const SHARED_MEM_FLAG_L2_HIT: u32 = 0x0000_0100;
@@ -84,6 +122,25 @@ pub const CACHE_DIR_COMP_LEN_SHIFT: u32 = 4;
 pub const CACHE_DIR_COMP_LEN_MASK: u32 = 0x000F_FFF0;
 pub const CACHE_DIR_BACKEND_SHIFT: u32 = 20;
 pub const CACHE_DIR_BACKEND_MASK: u32 = 0x0070_0000;
+pub const CACHE_DIR_SAME_BYTE_BIT: u32 = 0x0080_0000;
+pub const CACHE_DIR_FILL_BYTE_SHIFT: u32 = 24;
+pub const CACHE_DIR_FILL_BYTE_MASK: u32 = 0xFF00_0000;
+
+/// Returns `Some(byte)` iff `data` is non-empty and every byte equals `byte`.
+/// Uses 8-byte word comparison so non-uniform data rejects on the first word (~2 ns).
+#[inline]
+pub fn detect_uniform_byte(data: &[u8]) -> Option<u8> {
+    let first = *data.first()?;
+    let word = u64::from_ne_bytes([first; 8]);
+    let (prefix, middle, suffix) = unsafe { data.align_to::<u64>() };
+    if prefix.iter().any(|&b| b != first)
+        || middle.iter().any(|&w| w != word)
+        || suffix.iter().any(|&b| b != first)
+    {
+        return None;
+    }
+    Some(first)
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct EvictedL1Entry {
@@ -140,6 +197,7 @@ pub struct SharedMemoryRing {
     l1_dir_ptr: *mut CacheDirectoryEntry,
     l2_dir_ptr: *mut CacheDirectoryEntry,
     l1_data_ptr: *mut u8,
+    telemetry_ptr: *const SharedMemTelemetryTail,
     data_event: HANDLE,
     event_name: String,
     pop_lock: Mutex<()>,
@@ -174,13 +232,17 @@ impl SharedMemoryRing {
 
         // Extended size layout:
         // Header + Ring Descs + Ring Data + Cache Directory + L2 Cache Directory + Cache Data
+        // + optional 64B-aligned SharedMemTelemetryTail (ignored by older drivers).
         // Ring and cache have independent capacities
-        let total_size = header_size
+        let base_size = header_size
             + (ring_capacity * desc_size)
             + (ring_capacity * block_size)
             + (cache_capacity * entry_size)
             + (l2_capacity * entry_size)
             + (cache_capacity * block_size);
+        let telemetry_offset = (base_size + 63) & !63;
+        let telemetry_size = std::mem::size_of::<SharedMemTelemetryTail>();
+        let total_size = telemetry_offset + telemetry_size;
 
         // Use a unique name per process to prevent stale section reuse.
         // When CreateFileMappingW finds an existing section with the same name,
@@ -263,6 +325,10 @@ impl SharedMemoryRing {
         let ring_data_ptr = (view_ptr.Value as usize + ring_data_offset) as *const u8;
         let cache_data_offset = l2_directory_offset + (l2_capacity * entry_size);
         let l1_data_ptr = (view_ptr.Value as usize + cache_data_offset) as *mut u8;
+        let telemetry_ptr = (view_ptr.Value as usize + telemetry_offset) as *mut SharedMemTelemetryTail;
+        unsafe {
+            ptr::write_bytes(telemetry_ptr as *mut u8, 0, telemetry_size);
+        }
         let block_is_pow2 = block_size > 0 && block_size.is_power_of_two();
         let block_shift = if block_is_pow2 {
             block_size.trailing_zeros()
@@ -294,6 +360,7 @@ impl SharedMemoryRing {
             l1_dir_ptr: directory_ptr,
             l2_dir_ptr: l2_directory_ptr,
             l1_data_ptr,
+            telemetry_ptr: telemetry_ptr as *const SharedMemTelemetryTail,
             data_event,
             event_name,
             pop_lock: Mutex::new(()),
@@ -351,6 +418,84 @@ impl SharedMemoryRing {
             let reads = ptr::read_volatile(&(*header).cached_reads_total);
             let writes = ptr::read_volatile(&(*header).cached_writes_total);
             (hits, reads, writes)
+        }
+    }
+
+    pub fn get_driver_telemetry(&self) -> Option<SharedMemTelemetryTail> {
+        if self.telemetry_ptr.is_null() {
+            return None;
+        }
+        unsafe {
+            let t = self.telemetry_ptr;
+            let magic = ptr::read_volatile(&(*t).magic);
+            if magic != NOVACACHE_TELEMETRY_MAGIC {
+                return None;
+            }
+            let version = ptr::read_volatile(&(*t).version);
+            if version == 0 || version > NOVACACHE_TELEMETRY_VERSION {
+                return None;
+            }
+            std::sync::atomic::fence(Ordering::Acquire);
+            let (paging_read_irps, paging_read_bytes, oversized_read_irps, oversized_read_bytes) =
+                if version >= 2 {
+                    (
+                        ptr::read_volatile(&(*t).paging_read_irps),
+                        ptr::read_volatile(&(*t).paging_read_bytes),
+                        ptr::read_volatile(&(*t).oversized_read_irps),
+                        ptr::read_volatile(&(*t).oversized_read_bytes),
+                    )
+                } else {
+                    (0, 0, 0, 0)
+                };
+            let (
+                paging_l1_hit_irps,
+                paging_l1_hit_bytes,
+                paging_l2_hit_irps,
+                paging_l2_hit_bytes,
+                paging_warm_chunks,
+                paging_bypass_irps,
+            ) = if version >= 3 {
+                (
+                    ptr::read_volatile(&(*t).paging_l1_hit_irps),
+                    ptr::read_volatile(&(*t).paging_l1_hit_bytes),
+                    ptr::read_volatile(&(*t).paging_l2_hit_irps),
+                    ptr::read_volatile(&(*t).paging_l2_hit_bytes),
+                    ptr::read_volatile(&(*t).paging_warm_chunks),
+                    ptr::read_volatile(&(*t).paging_bypass_irps),
+                )
+            } else {
+                (0, 0, 0, 0, 0, 0)
+            };
+            Some(SharedMemTelemetryTail {
+                magic,
+                version,
+                l1_hit_irps: ptr::read_volatile(&(*t).l1_hit_irps),
+                l1_hit_bytes: ptr::read_volatile(&(*t).l1_hit_bytes),
+                l1_hit_ticks: ptr::read_volatile(&(*t).l1_hit_ticks),
+                l2_hit_irps: ptr::read_volatile(&(*t).l2_hit_irps),
+                l2_hit_bytes: ptr::read_volatile(&(*t).l2_hit_bytes),
+                l2_hit_ticks: ptr::read_volatile(&(*t).l2_hit_ticks),
+                miss_irps: ptr::read_volatile(&(*t).miss_irps),
+                miss_bytes: ptr::read_volatile(&(*t).miss_bytes),
+                miss_ticks: ptr::read_volatile(&(*t).miss_ticks),
+                phys_miss_irps: ptr::read_volatile(&(*t).phys_miss_irps),
+                phys_miss_bytes: ptr::read_volatile(&(*t).phys_miss_bytes),
+                phys_miss_ticks: ptr::read_volatile(&(*t).phys_miss_ticks),
+                large_phys_miss_bytes: ptr::read_volatile(&(*t).large_phys_miss_bytes),
+                large_phys_miss_ticks: ptr::read_volatile(&(*t).large_phys_miss_ticks),
+                external_disk_io_seq: ptr::read_volatile(&(*t).external_disk_io_seq),
+                last_external_io_tick: ptr::read_volatile(&(*t).last_external_io_tick),
+                paging_read_irps,
+                paging_read_bytes,
+                oversized_read_irps,
+                oversized_read_bytes,
+                paging_l1_hit_irps,
+                paging_l1_hit_bytes,
+                paging_l2_hit_irps,
+                paging_l2_hit_bytes,
+                paging_warm_chunks,
+                paging_bypass_irps,
+            })
         }
     }
 
@@ -548,15 +693,40 @@ impl SharedMemoryRing {
             }
 
             let mut evicted: Option<(EvictedL1Entry, Option<Vec<u8>>)> = None;
+            let mut coalesce_range: Option<(u64, usize)> = None;
+            let mut existing_same_byte: Option<u8> = None;
+            let mut existing_range: Option<(u64, usize)> = None;
+            let new_fill = detect_uniform_byte(data);
             let slot = if let Some(s) = matched_slot {
+                let existing = &*directory_ptr.add(s);
+                let existing_valid = ptr::read_volatile(&existing.valid);
+                let existing_off = ptr::read_volatile(&existing.offset);
+                let existing_len = ptr::read_volatile(&existing.length) as usize;
+                existing_range = Some((existing_off, existing_len));
+                if (existing_valid & CACHE_DIR_SAME_BYTE_BIT) != 0 {
+                    existing_same_byte = Some(
+                        ((existing_valid & CACHE_DIR_FILL_BYTE_MASK) >> CACHE_DIR_FILL_BYTE_SHIFT)
+                            as u8,
+                    );
+                }
                 if data.len() < self.block_size {
-                    let existing = &*directory_ptr.add(s);
-                    let existing_off = ptr::read_volatile(&existing.offset);
-                    let existing_len = ptr::read_volatile(&existing.length) as usize;
                     let existing_end = existing_off.saturating_add(existing_len as u64);
                     let new_end = offset.saturating_add(data.len() as u64);
                     if existing_off <= offset && new_end <= existing_end {
                         return (Some(s), None);
+                    }
+                    // Coalesce contiguous or overlapping sub-block reads inside the same 64 KB block.
+                    if existing_len > 0
+                        && self.block_index(existing_off) == block_idx
+                        && offset <= existing_end
+                        && new_end >= existing_off
+                    {
+                        let merged_off = existing_off.min(offset);
+                        let merged_end = existing_end.max(new_end);
+                        let merged_len = (merged_end - merged_off) as usize;
+                        if self.block_offset_in_slot(merged_off) + merged_len <= self.block_size {
+                            coalesce_range = Some((merged_off, merged_len));
+                        }
                     }
                 }
                 s
@@ -575,12 +745,19 @@ impl SharedMemoryRing {
                         && vic_len == self.block_size
                         && self.block_offset_in_slot(vic_offset) == 0
                     {
-                        let mut buf = Vec::with_capacity(self.block_size);
-                        let vic_ptr = data_start_ptr.add(victim_slot * self.block_size);
-                        // SAFETY: victim slot is bounded by `cache_capacity * block_size`.
-                        ptr::copy_nonoverlapping(vic_ptr, buf.as_mut_ptr(), self.block_size);
-                        buf.set_len(self.block_size);
-                        Some(buf)
+                        if (vic_valid & CACHE_DIR_SAME_BYTE_BIT) != 0 {
+                            let fill = ((vic_valid & CACHE_DIR_FILL_BYTE_MASK)
+                                >> CACHE_DIR_FILL_BYTE_SHIFT)
+                                as u8;
+                            Some(vec![fill; self.block_size])
+                        } else {
+                            let mut buf = Vec::with_capacity(self.block_size);
+                            let vic_ptr = data_start_ptr.add(victim_slot * self.block_size);
+                            // SAFETY: victim slot is bounded by `cache_capacity * block_size`.
+                            ptr::copy_nonoverlapping(vic_ptr, buf.as_mut_ptr(), self.block_size);
+                            buf.set_len(self.block_size);
+                            Some(buf)
+                        }
                     } else {
                         None
                     };
@@ -623,22 +800,52 @@ impl SharedMemoryRing {
             ptr::write_volatile(&mut (*entry_ptr).valid, 0);
             std::sync::atomic::fence(Ordering::Release);
 
-            // 2. Write metadata (store EXACT offset and EXACT length)
-            ptr::write_volatile(&mut (*entry_ptr).offset, offset);
+            // 2. Write metadata (store merged range when coalescing, otherwise EXACT offset/length)
+            let (final_off, final_len) = coalesce_range.unwrap_or((offset, data.len()));
+            ptr::write_volatile(&mut (*entry_ptr).offset, final_off);
             ptr::write_volatile(&mut (*entry_ptr).volume_id, volume_id);
             ptr::write_volatile(&mut (*entry_ptr).slot_index, slot as u32);
-            ptr::write_volatile(&mut (*entry_ptr).length, data.len() as u32);
+            ptr::write_volatile(&mut (*entry_ptr).length, final_len as u32);
             ptr::write_volatile(&mut (*entry_ptr).file_object, file_object as usize);
 
-            // 3. Write data to cache data slot AT THE EXACT CHUNK OFFSET
+            // 3. Write data to cache data slot (skip copy completely for uniform same-byte blocks)
             let slot_ptr = data_start_ptr.add(slot * self.block_size);
-            ptr::copy_nonoverlapping(data.as_ptr(), slot_ptr.add(chunk_data_offset), data.len());
+            let final_valid = if coalesce_range.is_none() {
+                if let Some(fill) = new_fill {
+                    CACHE_DIR_VALID_BIT
+                        | CACHE_DIR_SAME_BYTE_BIT
+                        | ((fill as u32) << CACHE_DIR_FILL_BYTE_SHIFT)
+                } else {
+                    ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        slot_ptr.add(chunk_data_offset),
+                        data.len(),
+                    );
+                    CACHE_DIR_VALID_BIT
+                }
+            } else if existing_same_byte.is_some() && existing_same_byte == new_fill {
+                let fill = new_fill.unwrap();
+                CACHE_DIR_VALID_BIT
+                    | CACHE_DIR_SAME_BYTE_BIT
+                    | ((fill as u32) << CACHE_DIR_FILL_BYTE_SHIFT)
+            } else {
+                if let (Some(old_fill), Some((ex_off, ex_len))) =
+                    (existing_same_byte, existing_range)
+                {
+                    let ex_in_slot = self.block_offset_in_slot(ex_off);
+                    if ex_in_slot + ex_len <= self.block_size {
+                        ptr::write_bytes(slot_ptr.add(ex_in_slot), old_fill, ex_len);
+                    }
+                }
+                ptr::copy_nonoverlapping(data.as_ptr(), slot_ptr.add(chunk_data_offset), data.len());
+                CACHE_DIR_VALID_BIT
+            };
 
             // 4. Increment generation counter, then mark valid (freq=0)
             let new_seq = (*entry_ptr).sequence_num.wrapping_add(1);
             ptr::write_volatile(&mut (*entry_ptr).sequence_num, new_seq);
             std::sync::atomic::fence(Ordering::Release);
-            ptr::write_volatile(&mut (*entry_ptr).valid, CACHE_DIR_VALID_BIT);
+            ptr::write_volatile(&mut (*entry_ptr).valid, final_valid);
 
             (Some(slot), evicted)
         }
@@ -672,18 +879,28 @@ impl SharedMemoryRing {
                 {
                     continue;
                 }
-                ptr::copy_nonoverlapping(
-                    data_start_ptr.add(idx * self.block_size),
-                    scratch.as_mut_ptr(),
-                    self.block_size,
-                );
+                let is_same_byte = (v_before & CACHE_DIR_SAME_BYTE_BIT) != 0;
+                let fill_byte =
+                    ((v_before & CACHE_DIR_FILL_BYTE_MASK) >> CACHE_DIR_FILL_BYTE_SHIFT) as u8;
+                if is_same_byte {
+                    scratch.fill(fill_byte);
+                } else {
+                    ptr::copy_nonoverlapping(
+                        data_start_ptr.add(idx * self.block_size),
+                        scratch.as_mut_ptr(),
+                        self.block_size,
+                    );
+                }
                 std::sync::atomic::fence(Ordering::Acquire);
                 let seq_after = ptr::read_volatile(&entry.sequence_num);
                 let v_after = ptr::read_volatile(&entry.valid);
                 if seq_before == seq_after && (v_after & CACHE_DIR_VALID_BIT) != 0 {
-                    let is_zero = scratch.chunks_exact(8).all(|c| {
-                        u64::from_ne_bytes(c.try_into().unwrap()) == 0
-                    }) && scratch.chunks_exact(8).remainder().iter().all(|&b| b == 0);
+                    let is_zero = (is_same_byte && fill_byte == 0)
+                        || (!is_same_byte
+                            && scratch
+                                .chunks_exact(8)
+                                .all(|c| u64::from_ne_bytes(c.try_into().unwrap()) == 0)
+                            && scratch.chunks_exact(8).remainder().iter().all(|&b| b == 0));
                     if !is_zero {
                         out.push((vol_id, offset, file_obj, scratch.clone()));
                     }
@@ -757,6 +974,24 @@ impl SharedMemoryRing {
             std::sync::atomic::fence(Ordering::Release);
         }
         (l1_cleared, l2_cleared)
+    }
+
+    /// Invalidate a specific L1 directory slot by raw index (e.g. during balloon shrinking).
+    pub fn invalidate_l1_slot(&self, slot: usize) {
+        if slot >= self.cache_capacity {
+            return;
+        }
+        let bucket = slot / 4;
+        let _bucket_guard = lock_bucket(&self.l1_bucket_locks[bucket & 63]);
+        unsafe {
+            let entry_ptr = self.l1_dir_ptr.add(slot);
+            if (ptr::read_volatile(&(*entry_ptr).valid) & CACHE_DIR_VALID_BIT) != 0 {
+                let new_seq = (*entry_ptr).sequence_num.wrapping_add(1);
+                ptr::write_volatile(&mut (*entry_ptr).sequence_num, new_seq);
+                ptr::write_volatile(&mut (*entry_ptr).valid, 0);
+                std::sync::atomic::fence(Ordering::Release);
+            }
+        }
     }
 
     pub fn invalidate_l1_cache(&self, volume_id: u32, offset: u64, file_object: usize) {
@@ -837,6 +1072,32 @@ impl SharedMemoryRing {
         comp_len: u16,
         valid_len: u32,
         valid: bool,
+    ) {
+        self.insert_l2_cache_entry_full(
+            volume_id,
+            offset,
+            file_object,
+            backend_id,
+            l2_slot,
+            comp_len,
+            valid_len,
+            valid,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_l2_cache_entry_full(
+        &self,
+        volume_id: u32,
+        offset: u64,
+        file_object: usize,
+        backend_id: u8,
+        l2_slot: u32,
+        comp_len: u16,
+        valid_len: u32,
+        valid: bool,
+        same_byte: Option<u8>,
     ) {
         if self.l2_capacity == 0 {
             return;
@@ -957,7 +1218,12 @@ impl SharedMemoryRing {
             let new_seq = (*entry_ptr).sequence_num.wrapping_add(1);
             ptr::write_volatile(&mut (*entry_ptr).sequence_num, new_seq);
             std::sync::atomic::fence(Ordering::Release);
-            let valid_word = if comp_len > 0 {
+            let valid_word = if let Some(fill) = same_byte {
+                CACHE_DIR_VALID_BIT
+                    | CACHE_DIR_SAME_BYTE_BIT
+                    | ((fill as u32) << CACHE_DIR_FILL_BYTE_SHIFT)
+                    | backend_bits
+            } else if comp_len > 0 {
                 CACHE_DIR_VALID_BIT
                     | CACHE_DIR_COMPRESSED_BIT
                     | ((comp_len as u32) << CACHE_DIR_COMP_LEN_SHIFT)
@@ -1093,6 +1359,36 @@ mod tests {
         assert_eq!(std::mem::offset_of!(CacheDirectoryEntry, file_object), 32);
 
         assert_eq!(std::mem::size_of::<ConnectionContext>(), 656);
+
+        assert_eq!(std::mem::size_of::<SharedMemTelemetryTail>(), 216);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, magic), 0);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, version), 4);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, l1_hit_irps), 8);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, l1_hit_bytes), 16);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, l1_hit_ticks), 24);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, l2_hit_irps), 32);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, l2_hit_bytes), 40);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, l2_hit_ticks), 48);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, miss_irps), 56);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, miss_bytes), 64);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, miss_ticks), 72);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, phys_miss_irps), 80);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, phys_miss_bytes), 88);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, phys_miss_ticks), 96);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, large_phys_miss_bytes), 104);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, large_phys_miss_ticks), 112);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, external_disk_io_seq), 120);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, last_external_io_tick), 128);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, paging_read_irps), 136);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, paging_read_bytes), 144);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, oversized_read_irps), 152);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, oversized_read_bytes), 160);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, paging_l1_hit_irps), 168);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, paging_l1_hit_bytes), 176);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, paging_l2_hit_irps), 184);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, paging_l2_hit_bytes), 192);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, paging_warm_chunks), 200);
+        assert_eq!(std::mem::offset_of!(SharedMemTelemetryTail, paging_bypass_irps), 208);
     }
 
     #[test]
@@ -1202,6 +1498,7 @@ mod tests {
             l1_dir_ptr: (base + l1_dir_off) as *mut CacheDirectoryEntry,
             l2_dir_ptr: (base + l2_dir_off) as *mut CacheDirectoryEntry,
             l1_data_ptr: (base + l1_data_off) as *mut u8,
+            telemetry_ptr: ptr::null(),
             data_event: HANDLE::default(),
             event_name: String::new(),
             pop_lock: Mutex::new(()),
@@ -1553,7 +1850,7 @@ mod tests {
         let desc_size = std::mem::size_of::<SharedMemBlockDesc>();
         let entry_size = std::mem::size_of::<CacheDirectoryEntry>();
         let cache_dir_off = header_size + ring_capacity * desc_size + ring_capacity * block_size;
-        let cache_data_off = cache_dir_off + (cache_capacity + l2_capacity) * entry_size;
+        let _cache_data_off = cache_dir_off + (cache_capacity + l2_capacity) * entry_size;
         unsafe {
             let dir_ptr = (ring.view_ptr as usize + cache_dir_off) as *const CacheDirectoryEntry;
             let entry = &*dir_ptr.add(s2);
@@ -1561,9 +1858,280 @@ mod tests {
             assert_eq!(entry.offset, 16);
             assert_eq!(entry.length, 16);
             assert_eq!(entry.file_object, 0x202);
-            let data_ptr = (ring.view_ptr as usize + cache_data_off + s2 * block_size) as *const u8;
-            let slice = std::slice::from_raw_parts(data_ptr.add(16), 16);
-            assert_eq!(slice, &sub2[..]);
+            assert_ne!(entry.valid & CACHE_DIR_SAME_BYTE_BIT, 0);
+            assert_eq!(
+                (entry.valid & CACHE_DIR_FILL_BYTE_MASK) >> CACHE_DIR_FILL_BYTE_SHIFT,
+                0xCC
+            );
         }
+    }
+
+    #[test]
+    fn test_insert_l1_subblock_coalesces_contiguous_and_overlapping() {
+        let block_size = 64usize;
+        let ring_capacity = 2usize;
+        let cache_capacity = 4usize;
+        let l2_capacity = 4usize;
+        let total_size = std::mem::size_of::<SharedMemHeader>()
+            + ring_capacity * std::mem::size_of::<SharedMemBlockDesc>()
+            + ring_capacity * block_size
+            + (cache_capacity + l2_capacity) * std::mem::size_of::<CacheDirectoryEntry>()
+            + cache_capacity * block_size;
+        let mut backing = vec![0u8; total_size];
+        let ring = make_test_ring(&mut backing, ring_capacity, cache_capacity, l2_capacity, block_size);
+
+        let header_size = std::mem::size_of::<SharedMemHeader>();
+        let desc_size = std::mem::size_of::<SharedMemBlockDesc>();
+        let entry_size = std::mem::size_of::<CacheDirectoryEntry>();
+        let cache_dir_off = header_size + ring_capacity * desc_size + ring_capacity * block_size;
+        let cache_data_off = cache_dir_off + (cache_capacity + l2_capacity) * entry_size;
+
+        let part1 = vec![0x11u8; 16];
+        let (s1, _) = ring.insert_l1_cache_returning_slot(4, 0, &part1, 0x303);
+        let slot = s1.unwrap();
+
+        // Contiguous: 0..16 + 16..32 -> 0..32
+        let part2 = vec![0x22u8; 16];
+        let (s2, _) = ring.insert_l1_cache_returning_slot(4, 16, &part2, 0x303);
+        assert_eq!(s2, Some(slot));
+
+        // Overlapping: 0..32 + 24..48 -> 0..48 (bytes 24..48 updated to 0x33, 0..16=0x11, 16..24=0x22)
+        let part3 = vec![0x33u8; 24];
+        let (s3, _) = ring.insert_l1_cache_returning_slot(4, 24, &part3, 0x303);
+        assert_eq!(s3, Some(slot));
+
+        unsafe {
+            let dir_ptr = (ring.view_ptr as usize + cache_dir_off) as *const CacheDirectoryEntry;
+            let entry = &*dir_ptr.add(slot);
+            assert_eq!(entry.offset, 0);
+            assert_eq!(entry.length, 48);
+            let data_ptr = (ring.view_ptr as usize + cache_data_off + slot * block_size) as *const u8;
+            let bytes = std::slice::from_raw_parts(data_ptr, 48);
+            assert!(bytes[0..16].iter().all(|&b| b == 0x11));
+            assert!(bytes[16..24].iter().all(|&b| b == 0x22));
+            assert!(bytes[24..48].iter().all(|&b| b == 0x33));
+        }
+
+        // Disjoint: 0..48 + 56..64 -> falls back to replacing with 56..64
+        let part4 = vec![0x44u8; 8];
+        let (s4, _) = ring.insert_l1_cache_returning_slot(4, 56, &part4, 0x303);
+        assert_eq!(s4, Some(slot));
+        unsafe {
+            let dir_ptr = (ring.view_ptr as usize + cache_dir_off) as *const CacheDirectoryEntry;
+            let entry = &*dir_ptr.add(slot);
+            assert_eq!(entry.offset, 56);
+            assert_eq!(entry.length, 8);
+            assert_ne!(entry.valid & CACHE_DIR_SAME_BYTE_BIT, 0);
+            assert_eq!(
+                (entry.valid & CACHE_DIR_FILL_BYTE_MASK) >> CACHE_DIR_FILL_BYTE_SHIFT,
+                0x44
+            );
+        }
+    }
+
+    #[test]
+    fn test_detect_uniform_byte() {
+        assert_eq!(detect_uniform_byte(&[]), None);
+        assert_eq!(detect_uniform_byte(&[0u8; 64]), Some(0));
+        assert_eq!(detect_uniform_byte(&[0xABu8; 65_536]), Some(0xAB));
+        let mut mixed = vec![0x55u8; 1024];
+        mixed[777] = 0x56;
+        assert_eq!(detect_uniform_byte(&mixed), None);
+        // Unaligned subslice check
+        let buf = vec![0x33u8; 67];
+        assert_eq!(detect_uniform_byte(&buf[3..64]), Some(0x33));
+    }
+
+    #[test]
+    fn test_l1_same_byte_dedup_does_not_touch_data_and_snapshot_reads_fill() {
+        let block_size = 64usize;
+        let ring_capacity = 2usize;
+        let cache_capacity = 4usize;
+        let l2_capacity = 4usize;
+        let total_size = std::mem::size_of::<SharedMemHeader>()
+            + ring_capacity * std::mem::size_of::<SharedMemBlockDesc>()
+            + ring_capacity * block_size
+            + (cache_capacity + l2_capacity) * std::mem::size_of::<CacheDirectoryEntry>()
+            + cache_capacity * block_size;
+        let mut backing = vec![0xCCu8; total_size];
+        let ring = make_test_ring(&mut backing, ring_capacity, cache_capacity, l2_capacity, block_size);
+
+        let header_size = std::mem::size_of::<SharedMemHeader>();
+        let desc_size = std::mem::size_of::<SharedMemBlockDesc>();
+        let entry_size = std::mem::size_of::<CacheDirectoryEntry>();
+        let cache_dir_off = header_size + ring_capacity * desc_size + ring_capacity * block_size;
+        let cache_data_off = cache_dir_off + (cache_capacity + l2_capacity) * entry_size;
+
+        let uniform = vec![0x7Au8; block_size];
+        let (slot_opt, _) = ring.insert_l1_cache_returning_slot(5, 0, &uniform, 0x505);
+        let slot = slot_opt.unwrap();
+
+        unsafe {
+            let dir_ptr = (ring.view_ptr as usize + cache_dir_off) as *const CacheDirectoryEntry;
+            let entry = &*dir_ptr.add(slot);
+            assert_ne!(entry.valid & CACHE_DIR_SAME_BYTE_BIT, 0);
+            assert_eq!((entry.valid & CACHE_DIR_FILL_BYTE_MASK) >> CACHE_DIR_FILL_BYTE_SHIFT, 0x7A);
+            // Verify l1Data bytes were NOT written (sentinel 0xCC remains untouched)
+            let data_ptr = (ring.view_ptr as usize + cache_data_off + slot * block_size) as *const u8;
+            let raw = std::slice::from_raw_parts(data_ptr, block_size);
+            assert!(raw.iter().all(|&b| b == 0xCC));
+        }
+
+        let snap = ring.read_l1_snapshot_entries();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].0, 5);
+        assert_eq!(snap[0].1, 0);
+        assert_eq!(snap[0].2, 0x505);
+        assert_eq!(snap[0].3, uniform);
+    }
+
+    #[test]
+    fn test_l1_same_byte_coalesce_materializes_on_mixed_slice() {
+        let block_size = 64usize;
+        let ring_capacity = 2usize;
+        let cache_capacity = 4usize;
+        let l2_capacity = 4usize;
+        let total_size = std::mem::size_of::<SharedMemHeader>()
+            + ring_capacity * std::mem::size_of::<SharedMemBlockDesc>()
+            + ring_capacity * block_size
+            + (cache_capacity + l2_capacity) * std::mem::size_of::<CacheDirectoryEntry>()
+            + cache_capacity * block_size;
+        let mut backing = vec![0xEEu8; total_size];
+        let ring = make_test_ring(&mut backing, ring_capacity, cache_capacity, l2_capacity, block_size);
+
+        let header_size = std::mem::size_of::<SharedMemHeader>();
+        let desc_size = std::mem::size_of::<SharedMemBlockDesc>();
+        let entry_size = std::mem::size_of::<CacheDirectoryEntry>();
+        let cache_dir_off = header_size + ring_capacity * desc_size + ring_capacity * block_size;
+        let cache_data_off = cache_dir_off + (cache_capacity + l2_capacity) * entry_size;
+
+        let uniform_first = vec![0x11u8; 32];
+        let (s1, _) = ring.insert_l1_cache_returning_slot(5, 0, &uniform_first, 0x606);
+        let slot = s1.unwrap();
+
+        let mut mixed_second = vec![0x22u8; 32];
+        mixed_second[0] = 0x99;
+        let (s2, _) = ring.insert_l1_cache_returning_slot(5, 32, &mixed_second, 0x606);
+        assert_eq!(s2, Some(slot));
+
+        unsafe {
+            let dir_ptr = (ring.view_ptr as usize + cache_dir_off) as *const CacheDirectoryEntry;
+            let entry = &*dir_ptr.add(slot);
+            assert_eq!(entry.valid & CACHE_DIR_SAME_BYTE_BIT, 0);
+            assert_eq!(entry.offset, 0);
+            assert_eq!(entry.length, 64);
+            let data_ptr = (ring.view_ptr as usize + cache_data_off + slot * block_size) as *const u8;
+            let bytes = std::slice::from_raw_parts(data_ptr, 64);
+            assert!(bytes[0..32].iter().all(|&b| b == 0x11));
+            assert_eq!(&bytes[32..64], &mixed_second[..]);
+        }
+    }
+
+    #[test]
+    fn test_l2_same_byte_valid_bits_roundtrip() {
+        let block_size = 64usize;
+        let ring_capacity = 2usize;
+        let cache_capacity = 4usize;
+        let l2_capacity = 4usize;
+        let total_size = std::mem::size_of::<SharedMemHeader>()
+            + ring_capacity * std::mem::size_of::<SharedMemBlockDesc>()
+            + ring_capacity * block_size
+            + (cache_capacity + l2_capacity) * std::mem::size_of::<CacheDirectoryEntry>()
+            + cache_capacity * block_size;
+        let mut backing = vec![0u8; total_size];
+        let ring = make_test_ring(&mut backing, ring_capacity, cache_capacity, l2_capacity, block_size);
+
+        ring.insert_l2_cache_entry_full(3, 0, 0x707, 2, 99, 128, 64, true, Some(0x42));
+        let num_buckets = l2_capacity / 4;
+        let bucket = hash_bucket(3, 0x707, 0, num_buckets);
+        let base_slot = bucket * 4;
+        unsafe {
+            let mut found = false;
+            for w in 0..4 {
+                let e = &*ring.l2_dir_ptr.add(base_slot + w);
+                if (e.valid & CACHE_DIR_VALID_BIT) != 0 && e.file_object == 0x707 {
+                    assert_ne!(e.valid & CACHE_DIR_SAME_BYTE_BIT, 0);
+                    assert_eq!(e.valid & CACHE_DIR_COMPRESSED_BIT, 0);
+                    assert_eq!((e.valid & CACHE_DIR_FILL_BYTE_MASK) >> CACHE_DIR_FILL_BYTE_SHIFT, 0x42);
+                    assert_eq!((e.valid & CACHE_DIR_BACKEND_MASK) >> CACHE_DIR_BACKEND_SHIFT, 2);
+                    found = true;
+                }
+            }
+            assert!(found);
+        }
+    }
+
+    #[test]
+    fn test_driver_telemetry_magic_gating() {
+        let mut backing = vec![0u8; 4096];
+        let mut ring = make_test_ring(&mut backing, 2, 4, 4, 64);
+        assert_eq!(ring.get_driver_telemetry(), None);
+
+        let mut tail = vec![0u8; std::mem::size_of::<SharedMemTelemetryTail>() + 64];
+        let align_pad = (64 - (tail.as_ptr() as usize % 64)) % 64;
+        let tail_ptr = unsafe { tail.as_mut_ptr().add(align_pad) as *mut SharedMemTelemetryTail };
+        ring.telemetry_ptr = tail_ptr as *const SharedMemTelemetryTail;
+        assert_eq!(ring.get_driver_telemetry(), None);
+
+        unsafe {
+            (*tail_ptr).version = NOVACACHE_TELEMETRY_VERSION;
+            (*tail_ptr).l1_hit_irps = 12;
+            (*tail_ptr).l1_hit_bytes = 786_432;
+            (*tail_ptr).l1_hit_ticks = 500;
+            (*tail_ptr).phys_miss_irps = 3;
+            (*tail_ptr).phys_miss_bytes = 393_216;
+            (*tail_ptr).phys_miss_ticks = 45_000;
+            (*tail_ptr).large_phys_miss_bytes = 262_144;
+            (*tail_ptr).large_phys_miss_ticks = 20_000;
+            (*tail_ptr).paging_read_irps = 7;
+            (*tail_ptr).paging_read_bytes = 28_672;
+            (*tail_ptr).oversized_read_irps = 2;
+            (*tail_ptr).oversized_read_bytes = 10_485_760;
+            (*tail_ptr).paging_l1_hit_irps = 5;
+            (*tail_ptr).paging_l1_hit_bytes = 20_480;
+            (*tail_ptr).paging_l2_hit_irps = 3;
+            (*tail_ptr).paging_l2_hit_bytes = 12_288;
+            (*tail_ptr).paging_warm_chunks = 9;
+            (*tail_ptr).paging_bypass_irps = 4;
+            (*tail_ptr).magic = NOVACACHE_TELEMETRY_MAGIC;
+        }
+        let got = ring.get_driver_telemetry().expect("expected telemetry");
+        assert_eq!(got.l1_hit_irps, 12);
+        assert_eq!(got.l1_hit_bytes, 786_432);
+        assert_eq!(got.phys_miss_irps, 3);
+        assert_eq!(got.large_phys_miss_bytes, 262_144);
+        assert_eq!(got.paging_read_irps, 7);
+        assert_eq!(got.paging_read_bytes, 28_672);
+        assert_eq!(got.oversized_read_irps, 2);
+        assert_eq!(got.oversized_read_bytes, 10_485_760);
+        assert_eq!(got.paging_l1_hit_irps, 5);
+        assert_eq!(got.paging_l1_hit_bytes, 20_480);
+        assert_eq!(got.paging_l2_hit_irps, 3);
+        assert_eq!(got.paging_l2_hit_bytes, 12_288);
+        assert_eq!(got.paging_warm_chunks, 9);
+        assert_eq!(got.paging_bypass_irps, 4);
+
+        // v2 telemetry remains readable with zeroed v3 fields
+        unsafe {
+            (*tail_ptr).version = 2;
+        }
+        let got_v2 = ring.get_driver_telemetry().expect("expected v2 telemetry");
+        assert_eq!(got_v2.paging_read_irps, 7);
+        assert_eq!(got_v2.oversized_read_bytes, 10_485_760);
+        assert_eq!(got_v2.paging_l1_hit_irps, 0);
+        assert_eq!(got_v2.paging_l2_hit_bytes, 0);
+        assert_eq!(got_v2.paging_warm_chunks, 0);
+        assert_eq!(got_v2.paging_bypass_irps, 0);
+
+        // v1 telemetry remains readable with zeroed v2 & v3 fields
+        unsafe {
+            (*tail_ptr).version = 1;
+        }
+        let got_v1 = ring.get_driver_telemetry().expect("expected v1 telemetry");
+        assert_eq!(got_v1.l1_hit_irps, 12);
+        assert_eq!(got_v1.paging_read_irps, 0);
+        assert_eq!(got_v1.oversized_read_bytes, 0);
+        assert_eq!(got_v1.paging_l1_hit_irps, 0);
+        assert_eq!(got_v1.paging_bypass_irps, 0);
     }
 }

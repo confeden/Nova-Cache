@@ -84,9 +84,9 @@ impl Palette {
             bg_active: Color32::from_rgb(72, 68, 96),
             border_subtle: Color32::from_rgb(57, 57, 73),
             border_strong: Color32::from_rgb(87, 87, 111),
-            text_primary: Color32::from_rgb(245, 245, 255),
-            text_secondary: Color32::from_rgb(200, 200, 222),
-            text_muted: Color32::from_rgb(167, 167, 194),
+            text_primary: Color32::from_rgb(242, 244, 252),
+            text_secondary: Color32::from_rgb(196, 201, 218),
+            text_muted: Color32::from_rgb(150, 156, 178),
             accent_cyan: Color32::from_rgb(145, 199, 255),
             accent_blue: Color32::from_rgb(102, 80, 217),
             accent_blue_hover: Color32::from_rgb(141, 128, 250),
@@ -116,9 +116,9 @@ impl Palette {
             bg_active: Color32::from_rgb(223, 217, 250),
             border_subtle: Color32::from_rgb(227, 227, 239),
             border_strong: Color32::from_rgb(199, 199, 218),
-            text_primary: Color32::from_rgb(32, 32, 53),
-            text_secondary: Color32::from_rgb(73, 73, 97),
-            text_muted: Color32::from_rgb(98, 98, 124),
+            text_primary: Color32::from_rgb(22, 24, 38),
+            text_secondary: Color32::from_rgb(62, 66, 86),
+            text_muted: Color32::from_rgb(92, 97, 118),
             accent_cyan: Color32::from_rgb(21, 95, 174),
             accent_blue: Color32::from_rgb(96, 70, 213),
             accent_blue_hover: Color32::from_rgb(80, 56, 190),
@@ -142,6 +142,10 @@ pub fn snap_pos(ui: &egui::Ui, pos: Pos2) -> Pos2 {
     Pos2::new((pos.x * ppp).round() / ppp, (pos.y * ppp).round() / ppp)
 }
 
+pub fn body_font(size: f32) -> FontId {
+    FontId::proportional(size.round())
+}
+
 pub fn bold_font(size: f32) -> FontId {
     static BOLD_FAMILY: std::sync::OnceLock<FontFamily> = std::sync::OnceLock::new();
     let fam = BOLD_FAMILY.get_or_init(|| FontFamily::Name("bold".into()));
@@ -150,8 +154,15 @@ pub fn bold_font(size: f32) -> FontId {
 
 fn heading_font(size: f32) -> FontId {
     static HEADING_FAMILY: std::sync::OnceLock<FontFamily> = std::sync::OnceLock::new();
+    if size < 20.0 {
+        return bold_font(size);
+    }
     let fam = HEADING_FAMILY.get_or_init(|| FontFamily::Name("heading".into()));
     FontId::new(size.round(), fam.clone())
+}
+
+pub fn body_text(text: impl Into<String>, size: f32, color: Color32) -> egui::RichText {
+    egui::RichText::new(text).font(body_font(size)).color(color)
 }
 
 pub fn semibold_text(text: impl Into<String>, size: f32, color: Color32) -> egui::RichText {

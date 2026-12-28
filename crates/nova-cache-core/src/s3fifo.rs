@@ -31,6 +31,7 @@ struct S3Entry<V> {
     value: V,
     freq: u8,
     queue: QueueLoc,
+    cost_hint: u8,
 }
 
 #[derive(Debug)]
@@ -41,6 +42,7 @@ struct Inner<K: Clone, V> {
     hc_step: f64,
     hc_direction: f64,
     last_hit_rate: Option<f64>,
+    last_hc_evictions: u64,
 
     small: VecDeque<K>,
     main: VecDeque<K>,
@@ -70,6 +72,7 @@ impl<K: Hash + Eq + Clone, V: Clone> Inner<K, V> {
             hc_step: 0.02,
             hc_direction: 1.0,
             last_hit_rate: None,
+            last_hc_evictions: 0,
             small: VecDeque::new(),
             main: VecDeque::new(),
             ghost: VecDeque::new(),
@@ -132,23 +135,60 @@ impl<K: Hash + Eq + Clone, V: Clone> Inner<K, V> {
         evicted
     }
 
+    fn peek_front_live_cost(&self, queue: QueueLoc) -> Option<(u8, u8)> {
+        let q = match queue {
+            QueueLoc::Small => &self.small,
+            QueueLoc::Main => &self.main,
+        };
+        for k in q.iter() {
+            if let Some(e) = self.entries.get(k) {
+                if e.queue == queue {
+                    return Some((e.freq, e.cost_hint));
+                }
+            }
+        }
+        None
+    }
+
     fn evict_s(&mut self) -> Option<(K, V)> {
         while let Some(key) = self.small.pop_front() {
-            let promote = match self.entries.get_mut(&key) {
+            let action = match self.entries.get_mut(&key) {
                 Some(entry) if entry.queue == QueueLoc::Small => {
                     if entry.freq > 0 {
                         entry.queue = QueueLoc::Main;
                         entry.freq -= 1;
                         self.small_len = self.small_len.saturating_sub(1);
-                        true
+                        1u8 // promote to Main
+                    } else if entry.cost_hint > 0 {
+                        2u8 // candidate for HALP cost-aware spare
                     } else {
-                        false
+                        0u8 // evict
                     }
                 }
                 _ => continue,
             };
-            if promote {
+            if action == 1 {
                 self.main.push_back(key);
+            } else if action == 2 {
+                let next_cheaper = self
+                    .peek_front_live_cost(QueueLoc::Small)
+                    .is_some_and(|(nf, nc)| {
+                        nf == 0
+                            && self
+                                .entries
+                                .get(&key)
+                                .is_some_and(|cur| nc < cur.cost_hint)
+                    });
+                if next_cheaper {
+                    if let Some(entry) = self.entries.get_mut(&key) {
+                        entry.cost_hint = entry.cost_hint.saturating_sub(1);
+                    }
+                    self.small.push_back(key);
+                } else if let Some(entry) = self.entries.remove(&key) {
+                    self.small_len = self.small_len.saturating_sub(1);
+                    self.push_ghost(key.clone());
+                    return Some((key, entry.value));
+                }
             } else if let Some(entry) = self.entries.remove(&key) {
                 self.small_len = self.small_len.saturating_sub(1);
                 self.push_ghost(key.clone());
@@ -160,24 +200,48 @@ impl<K: Hash + Eq + Clone, V: Clone> Inner<K, V> {
 
     fn evict_m(&mut self) -> Option<(K, V)> {
         while let Some(key) = self.main.pop_front() {
-            let keep = match self.entries.get_mut(&key) {
+            let action = match self.entries.get_mut(&key) {
                 Some(entry) if entry.queue == QueueLoc::Main => {
                     if entry.freq > 0 {
                         entry.freq -= 1;
-                        true
+                        1u8 // keep in Main
+                    } else if entry.cost_hint > 0 {
+                        2u8 // candidate for HALP cost-aware spare
                     } else {
-                        false
+                        0u8 // evict
                     }
                 }
                 _ => continue,
             };
-            if keep {
+            if action == 1 {
                 self.main.push_back(key);
+            } else if action == 2 {
+                let next_cheaper = self
+                    .peek_front_live_cost(QueueLoc::Main)
+                    .is_some_and(|(nf, nc)| {
+                        nf == 0
+                            && self
+                                .entries
+                                .get(&key)
+                                .is_some_and(|cur| nc < cur.cost_hint)
+                    });
+                if next_cheaper {
+                    if let Some(entry) = self.entries.get_mut(&key) {
+                        entry.cost_hint = entry.cost_hint.saturating_sub(1);
+                    }
+                    self.main.push_back(key);
+                } else if let Some(entry) = self.entries.remove(&key) {
+                    return Some((key, entry.value));
+                }
             } else if let Some(entry) = self.entries.remove(&key) {
                 return Some((key, entry.value));
             }
         }
         None
+    }
+
+    fn peek(&self, key: &K) -> Option<V> {
+        self.entries.get(key).map(|e| e.value.clone())
     }
 
     fn get(&mut self, key: &K) -> Option<V> {
@@ -194,13 +258,14 @@ impl<K: Hash + Eq + Clone, V: Clone> Inner<K, V> {
         }
     }
 
-    fn insert(&mut self, key: K, value: V) -> Option<(K, V)> {
+    fn insert_with_hint(&mut self, key: K, value: V, cost_hint: u8) -> Option<(K, V)> {
         if self.capacity == 0 {
             return None;
         }
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.value = value;
             entry.freq = (entry.freq + 1).min(MAX_FREQ);
+            entry.cost_hint = entry.cost_hint.max(cost_hint);
             return None;
         }
 
@@ -227,6 +292,7 @@ impl<K: Hash + Eq + Clone, V: Clone> Inner<K, V> {
                 value,
                 freq,
                 queue,
+                cost_hint,
             },
         );
         match queue {
@@ -240,13 +306,14 @@ impl<K: Hash + Eq + Clone, V: Clone> Inner<K, V> {
         evicted
     }
 
-    fn insert_t2(&mut self, key: K, value: V) -> Option<(K, V)> {
+    fn insert_t2_with_hint(&mut self, key: K, value: V, cost_hint: u8) -> Option<(K, V)> {
         if self.capacity == 0 {
             return None;
         }
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.value = value;
             entry.freq = (entry.freq + 1).max(1).min(MAX_FREQ);
+            entry.cost_hint = entry.cost_hint.max(cost_hint);
             if entry.queue == QueueLoc::Small {
                 entry.queue = QueueLoc::Main;
                 self.small_len = self.small_len.saturating_sub(1);
@@ -270,6 +337,7 @@ impl<K: Hash + Eq + Clone, V: Clone> Inner<K, V> {
                 value,
                 freq: 1,
                 queue: QueueLoc::Main,
+                cost_hint,
             },
         );
         self.main.push_back(key);
@@ -316,6 +384,11 @@ impl<K: Hash + Eq + Clone, V: Clone> Inner<K, V> {
         if !hit_rate.is_finite() {
             return self.small_ratio;
         }
+        if self.stats.evictions == self.last_hc_evictions {
+            self.last_hit_rate = Some(hit_rate);
+            return self.small_ratio;
+        }
+        self.last_hc_evictions = self.stats.evictions;
         if let Some(prev) = self.last_hit_rate {
             let delta = hit_rate - prev;
             if delta < -0.005 {
@@ -354,6 +427,11 @@ impl<K: Hash + Eq + Clone, V: Clone> S3FifoCache<K, V> {
         }
     }
 
+    /// Read-only lookup: returns a clone of the value without mutating `freq` or hit/miss stats.
+    pub fn peek(&self, key: &K) -> Option<V> {
+        self.inner.lock().peek(key)
+    }
+
     pub fn get(&self, key: &K) -> Option<V> {
         self.inner.lock().get(key)
     }
@@ -370,11 +448,19 @@ impl<K: Hash + Eq + Clone, V: Clone> S3FifoCache<K, V> {
     }
 
     pub fn insert(&self, key: K, value: V) -> Option<(K, V)> {
-        self.inner.lock().insert(key, value)
+        self.inner.lock().insert_with_hint(key, value, 0)
+    }
+
+    pub fn insert_with_hint(&self, key: K, value: V, cost_hint: u8) -> Option<(K, V)> {
+        self.inner.lock().insert_with_hint(key, value, cost_hint)
     }
 
     pub fn insert_t2(&self, key: K, value: V) -> Option<(K, V)> {
-        self.inner.lock().insert_t2(key, value)
+        self.inner.lock().insert_t2_with_hint(key, value, 0)
+    }
+
+    pub fn insert_t2_with_hint(&self, key: K, value: V, cost_hint: u8) -> Option<(K, V)> {
+        self.inner.lock().insert_t2_with_hint(key, value, cost_hint)
     }
 
     /// Evict a single resident entry according to S3-FIFO policy (returns `None` if empty).
@@ -504,6 +590,7 @@ impl<K: Hash + Eq + Clone, V: Clone> S3FifoCache<K, V> {
                     value,
                     freq: 1,
                     queue: QueueLoc::Main,
+                    cost_hint: 0,
                 },
             );
             inner.main.push_back(key);
@@ -532,6 +619,7 @@ impl<K: Hash + Eq + Clone, V: Clone> S3FifoCache<K, V> {
                         value: merged,
                         freq: 1,
                         queue: QueueLoc::Main,
+                        cost_hint: 0,
                     },
                 );
                 inner.main.push_back(key);
@@ -615,19 +703,40 @@ mod tests {
     fn hill_climbing_adapts_and_reverses_direction() {
         let cache = S3FifoCache::<u64, u64>::new(100);
         let r0 = cache.small_ratio();
+        // With zero evictions, hill climbing must be a no-op.
+        assert_eq!(cache.hill_climb_step(0.50), r0);
+        // Trigger at least one eviction between each step.
+        for k in 0..105 {
+            cache.insert(k, k);
+        }
         let r1 = cache.hill_climb_step(0.50);
         assert!(r1 > r0 && r1 <= 0.30);
         // Improvement keeps direction
+        cache.insert(200, 200);
         let r2 = cache.hill_climb_step(0.55);
         assert!(r2 > r1 && r2 <= 0.30);
         // Drop reverses direction
+        cache.insert(201, 201);
         let r3 = cache.hill_climb_step(0.40);
         assert!(r3 < r2 && r3 >= 0.05);
         // Stays strictly within bounds
-        for _ in 0..30 {
+        for i in 0..30 {
+            cache.insert(300 + i, i);
             let r = cache.hill_climb_step(0.90);
             assert!((0.05..=0.30).contains(&r));
         }
+    }
+
+    #[test]
+    fn peek_does_not_mutate_stats_or_freq() {
+        let cache = S3FifoCache::new(10);
+        cache.insert(1, "v1");
+        let stats_before = cache.stats();
+        let freq_before = cache.inner.lock().entries.get(&1).unwrap().freq;
+        assert_eq!(cache.peek(&1), Some("v1"));
+        assert_eq!(cache.peek(&999), None);
+        assert_eq!(cache.stats(), stats_before);
+        assert_eq!(cache.inner.lock().entries.get(&1).unwrap().freq, freq_before);
     }
 
     #[test]
@@ -685,5 +794,52 @@ mod tests {
         let ratio_before = inner.small_ratio;
         drop(inner);
         assert_eq!(cache.hill_climb_step(f64::NAN), ratio_before);
+    }
+
+    #[test]
+    fn halp_cost_hint_spares_expensive_entry_over_cheaper_peer() {
+        let cache = S3FifoCache::new(4); // small_cap = 1
+        // Insert high-cost item first into Small, then a cheap item behind it.
+        cache.insert_with_hint(1, "expensive_random", 2);
+        cache.insert_with_hint(2, "cheap_seq", 0);
+        // Set both Small items to freq=0 to isolate cost_hint tie-breaking.
+        {
+            let mut inner = cache.inner.lock();
+            inner.small.clear();
+            inner.main.clear();
+            inner.entries.clear();
+            inner.small_len = 2;
+            inner.entries.insert(
+                10,
+                S3Entry { value: "expensive", freq: 0, queue: QueueLoc::Small, cost_hint: 2 },
+            );
+            inner.entries.insert(
+                20,
+                S3Entry { value: "cheap", freq: 0, queue: QueueLoc::Small, cost_hint: 0 },
+            );
+            inner.small.push_back(10);
+            inner.small.push_back(20);
+        }
+        // Eviction must spare key 10 (cost_hint=2) and evict key 20 (cost_hint=0).
+        let evicted = cache.evict_one();
+        assert_eq!(evicted, Some((20, "cheap")));
+        assert_eq!(cache.peek(&10), Some("expensive"));
+
+        // Termination check when all remaining entries carry cost_hint=2.
+        {
+            let mut inner = cache.inner.lock();
+            inner.entries.insert(
+                30,
+                S3Entry { value: "expensive2", freq: 0, queue: QueueLoc::Small, cost_hint: 2 },
+            );
+            inner.small.push_back(30);
+            inner.small_len = 2;
+            if let Some(e) = inner.entries.get_mut(&10) {
+                e.cost_hint = 2;
+            }
+        }
+        assert!(cache.evict_one().is_some());
+        assert!(cache.evict_one().is_some());
+        assert_eq!(cache.evict_one(), None);
     }
 }

@@ -4,7 +4,7 @@ use serde_json::json;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::NamedPipeServer;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::BOOL;
@@ -129,6 +129,20 @@ pub enum IpcRequest {
     },
     GetL2Topology,
     GetPrefetchTelemetry,
+    GetDefragStatus,
+    SetDefragConfig {
+        enabled: Option<bool>,
+        pause_vss_during_defrag: Option<bool>,
+        max_vss_pause_hours: Option<u32>,
+        vss_resume_window_mins: Option<u32>,
+        enable_colocation: Option<bool>,
+        enable_zbr_zoning: Option<bool>,
+        disable_windows_scheduled_defrag: Option<bool>,
+        allow_with_existing_snapshots: Option<bool>,
+        daily_move_budget_gb: Option<u32>,
+        idle_cooldown_secs: Option<u64>,
+    },
+    TriggerDefragScan,
     DetachL2,
     ReattachL2,
     Shutdown,
@@ -196,7 +210,7 @@ impl IpcServer {
                 }
             };
 
-            info!("IPC pipe created, waiting for client...");
+            debug!("IPC pipe created, waiting for client...");
 
             // Wait for client to connect
             if let Err(e) = server.connect().await {
@@ -249,18 +263,7 @@ impl IpcServer {
         match req {
             IpcRequest::Ping => IpcResponse::ok(json!({ "message": "pong" })),
             IpcRequest::GetStats => {
-                {
-                    let l2_lat_us = state.weighted_hot_l2_latency_us();
-                    let ring_ref = state.shared_ring.read();
-                    let freq = ring_ref.get_perf_counter_freq();
-                    let (hits, reads, writes) = ring_ref.get_driver_counters();
-                    drop(ring_ref);
-                    if freq > 0 {
-                        state.perf_tracker.set_perf_counter_freq(freq);
-                    }
-                    state.perf_tracker.set_l2_read_latency_us(l2_lat_us);
-                    state.perf_tracker.update_driver_counters(hits, reads, writes);
-                }
+                state.sync_perf_tracker();
                 let core_stats = state.arc_cache.read().stats();
                 let snapshot = state.perf_tracker.get_snapshot();
                 let conf = state.config.read();
@@ -280,6 +283,7 @@ impl IpcServer {
                 } else {
                     0
                 };
+                let tel_opt = state.shared_ring.read().get_driver_telemetry();
                 drop(conf);
                 IpcResponse::ok(json!({
                     "hits_t1": core_stats.hits_t1,
@@ -289,6 +293,8 @@ impl IpcServer {
                     "ghost_hits_b2": core_stats.ghost_hits_b2,
                     "evictions": core_stats.evictions,
                     "perf_multiplier": format!("{:.2}", snapshot.perf_multiplier),
+                    "effective_read_mbps": format!("{:.1}", snapshot.effective_read_mbps),
+                    "baseline_read_mbps": format!("{:.1}", snapshot.baseline_read_mbps),
                     "hdd_read_latency_us": format!("{}", snapshot.hdd_read_latency_us.round() as u64),
                     "hdd_write_latency_us": format!("{}", snapshot.hdd_write_latency_us.round() as u64),
                     "l1_read_latency_us": format!("{}", snapshot.l1_read_latency_us.round() as u64),
@@ -307,6 +313,16 @@ impl IpcServer {
                     "l2_state": state.l2_state_name(),
                     "l2_media_kind": state.l2_media_kind.read().clone(),
                     "l2_removable": state.l2_removable.load(std::sync::atomic::Ordering::Relaxed),
+                    "paging_read_irps": tel_opt.map(|t| t.paging_read_irps).unwrap_or(0),
+                    "paging_read_bytes": tel_opt.map(|t| t.paging_read_bytes).unwrap_or(0),
+                    "oversized_read_irps": tel_opt.map(|t| t.oversized_read_irps).unwrap_or(0),
+                    "oversized_read_bytes": tel_opt.map(|t| t.oversized_read_bytes).unwrap_or(0),
+                    "paging_l1_hit_irps": tel_opt.map(|t| t.paging_l1_hit_irps).unwrap_or(0),
+                    "paging_l1_hit_bytes": tel_opt.map(|t| t.paging_l1_hit_bytes).unwrap_or(0),
+                    "paging_l2_hit_irps": tel_opt.map(|t| t.paging_l2_hit_irps).unwrap_or(0),
+                    "paging_l2_hit_bytes": tel_opt.map(|t| t.paging_l2_hit_bytes).unwrap_or(0),
+                    "paging_warm_chunks": tel_opt.map(|t| t.paging_warm_chunks).unwrap_or(0),
+                    "paging_bypass_irps": tel_opt.map(|t| t.paging_bypass_irps).unwrap_or(0),
                 }))
             }
             IpcRequest::GetConfig => {
@@ -783,6 +799,88 @@ impl IpcServer {
                     Ok(snap) => IpcResponse::ok(snap),
                     Err(e) => IpcResponse::error(format!("Telemetry task failed: {}", e)),
                 }
+            }
+            IpcRequest::GetDefragStatus => {
+                let status = state.defrag_status.read().clone();
+                let config = state.config.read().defrag.clone();
+                IpcResponse::ok(json!({
+                    "status": status,
+                    "config": config,
+                }))
+            }
+            IpcRequest::SetDefragConfig {
+                enabled,
+                pause_vss_during_defrag,
+                max_vss_pause_hours,
+                vss_resume_window_mins,
+                enable_colocation,
+                enable_zbr_zoning,
+                disable_windows_scheduled_defrag,
+                allow_with_existing_snapshots,
+                daily_move_budget_gb,
+                idle_cooldown_secs,
+            } => {
+                let mut candidate = state.config.read().clone();
+                if let Some(v) = enabled {
+                    candidate.defrag.enabled = v;
+                }
+                if let Some(v) = pause_vss_during_defrag {
+                    candidate.defrag.pause_vss_during_defrag = v;
+                }
+                if let Some(v) = max_vss_pause_hours {
+                    candidate.defrag.max_vss_pause_hours = v;
+                }
+                if let Some(v) = vss_resume_window_mins {
+                    candidate.defrag.vss_resume_window_mins = v;
+                }
+                if let Some(v) = enable_colocation {
+                    candidate.defrag.enable_colocation = v;
+                }
+                if let Some(v) = enable_zbr_zoning {
+                    candidate.defrag.enable_zbr_zoning = v;
+                }
+                if let Some(v) = disable_windows_scheduled_defrag {
+                    candidate.defrag.disable_windows_scheduled_defrag = v;
+                }
+                if let Some(v) = allow_with_existing_snapshots {
+                    candidate.defrag.allow_with_existing_snapshots = v;
+                }
+                if let Some(v) = daily_move_budget_gb {
+                    candidate.defrag.daily_move_budget_gb = v;
+                }
+                if let Some(v) = idle_cooldown_secs {
+                    candidate.defrag.idle_cooldown_secs = v;
+                }
+                if let Err(e) = candidate.validate() {
+                    return IpcResponse::error(format!("Invalid defrag configuration: {}", e));
+                }
+                if let Err(e) = candidate.save(&state.config_path) {
+                    error!("Failed to save config {}: {:?}", state.config_path.display(), e);
+                }
+                let updated_defrag = candidate.defrag.clone();
+                *state.config.write() = candidate;
+                let _ = state
+                    .defrag_tx
+                    .try_send(crate::hdd_defrag::DefragCommand::ConfigUpdated);
+                let status = state.defrag_status.read().clone();
+                info!(
+                    "Defrag config updated (enabled={}, vss_pause={}, colocation={}, zbr={}, win_defrag_disabled={})",
+                    updated_defrag.enabled,
+                    updated_defrag.pause_vss_during_defrag,
+                    updated_defrag.enable_colocation,
+                    updated_defrag.enable_zbr_zoning,
+                    updated_defrag.disable_windows_scheduled_defrag
+                );
+                IpcResponse::ok(json!({
+                    "status": status,
+                    "config": updated_defrag,
+                }))
+            }
+            IpcRequest::TriggerDefragScan => {
+                let _ = state
+                    .defrag_tx
+                    .try_send(crate::hdd_defrag::DefragCommand::TriggerScan);
+                IpcResponse::ok(json!({ "message": "Defrag scan triggered (will run only when HDD is idle)" }))
             }
         }
     }

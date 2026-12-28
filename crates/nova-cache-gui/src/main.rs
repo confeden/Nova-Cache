@@ -85,6 +85,7 @@ pub struct NovaCacheApp {
     pub confirm_test_mode_action: Option<TestModeAction>,
     pub window_pos: (f32, f32),
     pub minimized: Arc<AtomicBool>,
+    pub focused: Arc<AtomicBool>,
     pub bench_rx: Option<Receiver<String>>,
     pub bench_output: VecDeque<String>,
     pub test_mode: TestMode,
@@ -125,6 +126,8 @@ impl NovaCacheApp {
                 l2_topology: Vec::new(),
                 estimated_makespan_us: 0.0,
                 rebalance: crate::ipc_client::RebalanceStatus::default(),
+                defrag_status: None,
+                defrag_config: None,
                 error_msg: None,
             }),
             status_msg: None,
@@ -137,10 +140,19 @@ impl NovaCacheApp {
         let should_auto_launch = auto_launch_service && system_mode.test_mode;
         let minimized = Arc::new(AtomicBool::new(false));
         let min_clone = minimized.clone();
+        let focused = Arc::new(AtomicBool::new(true));
+        let foc_clone = focused.clone();
         let ctx_clone = cc.egui_ctx.clone();
 
         thread::spawn(move || {
-            run_ipc_worker(state_clone, command_rx, should_auto_launch, ctx_clone, min_clone);
+            run_ipc_worker(
+                state_clone,
+                command_rx,
+                should_auto_launch,
+                ctx_clone,
+                min_clone,
+                foc_clone,
+            );
         });
 
         Self {
@@ -163,6 +175,7 @@ impl NovaCacheApp {
             confirm_test_mode_action: None,
             window_pos,
             minimized,
+            focused,
             bench_rx: None,
             bench_output: VecDeque::new(),
             test_mode: TestMode::None,
@@ -284,6 +297,8 @@ impl eframe::App for NovaCacheApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         self.minimized.store(is_minimized, Ordering::Relaxed);
+        let is_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        self.focused.store(is_focused, Ordering::Relaxed);
         if is_minimized {
             return;
         }
@@ -527,7 +542,7 @@ fn main() -> Result<()> {
             .finish();
         let _ = tracing::subscriber::set_global_default(file_subscriber);
     }
-    tracing::info!("Nova Cache v1.1.0 GUI starting...");
+    tracing::info!("Nova Cache v1.2.0 GUI starting...");
 
     {
         let name: Vec<u16> = "Global\\NovaCacheGuiSingleInstance\0"
@@ -548,7 +563,7 @@ fn main() -> Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Nova Cache v1.1.0")
+            .with_title("Nova Cache v1.2.0")
             .with_icon(app_icon)
             .with_inner_size([FIXED_WINDOW_WIDTH, FIXED_WINDOW_HEIGHT])
             .with_min_inner_size([FIXED_WINDOW_WIDTH, FIXED_WINDOW_HEIGHT])
@@ -556,12 +571,13 @@ fn main() -> Result<()> {
             .with_resizable(false)
             .with_maximize_button(false)
             .with_position([pos_x, pos_y]),
+        multisampling: 0,
         ..Default::default()
     };
 
     let pos = (pos_x, pos_y);
     eframe::run_native(
-        "Nova Cache v1.1.0",
+        "Nova Cache v1.2.0",
         native_options,
         Box::new(move |cc| {
             Ok(Box::new(NovaCacheApp::new(
@@ -599,6 +615,8 @@ mod gui_layout_tests {
                     l2_topology: Vec::new(),
                     estimated_makespan_us: 0.0,
                     rebalance: ipc_client::RebalanceStatus::default(),
+                    defrag_status: None,
+                    defrag_config: None,
                     error_msg: None,
                 }),
                 status_msg: None,
@@ -621,6 +639,7 @@ mod gui_layout_tests {
             confirm_test_mode_action: None,
             window_pos: (0.0, 0.0),
             minimized: Arc::new(AtomicBool::new(false)),
+            focused: Arc::new(AtomicBool::new(true)),
             bench_rx: None,
             bench_output: VecDeque::new(),
             test_mode: TestMode::None,
@@ -655,6 +674,8 @@ mod gui_layout_tests {
             l2_topology: Vec::new(),
             estimated_makespan_us: 0.0,
             rebalance: ipc_client::RebalanceStatus::default(),
+            defrag_status: None,
+            defrag_config: None,
             error_msg: None,
         }
     }
@@ -691,7 +712,7 @@ mod gui_layout_tests {
                         clip.expand(1.5).contains_rect(*bounds)),
                         "missing or clipped {label} in {mode:?} {width}x{height}: {labels:?}");
                 }
-                assert!(!labels.iter().any(|(label,_,_)| *label == "v1.0" || *label == "v1.1" || *label == "v1.1.0"));
+                assert!(!labels.iter().any(|(label,_,_)| *label == "v1.0" || *label == "v1.1" || *label == "v1.1.0" || *label == "v1.2" || *label == "v1.2.0"));
                 assert!(!labels.iter().any(|(label,_,_)| *label == "ACTIVE CONFIG"));
                 let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
                 assert!(!meshes.is_empty());
@@ -769,6 +790,16 @@ mod gui_layout_tests {
                 assert!(app.active_tab == tab, "{label} at {scale}x");
                 find(&out, required);
                 find(&out, "Service Online");
+                let ng = find(&out, "nova.gratis");
+                let tg = find(&out, "Telegram");
+                assert!(
+                    ng.center().y > 580.0 && tg.center().y > 580.0,
+                    "footer links should sit at bottom on {label} at {scale}x"
+                );
+                assert!(
+                    tg.right() > 800.0 && ng.right() < tg.left(),
+                    "footer links should be right-aligned on {label} at {scale}x"
+                );
             }
         }
     }
@@ -947,6 +978,8 @@ mod gui_layout_tests {
                     l2_topology: Vec::new(),
                     estimated_makespan_us: 0.0,
                     rebalance: ipc_client::RebalanceStatus::default(),
+                    defrag_status: None,
+                    defrag_config: None,
                     error_msg: None,
                 }),
                 status_msg: None,
@@ -969,6 +1002,7 @@ mod gui_layout_tests {
             confirm_test_mode_action: None,
             window_pos: (0.0, 0.0),
             minimized: Arc::new(AtomicBool::new(false)),
+            focused: Arc::new(AtomicBool::new(true)),
             bench_rx: None,
             bench_output: VecDeque::new(),
             test_mode: TestMode::None,

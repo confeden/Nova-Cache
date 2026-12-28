@@ -54,6 +54,10 @@ pub struct NovaCacheConfig {
     #[serde(default)]
     pub driver: DriverConfig,
 
+    /// Optional smart seamless HDD background defragmentation settings.
+    #[serde(default)]
+    pub defrag: DefragConfig,
+
     /// Volumes to cache.
     #[serde(default)]
     pub volumes: Vec<VolumeConfig>,
@@ -403,6 +407,104 @@ impl Default for DriverConfig {
     }
 }
 
+/// Opt-in smart seamless background HDD defragmentation configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DefragConfig {
+    /// Master enable switch (opt-in; disabled by default).
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Specific drive letters to optimize (empty = all enabled CMR NTFS cached HDDs).
+    #[serde(default)]
+    pub volumes: Vec<String>,
+
+    /// Minimum continuous HDD silence (seconds) before moving the next micro-chunk.
+    #[serde(default = "default_defrag_idle_cooldown_secs")]
+    pub idle_cooldown_secs: u64,
+
+    /// Micro-chunk size in MB for each `FSCTL_MOVE_FILE` call (1..=8 MB).
+    #[serde(default = "default_defrag_chunk_size_mb")]
+    pub chunk_size_mb: u32,
+
+    /// Contiguous extents >= this size (MB) are already fast and left alone.
+    #[serde(default = "default_defrag_min_fragment_size_mb")]
+    pub min_fragment_size_mb: u32,
+
+    /// Minimum number of extents required before a file becomes a defrag candidate.
+    #[serde(default = "default_defrag_min_extents")]
+    pub min_extents_to_defrag: u32,
+
+    /// Maximum GB moved per rolling 24-hour window.
+    #[serde(default = "default_defrag_daily_budget_gb")]
+    pub daily_move_budget_gb: u32,
+
+    /// Pause defragmentation if reported HDD temperature exceeds this threshold (°C).
+    #[serde(default = "default_defrag_max_hdd_temp_c")]
+    pub max_hdd_temp_c: u32,
+
+    /// Pack cold-start `LaunchReplay` file sequences contiguously on outer tracks.
+    #[serde(default = "default_true")]
+    pub enable_colocation: bool,
+
+    /// Place hot files on outer tracks and large cold/bypass files on inner tracks.
+    #[serde(default = "default_true")]
+    pub enable_zbr_zoning: bool,
+
+    /// Pause the Windows `VSS` service while defrag actively moves clusters (capped <= 24h).
+    #[serde(default = "default_true")]
+    pub pause_vss_during_defrag: bool,
+
+    /// Hard cap on continuous VSS pause duration in hours (1..=24).
+    #[serde(default = "default_defrag_max_vss_pause_hours")]
+    pub max_vss_pause_hours: u32,
+
+    /// Grace window in minutes after `max_vss_pause_hours` so scheduled shadow copies run.
+    #[serde(default = "default_defrag_vss_resume_window_mins")]
+    pub vss_resume_window_mins: u32,
+
+    /// Safety guard: allow defrag on volumes that already contain active VSS shadow copies.
+    /// Default false prevents `volsnap.sys` Copy-on-Write bloat on existing snapshots.
+    #[serde(default)]
+    pub allow_with_existing_snapshots: bool,
+
+    /// Optionally disable `\Microsoft\Windows\Defrag\ScheduledDefrag` while Nova Cache
+    /// defrag is enabled, while running weekly TRIM-only (`defrag /L`) on fixed SSDs.
+    #[serde(default)]
+    pub disable_windows_scheduled_defrag: bool,
+
+    /// Optional acoustic quiet-hours start hour (0..=23, local time).
+    #[serde(default)]
+    pub quiet_hours_start: Option<u8>,
+
+    /// Optional acoustic quiet-hours end hour (0..=23, local time).
+    #[serde(default)]
+    pub quiet_hours_end: Option<u8>,
+}
+
+impl Default for DefragConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            volumes: Vec::new(),
+            idle_cooldown_secs: default_defrag_idle_cooldown_secs(),
+            chunk_size_mb: default_defrag_chunk_size_mb(),
+            min_fragment_size_mb: default_defrag_min_fragment_size_mb(),
+            min_extents_to_defrag: default_defrag_min_extents(),
+            daily_move_budget_gb: default_defrag_daily_budget_gb(),
+            max_hdd_temp_c: default_defrag_max_hdd_temp_c(),
+            enable_colocation: true,
+            enable_zbr_zoning: true,
+            pause_vss_during_defrag: true,
+            max_vss_pause_hours: default_defrag_max_vss_pause_hours(),
+            vss_resume_window_mins: default_defrag_vss_resume_window_mins(),
+            allow_with_existing_snapshots: false,
+            disable_windows_scheduled_defrag: false,
+            quiet_hours_start: None,
+            quiet_hours_end: None,
+        }
+    }
+}
+
 /// Per-volume caching configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeConfig {
@@ -485,6 +587,38 @@ fn default_true() -> bool {
     true
 }
 
+fn default_defrag_idle_cooldown_secs() -> u64 {
+    12
+}
+
+fn default_defrag_chunk_size_mb() -> u32 {
+    2
+}
+
+fn default_defrag_min_fragment_size_mb() -> u32 {
+    32
+}
+
+fn default_defrag_min_extents() -> u32 {
+    4
+}
+
+fn default_defrag_daily_budget_gb() -> u32 {
+    32
+}
+
+fn default_defrag_max_hdd_temp_c() -> u32 {
+    48
+}
+
+fn default_defrag_max_vss_pause_hours() -> u32 {
+    24
+}
+
+fn default_defrag_vss_resume_window_mins() -> u32 {
+    30
+}
+
 // === Config loading/saving ===
 
 impl NovaCacheConfig {
@@ -539,6 +673,69 @@ impl NovaCacheConfig {
             ));
         }
 
+        // Defrag bounds
+        let d = &self.defrag;
+        if d.idle_cooldown_secs < 3 {
+            return Err(ConfigError::ValidationError(
+                "defrag.idle_cooldown_secs must be >= 3".to_string(),
+            ));
+        }
+        if !(1..=8).contains(&d.chunk_size_mb) {
+            return Err(ConfigError::ValidationError(format!(
+                "defrag.chunk_size_mb must be in 1..=8, got {}",
+                d.chunk_size_mb
+            )));
+        }
+        if !(4..=128).contains(&d.min_fragment_size_mb) {
+            return Err(ConfigError::ValidationError(format!(
+                "defrag.min_fragment_size_mb must be in 4..=128, got {}",
+                d.min_fragment_size_mb
+            )));
+        }
+        if d.min_extents_to_defrag < 2 {
+            return Err(ConfigError::ValidationError(
+                "defrag.min_extents_to_defrag must be >= 2".to_string(),
+            ));
+        }
+        if !(1..=512).contains(&d.daily_move_budget_gb) {
+            return Err(ConfigError::ValidationError(format!(
+                "defrag.daily_move_budget_gb must be in 1..=512, got {}",
+                d.daily_move_budget_gb
+            )));
+        }
+        if !(35..=65).contains(&d.max_hdd_temp_c) {
+            return Err(ConfigError::ValidationError(format!(
+                "defrag.max_hdd_temp_c must be in 35..=65, got {}",
+                d.max_hdd_temp_c
+            )));
+        }
+        if !(1..=24).contains(&d.max_vss_pause_hours) {
+            return Err(ConfigError::ValidationError(format!(
+                "defrag.max_vss_pause_hours must be in 1..=24, got {}",
+                d.max_vss_pause_hours
+            )));
+        }
+        if !(5..=180).contains(&d.vss_resume_window_mins) {
+            return Err(ConfigError::ValidationError(format!(
+                "defrag.vss_resume_window_mins must be in 5..=180, got {}",
+                d.vss_resume_window_mins
+            )));
+        }
+        if let Some(h) = d.quiet_hours_start {
+            if h >= 24 {
+                return Err(ConfigError::ValidationError(
+                    "defrag.quiet_hours_start must be < 24".to_string(),
+                ));
+            }
+        }
+        if let Some(h) = d.quiet_hours_end {
+            if h >= 24 {
+                return Err(ConfigError::ValidationError(
+                    "defrag.quiet_hours_end must be < 24".to_string(),
+                ));
+            }
+        }
+
         Ok(())
     }
 
@@ -573,6 +770,7 @@ impl Default for NovaCacheConfig {
             game_mode: GameModeConfig::default(),
             prefetch: PrefetchConfig::default(),
             driver: DriverConfig::default(),
+            defrag: DefragConfig::default(),
             volumes: Vec::new(),
         }
     }
@@ -728,5 +926,37 @@ fallback_providers = [16, 17, 22]
         let full_toml = toml::to_string_pretty(&full).unwrap();
         let full_parsed: NovaCacheConfig = toml::from_str(&full_toml).unwrap();
         assert_eq!(full_parsed.cache.l2.devices.len(), 2);
+    }
+
+    #[test]
+    fn test_defrag_config_defaults_roundtrip_and_validation() {
+        let mut cfg = NovaCacheConfig::default();
+        assert!(!cfg.defrag.enabled);
+        assert!(cfg.defrag.pause_vss_during_defrag);
+        assert_eq!(cfg.defrag.max_vss_pause_hours, 24);
+        assert_eq!(cfg.defrag.vss_resume_window_mins, 30);
+        assert!(!cfg.defrag.allow_with_existing_snapshots);
+        assert!(!cfg.defrag.disable_windows_scheduled_defrag);
+        assert!(cfg.validate().is_ok());
+
+        cfg.defrag.enabled = true;
+        cfg.defrag.quiet_hours_start = Some(23);
+        cfg.defrag.quiet_hours_end = Some(7);
+        cfg.defrag.volumes = vec!["D".to_string()];
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: NovaCacheConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(parsed.defrag, cfg.defrag);
+        assert!(parsed.validate().is_ok());
+
+        cfg.defrag.max_vss_pause_hours = 25;
+        assert!(cfg.validate().is_err());
+
+        cfg.defrag.max_vss_pause_hours = 24;
+        cfg.defrag.chunk_size_mb = 16;
+        assert!(cfg.validate().is_err());
+
+        cfg.defrag.chunk_size_mb = 2;
+        cfg.defrag.quiet_hours_start = Some(24);
+        assert!(cfg.validate().is_err());
     }
 }

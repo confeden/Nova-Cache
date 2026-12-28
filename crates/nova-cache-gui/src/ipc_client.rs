@@ -25,6 +25,8 @@ const REQ_GET_CONFIG: &[u8] = b"{\"type\":\"get_config\"}\n";
 const REQ_GET_VOLUMES: &[u8] = b"{\"type\":\"get_volumes\"}\n";
 const REQ_GET_FLUSH_STATUS: &[u8] = b"{\"type\":\"get_flush_status\"}\n";
 const REQ_GET_L2_TOPOLOGY: &[u8] = b"{\"type\":\"get_l2_topology\"}\n";
+const REQ_GET_DEFRAG_STATUS: &[u8] = b"{\"type\":\"get_defrag_status\"}\n";
+const REQ_TRIGGER_DEFRAG_SCAN: &[u8] = b"{\"type\":\"trigger_defrag_scan\"}\n";
 const REQ_FLUSH_NOW: &[u8] = b"{\"type\":\"flush_now\"}\n";
 const REQ_DETACH_L2: &[u8] = b"{\"type\":\"detach_l2\"}\n";
 const REQ_REATTACH_L2: &[u8] = b"{\"type\":\"reattach_l2\"}\n";
@@ -73,6 +75,20 @@ pub enum IpcRequest {
     ReattachL2Backend {
         backend_id: u8,
     },
+    SetDefragConfig {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pause_vss_during_defrag: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        enable_colocation: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        enable_zbr_zoning: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        disable_windows_scheduled_defrag: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        allow_with_existing_snapshots: Option<bool>,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -104,6 +120,10 @@ struct RawStats {
     evictions: u64,
     #[serde(default)]
     perf_multiplier: String,
+    #[serde(default)]
+    effective_read_mbps: String,
+    #[serde(default)]
+    baseline_read_mbps: String,
     #[serde(default)]
     hdd_read_latency_us: String,
     #[serde(default)]
@@ -239,7 +259,7 @@ struct RawVolumes {
     volumes: Vec<RawVolume>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AppStats {
     pub hits_t1: u64,
     pub hits_t2: u64,
@@ -248,6 +268,8 @@ pub struct AppStats {
     pub ghost_hits_b2: u64,
     pub evictions: u64,
     pub perf_multiplier: f64,
+    pub effective_read_mbps: f64,
+    pub baseline_read_mbps: f64,
     pub hdd_read_latency_us: f64,
     pub hdd_write_latency_us: f64,
     pub l1_read_latency_us: f64,
@@ -272,7 +294,7 @@ pub struct AppConfig {
     pub l2_backends: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AppFlushStatus {
     pub write_back_enabled: bool,
     pub dirty_blocks: u64,
@@ -280,7 +302,7 @@ pub struct AppFlushStatus {
     pub journal_uncommitted: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct L2BackendTelemetry {
     pub id: u8,
     pub path: String,
@@ -296,7 +318,7 @@ pub struct L2BackendTelemetry {
     pub total_slots: usize,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RebalanceStatus {
     pub active: bool,
     pub moved_blocks: u64,
@@ -304,7 +326,101 @@ pub struct RebalanceStatus {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct DefragVolumeUi {
+    #[serde(default)]
+    pub volume: String,
+    #[serde(default)]
+    pub eligible: bool,
+    #[serde(default)]
+    pub block_reason: Option<String>,
+    #[serde(default)]
+    pub is_ntfs: bool,
+    #[serde(default)]
+    pub is_hdd: bool,
+    #[serde(default)]
+    pub is_smr_suspected: bool,
+    #[serde(default)]
+    pub existing_vss_snapshots: u32,
+    #[serde(default)]
+    pub temperature_c: Option<i32>,
+    #[serde(default)]
+    pub files_optimized: u64,
+    #[serde(default)]
+    pub fragments_reduced: u64,
+    #[serde(default)]
+    pub bytes_moved: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct DefragStatusUi {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub active_volume: Option<String>,
+    #[serde(default)]
+    pub vss_paused: bool,
+    #[serde(default)]
+    pub vss_paused_secs: u64,
+    #[serde(default)]
+    pub vss_max_pause_secs: u64,
+    #[serde(default)]
+    pub vss_grace_remaining_secs: u64,
+    #[serde(default)]
+    pub windows_defrag_disabled: bool,
+    #[serde(default)]
+    pub daily_moved_mb: u64,
+    #[serde(default)]
+    pub daily_budget_mb: u64,
+    #[serde(default)]
+    pub total_files_optimized: u64,
+    #[serde(default)]
+    pub total_fragments_reduced: u64,
+    #[serde(default)]
+    pub colocation_groups_packed: u64,
+    #[serde(default)]
+    pub last_yield_reason: Option<String>,
+    #[serde(default)]
+    pub volumes: Vec<DefragVolumeUi>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct DefragConfigUi {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub idle_cooldown_secs: u64,
+    #[serde(default)]
+    pub chunk_size_mb: u32,
+    #[serde(default)]
+    pub daily_move_budget_gb: u32,
+    #[serde(default)]
+    pub max_hdd_temp_c: u32,
+    #[serde(default)]
+    pub enable_colocation: bool,
+    #[serde(default)]
+    pub enable_zbr_zoning: bool,
+    #[serde(default)]
+    pub pause_vss_during_defrag: bool,
+    #[serde(default)]
+    pub max_vss_pause_hours: u32,
+    #[serde(default)]
+    pub vss_resume_window_mins: u32,
+    #[serde(default)]
+    pub allow_with_existing_snapshots: bool,
+    #[serde(default)]
+    pub disable_windows_scheduled_defrag: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawDefragPayload {
+    status: Option<DefragStatusUi>,
+    config: Option<DefragConfigUi>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct VolumeInfo {
     pub volume: String,
     pub enabled: bool,
@@ -328,6 +444,15 @@ pub enum IpcCommand {
     RemoveVolume { volume: String },
     SetVolumeEnabled { volume: String, enabled: bool },
     SetWriteBack { enabled: bool },
+    SetDefragConfig {
+        enabled: Option<bool>,
+        pause_vss_during_defrag: Option<bool>,
+        enable_colocation: Option<bool>,
+        enable_zbr_zoning: Option<bool>,
+        disable_windows_scheduled_defrag: Option<bool>,
+        allow_with_existing_snapshots: Option<bool>,
+    },
+    TriggerDefragScan,
     FlushNow,
     FormatL2Drive { drive: String },
     DetachL2,
@@ -451,6 +576,7 @@ pub fn run_ipc_worker(
     auto_launch_service: bool,
     ctx: egui::Context,
     minimized: Arc<AtomicBool>,
+    focused: Arc<AtomicBool>,
 ) {
     let mut service_launched = !auto_launch_service;
     let mut user_stopped = false;
@@ -662,6 +788,40 @@ pub fn run_ipc_worker(
                         }
                         next_slow_poll = Instant::now();
                     }
+                    IpcCommand::SetDefragConfig {
+                        enabled,
+                        pause_vss_during_defrag,
+                        enable_colocation,
+                        enable_zbr_zoning,
+                        disable_windows_scheduled_defrag,
+                        allow_with_existing_snapshots,
+                    } => {
+                        let req = IpcRequest::SetDefragConfig {
+                            enabled,
+                            pause_vss_during_defrag,
+                            enable_colocation,
+                            enable_zbr_zoning,
+                            disable_windows_scheduled_defrag,
+                            allow_with_existing_snapshots,
+                        };
+                        if send_and_handle(&mut pipe, &mut reader, &mut req_buf, &mut response_line, &req, &state, &ctx).is_err() {
+                            break 'connected;
+                        }
+                        next_slow_poll = Instant::now();
+                    }
+                    IpcCommand::TriggerDefragScan => {
+                        if send_raw_and_read(&mut pipe, &mut reader, REQ_TRIGGER_DEFRAG_SCAN, &mut response_line).is_err() {
+                            break 'connected;
+                        }
+                        if let Ok(resp) = serde_json::from_str::<IpcResponse>(&response_line) {
+                            if resp.status == "ok" {
+                                set_status_msg(&state, &ctx, "HDD defrag scan requested (runs only when HDD is idle).".into(), false);
+                            } else if let Some(err) = resp.error {
+                                set_status_msg(&state, &ctx, err, true);
+                            }
+                        }
+                        next_slow_poll = Instant::now();
+                    }
                     IpcCommand::FlushNow => {
                         if send_raw_and_read(&mut pipe, &mut reader, REQ_FLUSH_NOW, &mut response_line).is_err() {
                             break 'connected;
@@ -729,6 +889,7 @@ pub fn run_ipc_worker(
             }
 
             let is_min = minimized.load(Ordering::Relaxed);
+            let is_foc = focused.load(Ordering::Relaxed);
             let now = Instant::now();
             if now >= next_fast_poll {
                 if is_min {
@@ -737,40 +898,82 @@ pub fn run_ipc_worker(
                     if send_raw_and_read(&mut pipe, &mut reader, REQ_GET_STATS, &mut response_line).is_err() {
                         break 'connected;
                     }
-                    if let Ok(resp) = serde_json::from_str::<TypedResponse<RawStats>>(&response_line) {
-                        if resp.status == "ok" {
-                            if let Some(d) = resp.data {
-                                let stats = AppStats {
-                                    hits_t1: d.hits_t1,
-                                    hits_t2: d.hits_t2,
-                                    misses: d.misses,
-                                    ghost_hits_b1: d.ghost_hits_b1,
-                                    ghost_hits_b2: d.ghost_hits_b2,
-                                    evictions: d.evictions,
-                                    perf_multiplier: d.perf_multiplier.parse().unwrap_or(1.0),
-                                    hdd_read_latency_us: d.hdd_read_latency_us.parse().unwrap_or(0.0),
-                                    hdd_write_latency_us: d.hdd_write_latency_us.parse().unwrap_or(0.0),
-                                    l1_read_latency_us: d.l1_read_latency_us.parse().unwrap_or(0.0),
-                                    driver_cache_hits: d.driver_cache_hits,
-                                    driver_total_reads: d.driver_total_reads,
-                                    driver_total_writes: d.driver_total_writes,
-                                    l2_block_count: d.l2_block_count,
-                                    l1_block_count: d.l1_block_count,
-                                    l1_total_blocks: d.l1_total_blocks,
-                                    l2_total_blocks: d.l2_total_blocks,
-                                    l2_state: if d.l2_state.is_empty() { "online".into() } else { d.l2_state },
-                                    l2_media_kind: d.l2_media_kind,
-                                    l2_compressed_blocks: d.l2_compressed_blocks,
-                                    l2_bytes_saved: d.l2_bytes_saved,
-                                };
-                                publish_snapshot(&state, &ctx, |s| s.stats = stats);
+                    let new_stats = serde_json::from_str::<TypedResponse<RawStats>>(&response_line)
+                        .ok()
+                        .filter(|r| r.status == "ok")
+                        .and_then(|r| r.data)
+                        .map(|d| AppStats {
+                            hits_t1: d.hits_t1,
+                            hits_t2: d.hits_t2,
+                            misses: d.misses,
+                            ghost_hits_b1: d.ghost_hits_b1,
+                            ghost_hits_b2: d.ghost_hits_b2,
+                            evictions: d.evictions,
+                            perf_multiplier: d.perf_multiplier.parse().unwrap_or(1.0),
+                            effective_read_mbps: d.effective_read_mbps.parse().unwrap_or(0.0),
+                            baseline_read_mbps: d.baseline_read_mbps.parse().unwrap_or(0.0),
+                            hdd_read_latency_us: d.hdd_read_latency_us.parse().unwrap_or(0.0),
+                            hdd_write_latency_us: d.hdd_write_latency_us.parse().unwrap_or(0.0),
+                            l1_read_latency_us: d.l1_read_latency_us.parse().unwrap_or(0.0),
+                            driver_cache_hits: d.driver_cache_hits,
+                            driver_total_reads: d.driver_total_reads,
+                            driver_total_writes: d.driver_total_writes,
+                            l2_block_count: d.l2_block_count,
+                            l1_block_count: d.l1_block_count,
+                            l1_total_blocks: d.l1_total_blocks,
+                            l2_total_blocks: d.l2_total_blocks,
+                            l2_state: if d.l2_state.is_empty() { "online".into() } else { d.l2_state },
+                            l2_media_kind: d.l2_media_kind,
+                            l2_compressed_blocks: d.l2_compressed_blocks,
+                            l2_bytes_saved: d.l2_bytes_saved,
+                        });
+                    let new_topo = match fetch_l2_topology(&mut pipe, &mut reader, &mut response_line) {
+                        Ok(t) => t,
+                        Err(_) => break 'connected,
+                    };
+                    if new_stats.is_some() || new_topo.is_some() {
+                        let mut changed = false;
+                        {
+                            let mut lock = state.lock().unwrap_or_else(|e| e.into_inner());
+                            let cur = &lock.snapshot;
+                            if let Some(ref st) = new_stats {
+                                if cur.stats != *st {
+                                    changed = true;
+                                }
+                            }
+                            if let Some((ref paths, ref topo, makespan, ref rebal)) = new_topo {
+                                if cur.config.l2_backends != *paths
+                                    || cur.l2_topology != *topo
+                                    || cur.estimated_makespan_us != makespan
+                                    || cur.rebalance != *rebal
+                                {
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                let mut next = (**cur).clone();
+                                if let Some(st) = new_stats {
+                                    next.stats = st;
+                                }
+                                if let Some((paths, topo, makespan, rebal)) = new_topo {
+                                    next.config.l2_backends = paths;
+                                    next.l2_topology = topo;
+                                    next.estimated_makespan_us = makespan;
+                                    next.rebalance = rebal;
+                                }
+                                lock.snapshot = Arc::new(next);
                             }
                         }
+                        if changed {
+                            ctx.request_repaint();
+                        }
                     }
-                    if query_l2_backends(&mut pipe, &mut reader, &mut response_line, &state, &ctx).is_err() {
-                        break 'connected;
-                    }
-                    next_fast_poll = now + Duration::from_millis(500);
+                    next_fast_poll = now
+                        + if is_foc {
+                            Duration::from_millis(500)
+                        } else {
+                            Duration::from_secs(2)
+                        };
                 }
             }
 
@@ -781,24 +984,80 @@ pub fn run_ipc_worker(
                     if send_raw_and_read(&mut pipe, &mut reader, REQ_GET_FLUSH_STATUS, &mut response_line).is_err() {
                         break 'connected;
                     }
-                    if let Ok(resp) = serde_json::from_str::<TypedResponse<RawFlushStatus>>(&response_line) {
-                        if resp.status == "ok" {
-                            if let Some(d) = resp.data {
-                                publish_snapshot(&state, &ctx, |s| {
-                                    s.flush_status = AppFlushStatus {
-                                        write_back_enabled: d.write_back_enabled,
-                                        dirty_blocks: d.dirty_blocks,
-                                        driver_dirty_count: d.driver_dirty_count,
-                                        journal_uncommitted: d.journal_uncommitted,
-                                    };
-                                });
+                    let new_flush = serde_json::from_str::<TypedResponse<RawFlushStatus>>(&response_line)
+                        .ok()
+                        .filter(|r| r.status == "ok")
+                        .and_then(|r| r.data)
+                        .map(|d| AppFlushStatus {
+                            write_back_enabled: d.write_back_enabled,
+                            dirty_blocks: d.dirty_blocks,
+                            driver_dirty_count: d.driver_dirty_count,
+                            journal_uncommitted: d.journal_uncommitted,
+                        });
+                    let new_vols = match fetch_volumes(&mut pipe, &mut reader, &mut response_line) {
+                        Ok(v) => v,
+                        Err(_) => break 'connected,
+                    };
+                    let new_defrag = if send_raw_and_read(&mut pipe, &mut reader, REQ_GET_DEFRAG_STATUS, &mut response_line).is_ok() {
+                        serde_json::from_str::<TypedResponse<RawDefragPayload>>(&response_line)
+                            .ok()
+                            .filter(|r| r.status == "ok")
+                            .and_then(|r| r.data)
+                    } else {
+                        None
+                    };
+                    if new_flush.is_some() || new_vols.is_some() || new_defrag.is_some() {
+                        let mut changed = false;
+                        {
+                            let mut lock = state.lock().unwrap_or_else(|e| e.into_inner());
+                            let cur = &lock.snapshot;
+                            if let Some(ref fl) = new_flush {
+                                if cur.flush_status != *fl {
+                                    changed = true;
+                                }
+                            }
+                            if let Some(ref vols) = new_vols {
+                                if cur.volumes != *vols {
+                                    changed = true;
+                                }
+                            }
+                            if let Some(ref df) = new_defrag {
+                                if df.status.is_some() && cur.defrag_status != df.status {
+                                    changed = true;
+                                }
+                                if df.config.is_some() && cur.defrag_config != df.config {
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                let mut next = (**cur).clone();
+                                if let Some(fl) = new_flush {
+                                    next.flush_status = fl;
+                                }
+                                if let Some(vols) = new_vols {
+                                    next.volumes = vols;
+                                }
+                                if let Some(df) = new_defrag {
+                                    if df.status.is_some() {
+                                        next.defrag_status = df.status;
+                                    }
+                                    if df.config.is_some() {
+                                        next.defrag_config = df.config;
+                                    }
+                                }
+                                lock.snapshot = Arc::new(next);
                             }
                         }
+                        if changed {
+                            ctx.request_repaint();
+                        }
                     }
-                    if query_volumes(&mut pipe, &mut reader, &mut response_line, &state, &ctx).is_err() {
-                        break 'connected;
-                    }
-                    next_slow_poll = now + Duration::from_secs(2);
+                    next_slow_poll = now
+                        + if is_foc {
+                            Duration::from_secs(2)
+                        } else {
+                            Duration::from_secs(5)
+                        };
                 }
             }
         }
@@ -872,13 +1131,11 @@ fn query_config(
     Ok(())
 }
 
-fn query_l2_backends(
+fn fetch_l2_topology(
     pipe: &mut std::fs::File,
     reader: &mut BufReader<std::fs::File>,
     response_line: &mut String,
-    state: &Arc<Mutex<SharedAppState>>,
-    ctx: &egui::Context,
-) -> Result<()> {
+) -> Result<Option<(Vec<String>, Vec<L2BackendTelemetry>, f64, RebalanceStatus)>> {
     send_raw_and_read(pipe, reader, REQ_GET_L2_TOPOLOGY, response_line)?;
     let resp: TypedResponse<RawTopology> = serde_json::from_str(response_line)?;
     if resp.status == "ok" {
@@ -910,24 +1167,37 @@ fn query_l2_backends(
                 total_candidates: r.total_candidates,
                 reason: r.reason,
             }).unwrap_or_default();
-            publish_snapshot(state, ctx, |s| {
-                s.config.l2_backends = paths;
-                s.l2_topology = topology;
-                s.estimated_makespan_us = d.estimated_makespan_us;
-                s.rebalance = rebalance;
-            });
+            return Ok(Some((paths, topology, d.estimated_makespan_us, rebalance)));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
-fn query_volumes(
+fn query_l2_backends(
     pipe: &mut std::fs::File,
     reader: &mut BufReader<std::fs::File>,
     response_line: &mut String,
     state: &Arc<Mutex<SharedAppState>>,
     ctx: &egui::Context,
 ) -> Result<()> {
+    if let Some((paths, topology, makespan, rebalance)) =
+        fetch_l2_topology(pipe, reader, response_line)?
+    {
+        publish_snapshot(state, ctx, |s| {
+            s.config.l2_backends = paths;
+            s.l2_topology = topology;
+            s.estimated_makespan_us = makespan;
+            s.rebalance = rebalance;
+        });
+    }
+    Ok(())
+}
+
+fn fetch_volumes(
+    pipe: &mut std::fs::File,
+    reader: &mut BufReader<std::fs::File>,
+    response_line: &mut String,
+) -> Result<Option<Vec<VolumeInfo>>> {
     send_raw_and_read(pipe, reader, REQ_GET_VOLUMES, response_line)?;
     let resp: TypedResponse<RawVolumes> = serde_json::from_str(response_line)?;
     if resp.status == "ok" {
@@ -950,8 +1220,91 @@ fn query_volumes(
                     },
                 })
                 .collect();
-            publish_snapshot(state, ctx, |s| s.volumes = volumes);
+            return Ok(Some(volumes));
         }
     }
+    Ok(None)
+}
+
+fn query_volumes(
+    pipe: &mut std::fs::File,
+    reader: &mut BufReader<std::fs::File>,
+    response_line: &mut String,
+    state: &Arc<Mutex<SharedAppState>>,
+    ctx: &egui::Context,
+) -> Result<()> {
+    if let Some(volumes) = fetch_volumes(pipe, reader, response_line)? {
+        publish_snapshot(state, ctx, |s| s.volumes = volumes);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_defrag_status_payload_deserializes() {
+        let json = r#"{
+            "status": "ok",
+            "data": {
+                "status": {
+                    "enabled": true,
+                    "phase": "yielded_busy",
+                    "active_volume": "D:",
+                    "vss_paused": true,
+                    "vss_paused_secs": 3600,
+                    "vss_max_pause_secs": 86400,
+                    "vss_grace_remaining_secs": 0,
+                    "windows_defrag_disabled": false,
+                    "daily_moved_mb": 1024,
+                    "daily_budget_mb": 32768,
+                    "total_files_optimized": 12,
+                    "total_fragments_reduced": 340,
+                    "colocation_groups_packed": 2,
+                    "last_yield_reason": "External HDD I/O detected by minifilter",
+                    "volumes": [
+                        {
+                            "volume": "D:",
+                            "eligible": true,
+                            "block_reason": null,
+                            "is_ntfs": true,
+                            "is_hdd": true,
+                            "is_smr_suspected": false,
+                            "existing_vss_snapshots": 0,
+                            "temperature_c": 37,
+                            "files_optimized": 12,
+                            "fragments_reduced": 340,
+                            "bytes_moved": 1073741824
+                        }
+                    ]
+                },
+                "config": {
+                    "enabled": true,
+                    "idle_cooldown_secs": 12,
+                    "chunk_size_mb": 2,
+                    "daily_move_budget_gb": 32,
+                    "max_hdd_temp_c": 48,
+                    "enable_colocation": true,
+                    "enable_zbr_zoning": true,
+                    "pause_vss_during_defrag": true,
+                    "max_vss_pause_hours": 24,
+                    "vss_resume_window_mins": 30,
+                    "allow_with_existing_snapshots": false,
+                    "disable_windows_scheduled_defrag": false
+                }
+            }
+        }"#;
+        let parsed: TypedResponse<RawDefragPayload> = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.status, "ok");
+        let payload = parsed.data.unwrap();
+        let st = payload.status.unwrap();
+        assert!(st.enabled);
+        assert_eq!(st.phase, "yielded_busy");
+        assert!(st.vss_paused);
+        assert_eq!(st.volumes.len(), 1);
+        assert_eq!(st.volumes[0].temperature_c, Some(37));
+        let cfg = payload.config.unwrap();
+        assert_eq!(cfg.max_vss_pause_hours, 24);
+    }
 }

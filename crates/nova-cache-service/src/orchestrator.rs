@@ -136,6 +136,8 @@ pub(crate) fn collect_hardware_telemetry(state: &ServiceStateShared) -> serde_js
         "hdd_read_lat_us": pt.hdd_read_latency_us,
         "hdd_write_lat_us": pt.hdd_write_latency_us,
         "perf_multiplier": pt.perf_multiplier,
+        "effective_read_mbps": pt.effective_read_mbps,
+        "baseline_read_mbps": pt.baseline_read_mbps,
         "l2_compressed_blocks": l2_comp_blocks,
         "l2_bytes_saved": l2_bytes_saved,
         "lz4_attempted": lz4_attempted,
@@ -231,6 +233,29 @@ pub(crate) fn insert_into_l1_cache(
     l2_persistent: Option<L2Slot>,
     is_hot: bool,
 ) -> bool {
+    insert_into_l1_cache_with_hint(
+        state,
+        arc_cache,
+        block_id,
+        shared_slot,
+        data_len,
+        l2_persistent,
+        is_hot,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_into_l1_cache_with_hint(
+    state: &ServiceStateShared,
+    arc_cache: &CacheEngine<u64, CachedBlockData>,
+    block_id: u64,
+    shared_slot: usize,
+    data_len: usize,
+    l2_persistent: Option<L2Slot>,
+    is_hot: bool,
+    cost_hint: u8,
+) -> bool {
     let _insert_guard = state.l1_insert_lock.lock();
 
     // 1. Update existing L1 metadata entry in place — ZERO new allocation.
@@ -268,9 +293,9 @@ pub(crate) fn insert_into_l1_cache(
     }
 
     let evicted = if is_hot {
-        arc_cache.insert_t2(block_id, block_info)
+        arc_cache.insert_t2_with_hint(block_id, block_info, cost_hint)
     } else {
-        arc_cache.insert(block_id, block_info)
+        arc_cache.insert_with_hint(block_id, block_info, cost_hint)
     };
     if let Some((ev_id, ev_data)) = evicted {
         cleanup_evicted_l1_entry(state, ev_id, ev_data);
@@ -390,17 +415,17 @@ impl VolumeStatsTracker {
             } else {
                 self.rand_reads[i].fetch_add(1, Ordering::Relaxed);
             }
-        }
-        match io_class {
-            IoClass::GameAndShader | IoClass::SystemCode | IoClass::SmallRandomMeta => {
-                self.hot_class_ops[i].fetch_add(1, Ordering::Relaxed);
-                self.recent_hot[i].fetch_add(1, Ordering::Relaxed);
+            match io_class {
+                IoClass::GameAndShader | IoClass::SystemCode | IoClass::SmallRandomMeta => {
+                    self.hot_class_ops[i].fetch_add(1, Ordering::Relaxed);
+                    self.recent_hot[i].fetch_add(1, Ordering::Relaxed);
+                }
+                IoClass::BypassL2 => {
+                    self.bypass_ops[i].fetch_add(1, Ordering::Relaxed);
+                    self.recent_bypass[i].fetch_add(1, Ordering::Relaxed);
+                }
+                IoClass::Normal => {}
             }
-            IoClass::BypassL2 => {
-                self.bypass_ops[i].fetch_add(1, Ordering::Relaxed);
-                self.recent_bypass[i].fetch_add(1, Ordering::Relaxed);
-            }
-            IoClass::Normal => {}
         }
     }
 
@@ -482,9 +507,13 @@ impl VolumeStatsTracker {
             0.0
         };
 
-        // Classify workload dynamically based on recent activity
-        let is_media_cold =
-            (rec_seq_frac >= 0.70 || rec_bypass_frac >= 0.50) && rec_hot_frac < 0.15;
+        // Classify workload dynamically based on recent read activity (requires >= 8 ops)
+        // so sparse bypass/sequential tails never mislabel a random-read volume as Media.
+        let is_media_cold = if recent_total >= 8 {
+            (rec_seq_frac >= 0.70 || rec_bypass_frac >= 0.50) && rec_hot_frac < 0.15
+        } else {
+            reads >= 16 && seq_ratio_pct >= 70.0
+        };
         let is_hot_game = (rec_hot_frac >= 0.25 || (rec_seq_frac < 0.40 && rec_r >= 8))
             && rec_bypass_frac < 0.40;
 
@@ -522,7 +551,14 @@ impl VolumeStatsTracker {
 ///   `threshold` (at least 1, meaning seen before) or ETW `is_hot`; sequential
 ///   `Normal` reads on cold media volumes are suppressed while another volume
 ///   is actively serving hot game/app traffic.
-pub(crate) fn decide_l2_admission(
+/// Adaptive L2 admission check aware of current L2 utilization percentage.
+///
+/// - `BypassL2`: never admitted to L2.
+/// - `SmallRandomMeta` / `SystemCode` / `GameAndShader`: priority-class rules.
+/// - `Normal`: Reject-First above 50% L2 utilization; when L2 is under 50% full,
+///   non-sequential `Normal` reads admit immediately with a low score (6) so
+///   available SSD capacity works instead of rejecting cold random blocks.
+pub(crate) fn decide_l2_admission_with_util(
     io_class: nova_cache_driver_comm::shared_mem::IoClass,
     is_sequential: bool,
     cache_sequential: bool,
@@ -531,6 +567,7 @@ pub(crate) fn decide_l2_admission(
     block_id: u64,
     vol_score_delta: i32,
     suppress_seq_normal: bool,
+    l2_util_pct: f64,
 ) -> (bool, u32) {
     use nova_cache_driver_comm::shared_mem::IoClass;
     use std::sync::atomic::Ordering;
@@ -580,12 +617,189 @@ pub(crate) fn decide_l2_admission(
                 tinylfu.admitted.fetch_add(1, Ordering::Relaxed);
                 let base = if is_sequential { 5i32 } else { 10i32 };
                 (true, (base + vol_score_delta).clamp(2, 50) as u32)
+            } else if !is_sequential && l2_util_pct < 50.0 {
+                tinylfu.admitted.fetch_add(1, Ordering::Relaxed);
+                (true, (6i32 + vol_score_delta).clamp(2, 30) as u32)
             } else {
                 tinylfu.rejected.fetch_add(1, Ordering::Relaxed);
                 (false, 0)
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn decide_l2_admission(
+    io_class: nova_cache_driver_comm::shared_mem::IoClass,
+    is_sequential: bool,
+    cache_sequential: bool,
+    is_hot: bool,
+    tinylfu: &nova_cache_core::tinylfu::TinyLFU,
+    block_id: u64,
+    vol_score_delta: i32,
+    suppress_seq_normal: bool,
+) -> (bool, u32) {
+    decide_l2_admission_with_util(
+        io_class,
+        is_sequential,
+        cache_sequential,
+        is_hot,
+        tinylfu,
+        block_id,
+        vol_score_delta,
+        suppress_seq_normal,
+        100.0,
+    )
+}
+
+const MAX_STAGED_SUBBLOCKS: usize = 256;
+
+struct StagedSubblock {
+    volume_id: u32,
+    file_object: u64,
+    aligned_offset: u64,
+    block_gen: u64,
+    file_gen: u64,
+    buf: Vec<u8>,
+    intervals: Vec<(usize, usize)>,
+}
+
+struct SubblockAssembler {
+    block_size: usize,
+    entries: rustc_hash::FxHashMap<u64, StagedSubblock>,
+    order: std::collections::VecDeque<u64>,
+}
+
+impl SubblockAssembler {
+    fn new(block_size: usize) -> Self {
+        Self {
+            block_size,
+            entries: rustc_hash::FxHashMap::default(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_slice(
+        &mut self,
+        block_id: u64,
+        volume_id: u32,
+        file_object: u64,
+        aligned_offset: u64,
+        rel_offset: usize,
+        slice: &[u8],
+        block_gen: u64,
+        file_gen: u64,
+    ) -> Option<Vec<u8>> {
+        if self.block_size == 0
+            || slice.is_empty()
+            || rel_offset >= self.block_size
+            || rel_offset.saturating_add(slice.len()) > self.block_size
+        {
+            return None;
+        }
+        if !self.entries.contains_key(&block_id) {
+            while self.entries.len() >= MAX_STAGED_SUBBLOCKS {
+                if let Some(evicted_id) = self.order.pop_front() {
+                    self.entries.remove(&evicted_id);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(block_id);
+            self.entries.insert(
+                block_id,
+                StagedSubblock {
+                    volume_id,
+                    file_object,
+                    aligned_offset,
+                    block_gen,
+                    file_gen,
+                    buf: vec![0u8; self.block_size],
+                    intervals: Vec::with_capacity(4),
+                },
+            );
+        }
+        let entry = self.entries.get_mut(&block_id)?;
+        if entry.volume_id != volume_id
+            || entry.file_object != file_object
+            || entry.aligned_offset != aligned_offset
+            || entry.block_gen != block_gen
+            || entry.file_gen != file_gen
+        {
+            entry.volume_id = volume_id;
+            entry.file_object = file_object;
+            entry.aligned_offset = aligned_offset;
+            entry.block_gen = block_gen;
+            entry.file_gen = file_gen;
+            entry.intervals.clear();
+        }
+        let end = rel_offset + slice.len();
+        entry.buf[rel_offset..end].copy_from_slice(slice);
+
+        // Merge [rel_offset, end) into sorted disjoint interval list.
+        let mut new_start = rel_offset;
+        let mut new_end = end;
+        let mut merged = Vec::with_capacity(entry.intervals.len() + 1);
+        let mut inserted = false;
+        for &(s, e) in &entry.intervals {
+            if e < new_start {
+                merged.push((s, e));
+            } else if new_end < s {
+                if !inserted {
+                    merged.push((new_start, new_end));
+                    inserted = true;
+                }
+                merged.push((s, e));
+            } else {
+                new_start = new_start.min(s);
+                new_end = new_end.max(e);
+            }
+        }
+        if !inserted {
+            merged.push((new_start, new_end));
+        }
+        entry.intervals = merged;
+
+        if entry.intervals.len() == 1 && entry.intervals[0] == (0, self.block_size) {
+            let full = self.entries.remove(&block_id)?.buf;
+            self.order.retain(|&id| id != block_id);
+            Some(full)
+        } else {
+            None
+        }
+    }
+
+    fn remove_block(&mut self, block_id: u64) {
+        if self.entries.remove(&block_id).is_some() {
+            self.order.retain(|&id| id != block_id);
+        }
+    }
+
+    fn remove_file(&mut self, volume_id: u32, file_object: u64) {
+        let mut removed = false;
+        self.entries.retain(|_, e| {
+            let drop_it = e.volume_id == volume_id && e.file_object == file_object;
+            if drop_it {
+                removed = true;
+            }
+            !drop_it
+        });
+        if removed {
+            let entries = &self.entries;
+            self.order.retain(|id| entries.contains_key(id));
+        }
+    }
+}
+
+#[inline]
+fn current_l2_util_pct(state: &ServiceStateShared) -> f64 {
+    let total = state.l2_pool.read().total_slots().max(1) as f64;
+    let used = state
+        .stats
+        .l2_block_count
+        .load(std::sync::atomic::Ordering::Relaxed) as f64;
+    (used / total) * 100.0
 }
 
 fn collect_cache_index_entries_for_backend(
@@ -788,6 +1002,17 @@ pub struct L2ResidentEntry {
     pub file_object: u64,
 }
 
+/// Compact per-file read/miss heat profile used by smart HDD defragmentation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FileAccessProfile {
+    pub read_hits: u32,
+    pub hdd_misses: u32,
+    pub last_io_class: u8,
+    pub last_seen_ms: u64,
+    pub seq_reads: u32,
+    pub rand_reads: u32,
+}
+
 pub struct ServiceStateShared {
     pub cache_generation: u64,
     pub config: RwLock<NovaCacheConfig>,
@@ -804,6 +1029,9 @@ pub struct ServiceStateShared {
     pub predictor: Arc<nova_cache_core::predictor::MarkovPredictor>,
     pub l2_priority: Arc<nova_cache_core::l2_priority::L2PriorityHeap>,
     pub tinylfu: Arc<nova_cache_core::tinylfu::TinyLFU>,
+    pub learned_policy: Arc<nova_cache_core::learned_policy::GroupLearnedPolicy>,
+    pub memory_balloon: Arc<crate::memory_balloon::MemoryPressureBalloon>,
+    pub launch_replay: Arc<crate::launch_replay::LaunchReplayEngine>,
     pub l1_insert_lock: Arc<parking_lot::Mutex<()>>,
     /// Per-block sharded coherency locks (lock order: outermost; before dirty_blocks and shared_ring bucket locks).
     /// NEVER hold across blocking disk/SSD I/O.
@@ -818,6 +1046,11 @@ pub struct ServiceStateShared {
     /// Files written or invalidated during this session (persisted in CoordinatorCheckpoint.written_files
     /// to handle NTFS USN coalescing on long-lived open handles like VM .vhdx files).
     pub written_files_session: Arc<dashmap::DashSet<(u32, u64)>>,
+    /// Per-volume overflow flag set if `written_files_session` hit its cap for a cached file.
+    pub written_files_overflowed: [std::sync::atomic::AtomicBool; 26],
+    /// Monotonic checkpoint dirtiness epoch so periodic saves skip disk writes when idle.
+    pub checkpoint_dirty_epoch: std::sync::atomic::AtomicU64,
+    pub last_saved_checkpoint_epoch: std::sync::atomic::AtomicU64,
     /// Monotonic ms of last write per `(volume_id, file_object)` (suppresses speculative HDD prefetch on active VM disks).
     pub recent_write_files: Arc<dashmap::DashMap<(u32, u64), u64>>,
     /// Saved NTFS USN cursors + written file IDs for volumes paused via `set_cached_volume_enabled(false)`.
@@ -831,6 +1064,8 @@ pub struct ServiceStateShared {
         Arc<dashmap::DashMap<(u32, u64), parking_lot::Mutex<std::collections::HashSet<u64>>>>,
     /// Deduplicates concurrent unaligned sub-block full-block HDD fills.
     pub inflight_subblock_fills: Arc<dashmap::DashSet<u64>>,
+    /// Deduplicates concurrent speculative/replay prefetch blocks across workers.
+    pub inflight_prefetch_blocks: Arc<dashmap::DashSet<u64>>,
     /// Negative cache of `(volume_id, file_object)` -> `(monotonic ms, consecutive failures)` that failed `OpenFileById`.
     pub unopenable_files: Arc<dashmap::DashMap<(u32, u64), (u64, u32)>>,
     /// Per-volume HDD prefetch mutexes (at most 1 active HDD prefetch per spinning drive).
@@ -842,6 +1077,7 @@ pub struct ServiceStateShared {
     pub prefetch_engine: Arc<parking_lot::Mutex<nova_cache_monitor::prefetch::PrefetchEngine>>,
     pub prefetch_telemetry: Arc<crate::prefetch_telemetry::PrefetchTelemetry>,
     pub prefetch_sender: crossbeam::channel::Sender<crate::prefetch::PrefetchJob>,
+    pub subblock_sender: crossbeam::channel::Sender<crate::prefetch::PrefetchJob>,
     pub l2_writer_tx: crossbeam::channel::Sender<crate::l2_writer::L2WriteJob>,
     pub pending_l2_writes: Arc<dashmap::DashSet<u64>>,
     /// Block IDs whose queued in-flight L2 write was invalidated/overwritten before commit;
@@ -879,6 +1115,13 @@ pub struct ServiceStateShared {
     /// Background smart rebalancer trigger channel & live progress snapshot.
     pub rebalancer_tx: crossbeam::channel::Sender<crate::l2_rebalancer::RebalanceTrigger>,
     pub rebalance_progress: Arc<RwLock<crate::l2_rebalancer::RebalanceProgress>>,
+    /// Smart seamless HDD defragmentation command channel & live status snapshot.
+    pub defrag_tx: crossbeam::channel::Sender<crate::hdd_defrag::DefragCommand>,
+    pub defrag_status: Arc<RwLock<crate::hdd_defrag::DefragStatusSnapshot>>,
+    /// Per-file read/miss heat profiles `(volume_id, file_id)` for ZBR & priority scoring.
+    pub file_access_profiles: Arc<dashmap::DashMap<(u32, u64), FileAccessProfile>>,
+    /// Per-volume monotonic ms of last observed driver I/O (keeps HDD idle detection per-volume).
+    pub last_volume_io_ms: [std::sync::atomic::AtomicU64; 26],
     /// Path to `config/nova_cache.toml` and `%ProgramData%\NovaCache\state_checkpoint.json`.
     pub config_path: PathBuf,
     pub coordinator_checkpoint_path: PathBuf,
@@ -1024,9 +1267,17 @@ impl ServiceStateShared {
 
     pub fn register_l2_resident(&self, block_id: u64, entry: L2ResidentEntry) {
         let new_vid = entry.volume_id;
+        let new_backend = entry.slot.backend;
+        let new_slot = entry.slot.slot;
         self.register_file_block(new_vid, entry.file_object, block_id);
         let prev = self.l2_index_map.insert(block_id, entry);
+        self.checkpoint_dirty_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(old) = prev {
+            if (old.slot.backend, old.slot.slot) != (new_backend, new_slot) {
+                self.l2_priority
+                    .clear_slot_on(old.slot.backend, old.slot.slot);
+            }
             if old.volume_id != new_vid {
                 if old.volume_id < 26 {
                     let _ = self.volume_l2_counts[old.volume_id as usize].fetch_update(
@@ -1049,6 +1300,8 @@ impl ServiceStateShared {
     pub fn remove_l2_resident(&self, block_id: u64) -> Option<L2ResidentEntry> {
         let removed = self.l2_index_map.remove(&block_id).map(|(_, e)| e);
         if let Some(ref old) = removed {
+            self.checkpoint_dirty_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if old.volume_id < 26 {
                 let _ = self.volume_l2_counts[old.volume_id as usize].fetch_update(
                     std::sync::atomic::Ordering::Relaxed,
@@ -1101,8 +1354,18 @@ impl ServiceStateShared {
         if file_object == 0 {
             return;
         }
-        if self.written_files_session.len() < 65_536 {
-            self.written_files_session.insert((volume_id, file_object));
+        // Only files that actually have cached blocks need the USN open-handle guard.
+        const WRITTEN_FILES_CAP_PER_VOLUME: usize = 65_536;
+        if record_written_cached_file(
+            &self.written_files_session,
+            &self.written_files_overflowed,
+            &self.file_blocks,
+            volume_id,
+            file_object,
+            WRITTEN_FILES_CAP_PER_VOLUME,
+        ) {
+            self.checkpoint_dirty_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if self.recent_write_files.len() >= 8_192
             && !self.recent_write_files.contains_key(&(volume_id, file_object))
@@ -1562,6 +1825,8 @@ impl ServiceStateShared {
                 };
                 self.paused_volume_usn
                     .insert(volume_id, (usn_state, written_fids));
+                self.checkpoint_dirty_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let warm_count = self
                     .l2_index_map
                     .iter()
@@ -1630,6 +1895,8 @@ impl ServiceStateShared {
                 }
                 let (restored, invalidated) =
                     self.apply_resume_delta(volume_id, existing_blocks, &invalid_fids);
+                self.checkpoint_dirty_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 info!(
                     "Resumed volume {}:\\ via USN delta: restored {} warm L2 blocks, invalidated {} modified blocks",
                     up, restored, invalidated
@@ -2181,6 +2448,8 @@ impl ServiceStateShared {
         self.refresh_aggregate_l2_state();
         self.sync_kernel_l2_backend_hints();
         self.persist_l2_config();
+        self.checkpoint_dirty_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         info!(
             "Hot-added L2 backend {} ({}, {} GB, seq_r={:.1} MB/s, rand_lat={:.0} us)",
@@ -2284,6 +2553,8 @@ impl ServiceStateShared {
         self.refresh_aggregate_l2_state();
         self.sync_kernel_l2_backend_hints();
         self.persist_l2_config();
+        self.checkpoint_dirty_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.save_all_checkpoints(false);
         info!("Removed L2 backend {} cleanly", backend_id);
         Ok(())
@@ -2600,11 +2871,23 @@ impl ServiceStateShared {
     }
 
     pub fn save_all_checkpoints_periodic(&self) {
+        let dirty = self
+            .checkpoint_dirty_epoch
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let saved = self
+            .last_saved_checkpoint_epoch
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if dirty == saved {
+            return;
+        }
         self.save_all_checkpoints_inner(false, false);
     }
 
     fn save_all_checkpoints_inner(&self, clean_shutdown: bool, flush_data_files: bool) {
         let _cp_guard = self.checkpoint_lock.lock();
+        let target_dirty_epoch = self
+            .checkpoint_dirty_epoch
+            .load(std::sync::atomic::Ordering::Relaxed);
         // Capture volume USN cursors BEFORE snapshotting l2_index_map so any write
         // occurring during checkpoint creation falls after the saved USN position.
         let mut volume_usn = Vec::new();
@@ -2625,12 +2908,6 @@ impl ServiceStateShared {
                 }
             }
         }
-
-        let written_files: Vec<(u32, u64)> = self
-            .written_files_session
-            .iter()
-            .map(|e| *e.key())
-            .collect();
 
         let arc_entries = self.arc_cache.read().entries();
         let (online_ids, block_size) = {
@@ -2661,6 +2938,24 @@ impl ServiceStateShared {
         }
 
         let mut total_entries = 0usize;
+        let mut cached_file_keys: rustc_hash::FxHashSet<(u32, u64)> =
+            rustc_hash::FxHashSet::default();
+        for (_bid, _path, _uuid, entries) in &snapshots {
+            for e in entries {
+                cached_file_keys.insert((e.volume_id, e.file_object));
+            }
+        }
+        for e in self.file_blocks.iter() {
+            cached_file_keys.insert(*e.key());
+        }
+        self.written_files_session
+            .retain(|k| cached_file_keys.contains(k));
+        let written_files: Vec<(u32, u64)> = self
+            .written_files_session
+            .iter()
+            .map(|e| *e.key())
+            .collect();
+
         for (bid, path, uuid, entries) in &snapshots {
             let skip_empty_periodic = !clean_shutdown
                 && !flush_data_files
@@ -2727,6 +3022,13 @@ impl ServiceStateShared {
             .map(|e| e.value().0.clone())
             .collect();
 
+        let written_files_overflow_vols: Vec<u32> = (0..26u32)
+            .filter(|&vid| {
+                self.written_files_overflowed[vid as usize]
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .collect();
+
         let cp = persistence::CoordinatorCheckpoint {
             cache_generation: self.cache_generation,
             clean_shutdown,
@@ -2734,10 +3036,13 @@ impl ServiceStateShared {
             known_backends,
             written_files,
             paused_volume_usn,
+            written_files_overflow_vols,
         };
         if let Err(e) = persistence::save_coordinator_checkpoint(&self.coordinator_checkpoint_path, &cp) {
             warn!("Failed to save coordinator checkpoint: {:?}", e);
         } else {
+            self.last_saved_checkpoint_epoch
+                .store(target_dirty_epoch, std::sync::atomic::Ordering::Relaxed);
             info!(
                 "Checkpoint saved (clean={}): {} backends, {} L2 entries",
                 clean_shutdown,
@@ -2745,16 +3050,54 @@ impl ServiceStateShared {
                 total_entries
             );
         }
+        if self.launch_replay.is_dirty() {
+            let trace_path = PathBuf::from(r"C:\ProgramData\NovaCache\launch_traces.bin");
+            if let Err(e) = self.launch_replay.save_to_file(&trace_path) {
+                warn!("Failed to save launch traces: {:?}", e);
+            }
+        }
     }
 
-    /// Compute share-weighted live/benchmark read latency (us) across online HotStripe L2 backends.
-    /// Falls back to arithmetic mean across all online backends with a valid latency sample.
-    pub fn weighted_hot_l2_latency_us(&self) -> f64 {
+    /// Apply a dynamic L1 ballooning target capacity: evicts & invalidates cold L1 slots
+    /// and calls rate-limited `EmptyWorkingSet` outside `l1_insert_lock` on shrink transitions.
+    pub fn apply_l1_balloon_target(&self, new_cap: usize, pressure_level: u8, now_ms: u64) -> usize {
+        let mut evicted_count = 0usize;
+        let old_len;
+        {
+            let _insert_guard = self.l1_insert_lock.lock();
+            let arc = self.arc_cache.read().clone();
+            old_len = arc.len();
+            while arc.len() > new_cap {
+                let Some((ev_id, ev_data)) = arc.evict_one() else {
+                    break;
+                };
+                cleanup_evicted_l1_entry(self, ev_id, ev_data);
+                evicted_count += 1;
+            }
+            arc.resize(new_cap);
+        }
+        if evicted_count > 0 && pressure_level >= crate::memory_balloon::PRESSURE_HIGH {
+            let _ = self.memory_balloon.maybe_trim_working_set(now_ms);
+        }
+        if evicted_count > 0 || old_len != new_cap {
+            info!(
+                "L1 balloon adjusted: effective_cap={} blocks, evicted={} (pressure_level={})",
+                new_cap, evicted_count, pressure_level
+            );
+        }
+        evicted_count
+    }
+
+    /// Compute share-weighted live/benchmark read `(latency_us, seq_read_mbps)` across online
+    /// HotStripe L2 backends. Falls back to arithmetic mean across all online backends.
+    pub fn weighted_hot_l2_perf(&self) -> (f64, f64) {
         let pool = self.l2_pool.read();
         let plan = pool.placement_plan();
         let metrics = pool.backend_metrics();
-        let mut weighted_sum = 0.0f64;
-        let mut weight_total = 0.0f64;
+        let mut lat_wsum = 0.0f64;
+        let mut lat_wtot = 0.0f64;
+        let mut bw_wsum = 0.0f64;
+        let mut bw_wtot = 0.0f64;
         for m in &metrics {
             if !m.online {
                 continue;
@@ -2764,42 +3107,114 @@ impl ServiceStateShared {
             } else {
                 m.rand_read_latency_us
             };
-            if lat <= 0.0 {
-                continue;
-            }
             if let Some(w) = plan.weight_of(m.backend_id) {
                 if w.role == nova_cache_core::l2_placement::BackendTierRole::HotStripe
                     && w.share_pct > 0.0
                 {
-                    weighted_sum += lat * w.share_pct;
-                    weight_total += w.share_pct;
+                    if lat > 0.0 {
+                        lat_wsum += lat * w.share_pct;
+                        lat_wtot += w.share_pct;
+                    }
+                    if m.seq_read_mbps > 0.0 {
+                        bw_wsum += m.seq_read_mbps * w.share_pct;
+                        bw_wtot += w.share_pct;
+                    }
                 }
             }
         }
-        if weight_total > 0.0 {
-            return weighted_sum / weight_total;
-        }
-        let mut sum = 0.0f64;
-        let mut count = 0u64;
-        for m in &metrics {
-            if !m.online {
-                continue;
-            }
-            let lat = if m.live_read_latency_us > 0.0 {
-                m.live_read_latency_us
-            } else {
-                m.rand_read_latency_us
-            };
-            if lat > 0.0 {
-                sum += lat;
-                count += 1;
-            }
-        }
-        if count > 0 {
-            sum / count as f64
+        let mut lat_out = if lat_wtot > 0.0 {
+            lat_wsum / lat_wtot
         } else {
             0.0
+        };
+        let mut bw_out = if bw_wtot > 0.0 {
+            bw_wsum / bw_wtot
+        } else {
+            0.0
+        };
+        if lat_out == 0.0 || bw_out == 0.0 {
+            let mut lat_sum = 0.0f64;
+            let mut lat_cnt = 0u64;
+            let mut bw_sum = 0.0f64;
+            let mut bw_cnt = 0u64;
+            for m in &metrics {
+                if !m.online {
+                    continue;
+                }
+                let lat = if m.live_read_latency_us > 0.0 {
+                    m.live_read_latency_us
+                } else {
+                    m.rand_read_latency_us
+                };
+                if lat > 0.0 {
+                    lat_sum += lat;
+                    lat_cnt += 1;
+                }
+                if m.seq_read_mbps > 0.0 {
+                    bw_sum += m.seq_read_mbps;
+                    bw_cnt += 1;
+                }
+            }
+            if lat_out == 0.0 && lat_cnt > 0 {
+                lat_out = lat_sum / lat_cnt as f64;
+            }
+            if bw_out == 0.0 && bw_cnt > 0 {
+                bw_out = bw_sum / bw_cnt as f64;
+            }
         }
+        (lat_out, bw_out)
+    }
+
+    /// Compute share-weighted live/benchmark read latency (us) across online HotStripe L2 backends.
+    /// Falls back to arithmetic mean across all online backends with a valid latency sample.
+    #[allow(dead_code)]
+    pub fn weighted_hot_l2_latency_us(&self) -> f64 {
+        self.weighted_hot_l2_perf().0
+    }
+
+    pub fn sync_perf_tracker(&self) {
+        let (l2_lat_us, l2_mbps) = self.weighted_hot_l2_perf();
+        let block_size = self.config.read().cache.block_size_kb as u64 * 1024;
+        let l2_total = self
+            .stats
+            .l2_block_count
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let l2_comp = self
+            .stats
+            .l2_compressed_blocks
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let l2_saved = self
+            .stats
+            .l2_bytes_saved
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let lz4_ratio = if l2_comp > 0 && block_size > 0 {
+            let denom_blocks = l2_total.max(l2_comp);
+            let raw_bytes = denom_blocks.saturating_mul(block_size);
+            if raw_bytes > 0 {
+                let stored = raw_bytes.saturating_sub(l2_saved.min(raw_bytes));
+                (stored as f64 / raw_bytes as f64).clamp(0.25, 1.0)
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+
+        let ring_ref = self.shared_ring.read();
+        let freq = ring_ref.get_perf_counter_freq();
+        let (hits, reads, writes) = ring_ref.get_driver_counters();
+        let telemetry = ring_ref.get_driver_telemetry();
+        drop(ring_ref);
+
+        if freq > 0 {
+            self.perf_tracker.set_perf_counter_freq(freq);
+        }
+        self.perf_tracker.set_l2_perf(l2_lat_us, l2_mbps, lz4_ratio);
+        if let Some(tel) = telemetry {
+            self.perf_tracker.update_driver_telemetry(&tel);
+        }
+        self.perf_tracker
+            .update_driver_counters(hits, reads, writes);
     }
 
     pub fn topology_snapshot(&self) -> serde_json::Value {
@@ -2932,6 +3347,10 @@ pub struct ServiceOrchestrator {
     l2_rebalancer_tx: Option<crossbeam::channel::Sender<crate::l2_rebalancer::RebalanceTrigger>>,
 
     l2_rebalancer_thread: Option<std::thread::JoinHandle<()>>,
+
+    hdd_defrag_tx: Option<crossbeam::channel::Sender<crate::hdd_defrag::DefragCommand>>,
+
+    hdd_defrag_thread: Option<std::thread::JoinHandle<()>>,
 
     l2_health_thread: Option<std::thread::JoinHandle<()>>,
 
@@ -3200,8 +3619,17 @@ impl ServiceOrchestrator {
             std::collections::HashSet::new();
         let mut usn_unverified_vols: std::collections::HashSet<u32> =
             std::collections::HashSet::new();
+        let mut usn_overflow_vols: std::collections::HashSet<u32> =
+            std::collections::HashSet::new();
         let mut usn_verified_any = false;
         if let Some(ref cp) = loaded_checkpoint {
+            for &vid in &cp.written_files_overflow_vols {
+                warn!(
+                    "Volume ID {} overflowed written_files guard in prior session — skipping warm restore for this volume",
+                    vid
+                );
+                usn_overflow_vols.insert(vid);
+            }
             // Always invalidate files that were written/open during the prior session
             // (handles NTFS USN coalescing on long-lived VM .vhdx handles even on clean shutdown).
             if !cp.written_files.is_empty() {
@@ -3232,8 +3660,10 @@ impl ServiceOrchestrator {
                         usn_modified_file_ids.extend(
                             modified_file_ids.into_iter().map(|fid| (vs.volume_id, fid)),
                         );
-                        usn_verified_vols.insert(vs.volume_id);
-                        usn_verified_any = true;
+                        if !usn_overflow_vols.contains(&vs.volume_id) {
+                            usn_verified_vols.insert(vs.volume_id);
+                            usn_verified_any = true;
+                        }
                     }
                     crate::usn_tracker::UsnDeltaResult::Unverified(why) => {
                         warn!("USN delta unverified for {}:\\ ({}) — skipping warm restore for this volume", vs.volume_letter, why);
@@ -3485,6 +3915,7 @@ impl ServiceOrchestrator {
         }
 
         // Phase 3.1d: Load L1 snapshot from disk (restored straight into shared memory after port connect — no duplicate 1 GB MemoryPool)
+        let mut l1_snapshot_to_delete: Option<PathBuf> = None;
         {
             let l2_path = config.cache.l2.path.clone();
             let snapshot_path = l2_path.with_file_name("l1_snapshot.bin");
@@ -3515,16 +3946,16 @@ impl ServiceOrchestrator {
                             warmup_l1.len()
                         );
                     }
+                    l1_snapshot_to_delete = Some(snapshot_path);
                 }
                 Ok(None) => {
                     info!("No L1 snapshot found, starting with empty L1 cache");
                 }
                 Err(e) => {
                     warn!("Failed to load L1 snapshot: {:?}", e);
+                    l1_snapshot_to_delete = Some(snapshot_path);
                 }
             }
-            // Remove snapshot file after loading (avoids restoring stale data on crash)
-            let _ = std::fs::remove_file(&snapshot_path);
         }
 
         // Phase 3.1e: Restore ARC ghost lists (B1/B2 + p) for warm adaptation from first read
@@ -3571,6 +4002,7 @@ impl ServiceOrchestrator {
             }
         }
         let (prefetch_sender, prefetch_receiver) = crossbeam::channel::bounded(4096);
+        let (subblock_sender, subblock_receiver) = crossbeam::channel::bounded(512);
         let prefetched_blocks = crate::prefetch::new_prefetched_set();
 
         let worker_count = config.prefetch.worker_threads;
@@ -3735,6 +4167,28 @@ impl ServiceOrchestrator {
             );
         }
 
+        let learned_policy = Arc::new(nova_cache_core::learned_policy::GroupLearnedPolicy::new());
+        let memory_balloon = Arc::new(crate::memory_balloon::MemoryPressureBalloon::new(
+            capacity as usize,
+        ));
+        let launch_replay = Arc::new(crate::launch_replay::LaunchReplayEngine::new());
+        let loaded_traces =
+            launch_replay.load_from_file(&PathBuf::from(r"C:\ProgramData\NovaCache\launch_traces.bin"));
+        if loaded_traces > 0 {
+            info!("Loaded {} persisted launch-burst replay traces", loaded_traces);
+        }
+
+        // Unconditionally recover Windows VSS StartType if a previous crash left vss_guard.json behind.
+        crate::hdd_defrag::VssServiceGuard::recover_vss_from_crash();
+        let (defrag_tx, defrag_rx) =
+            crossbeam::channel::bounded::<crate::hdd_defrag::DefragCommand>(16);
+        let defrag_status = Arc::new(RwLock::new(crate::hdd_defrag::DefragStatusSnapshot {
+            enabled: config.defrag.enabled,
+            vss_max_pause_secs: (config.defrag.max_vss_pause_hours as u64) * 3600,
+            daily_budget_mb: (config.defrag.daily_move_budget_gb as u64) * 1024,
+            ..crate::hdd_defrag::DefragStatusSnapshot::default()
+        }));
+
         let state = Arc::new(ServiceStateShared {
             cache_generation,
             config: RwLock::new(config),
@@ -3750,18 +4204,25 @@ impl ServiceOrchestrator {
             predictor,
             l2_priority,
             tinylfu: tinylfu.clone(),
+            learned_policy,
+            memory_balloon,
+            launch_replay,
             l1_insert_lock: Arc::new(parking_lot::Mutex::new(())),
             coherency_locks: Arc::new(std::array::from_fn(|_| parking_lot::Mutex::new(()))),
             block_write_gen: Arc::new(dashmap::DashMap::new()),
             file_write_gen: Arc::new(dashmap::DashMap::new()),
             flushing_dirty_blocks: Arc::new(dashmap::DashSet::new()),
             written_files_session: Arc::new(dashmap::DashSet::new()),
+            written_files_overflowed: std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false)),
+            checkpoint_dirty_epoch: std::sync::atomic::AtomicU64::new(0),
+            last_saved_checkpoint_epoch: std::sync::atomic::AtomicU64::new(0),
             recent_write_files: Arc::new(dashmap::DashMap::new()),
             paused_volume_usn: Arc::new(dashmap::DashMap::new()),
             l2_index_map: Arc::new(dashmap::DashMap::with_hasher(rustc_hash::FxBuildHasher)),
             volume_l2_counts: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             file_blocks: Arc::new(dashmap::DashMap::new()),
             inflight_subblock_fills: Arc::new(dashmap::DashSet::new()),
+            inflight_prefetch_blocks: Arc::new(dashmap::DashSet::new()),
             unopenable_files: Arc::new(dashmap::DashMap::new()),
             hdd_prefetch_locks: Arc::new(std::array::from_fn(|_| parking_lot::Mutex::new(()))),
             last_foreground_miss_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -3770,6 +4231,7 @@ impl ServiceOrchestrator {
             prefetch_engine,
             prefetch_telemetry,
             prefetch_sender,
+            subblock_sender,
             l2_writer_tx: l2_writer_tx.clone(),
             pending_l2_writes: pending_l2_writes.clone(),
             cancelled_l2_writes: cancelled_l2_writes.clone(),
@@ -3790,6 +4252,10 @@ impl ServiceOrchestrator {
             inflight_l2_blocks,
             rebalancer_tx: rebalancer_tx.clone(),
             rebalance_progress,
+            defrag_tx: defrag_tx.clone(),
+            defrag_status,
+            file_access_profiles: Arc::new(dashmap::DashMap::new()),
+            last_volume_io_ms: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             config_path: config_path.clone(),
             coordinator_checkpoint_path,
             checkpoint_lock: Arc::new(parking_lot::Mutex::new(())),
@@ -3808,6 +4274,7 @@ impl ServiceOrchestrator {
         let prefetch_handles = crate::prefetch::start_prefetch_workers(
             state.clone(),
             prefetch_receiver,
+            subblock_receiver,
             shutdown_signal_rx.clone(),
             block_size_bytes,
             worker_count,
@@ -3822,6 +4289,11 @@ impl ServiceOrchestrator {
         );
         let l2_rebalancer_handle = crate::l2_rebalancer::start_l2_rebalancer(
             rebalancer_rx,
+            shutdown_signal_rx.clone(),
+            state.clone(),
+        );
+        let hdd_defrag_handle = crate::hdd_defrag::start_hdd_defrag_worker(
+            defrag_rx,
             shutdown_signal_rx,
             state.clone(),
         );
@@ -4029,8 +4501,15 @@ impl ServiceOrchestrator {
         if port_connected && (was_clean_shutdown || usn_verified_any) {
             let online_ids = state.l2_pool.read().online_backend_ids();
             let empty_stale = std::collections::HashSet::new();
+            let clean_allowed: std::collections::HashSet<u32> = (0..26u32)
+                .filter(|vid| !usn_overflow_vols.contains(vid))
+                .collect();
             let allow_list = if was_clean_shutdown {
-                None
+                if usn_overflow_vols.is_empty() {
+                    None
+                } else {
+                    Some(&clean_allowed)
+                }
             } else {
                 Some(&usn_verified_vols)
             };
@@ -4117,6 +4596,12 @@ impl ServiceOrchestrator {
                 warmed_l1, warmed_l2
             );
         }
+        if port_connected {
+            // Delete l1_snapshot.bin only after driver connect & shared-mem warmup succeeded.
+            if let Some(snap_path) = l1_snapshot_to_delete.take() {
+                let _ = std::fs::remove_file(&snap_path);
+            }
+        }
 
         // 6b. Send StartCaching command for each enabled volume
         if let Some(ref port) = *state.driver_port.lock() {
@@ -4183,7 +4668,9 @@ impl ServiceOrchestrator {
             let mut hot_files = rustc_hash::FxHashMap::<(u32, u64), u16>::default();
             let mut priority_age_counter: u32 = 0;
             let mut last_read_offsets = rustc_hash::FxHashMap::<(u32, u64), u64>::default();
-            let mut subblock_repeat_seen = std::collections::HashSet::<u64>::new();
+            let mut subblock_repeat_seen = rustc_hash::FxHashSet::<u64>::default();
+            let mut subblock_repeat_order = std::collections::VecDeque::<u64>::new();
+            let mut subblock_assembler = SubblockAssembler::new(block_size);
             let mut epoch_total_reads: u64 = 0;
             let mut epoch_cache_hits: u64 = 0;
             let mut epoch_seq_reads: u64 = 0;
@@ -4243,12 +4730,14 @@ impl ServiceOrchestrator {
                         }
                     }
 
+                    let mut pending_miss_irp: Option<(u64, u64, u64)> = None;
                     for (desc, mut data) in batch {
                         pop_count += 1;
                         batch_count += 1;
 
                         if desc.flags & 0x08 != 0 {
                             // Whole-file INVALIDATE: bump file generation and record written file
+                            subblock_assembler.remove_file(desc.volume_id, desc.file_object);
                             state_clone.bump_file_gen(desc.volume_id, desc.file_object);
                             state_clone.mark_file_written(
                                 desc.volume_id,
@@ -4448,13 +4937,51 @@ impl ServiceOrchestrator {
                             &state_clone.prefetch_telemetry,
                         );
 
-                        // Record read access pattern telemetry (read-only, non-blocking)
+                        // Record read access pattern telemetry (read-only, non-blocking).
+                        // Only actual HDD traffic (misses & writes) updates last_volume_io_ms;
+                        // L2 SSD hits never touch the spinning drive.
                         let is_l2_hit = (desc.flags
                             & nova_cache_driver_comm::shared_mem::SHARED_MEM_FLAG_L2_HIT)
                             != 0;
+                        let now_io_ms = monotonic_ms();
+                        if !is_l2_hit && (desc.volume_id as usize) < 26 {
+                            state_clone.last_volume_io_ms[desc.volume_id as usize]
+                                .store(now_io_ms, std::sync::atomic::Ordering::Relaxed);
+                        }
                         if !is_write_early {
                             let is_unaligned_subblock =
                                 desc.offset != aligned_offset || data.len() < block_size;
+                            let now_read_ms = now_io_ms;
+                            if desc.file_object >= 32 {
+                                let key = (desc.volume_id, desc.file_object);
+                                let cls = io_class_early as u8;
+                                let update_profile = |p: &mut FileAccessProfile| {
+                                    if is_l2_hit {
+                                        p.read_hits = p.read_hits.saturating_add(1);
+                                    } else {
+                                        p.hdd_misses = p.hdd_misses.saturating_add(1);
+                                    }
+                                    if is_sequential {
+                                        p.seq_reads = p.seq_reads.saturating_add(1);
+                                    } else {
+                                        p.rand_reads = p.rand_reads.saturating_add(1);
+                                    }
+                                    if matches!(cls, 1 | 2 | 3)
+                                        || !matches!(p.last_io_class, 1 | 2 | 3)
+                                    {
+                                        p.last_io_class = cls;
+                                    }
+                                    p.last_seen_ms = now_io_ms;
+                                };
+                                if let Some(mut entry) = state_clone.file_access_profiles.get_mut(&key)
+                                {
+                                    update_profile(entry.value_mut());
+                                } else if state_clone.file_access_profiles.len() < 16_384 {
+                                    let mut p = FileAccessProfile::default();
+                                    update_profile(&mut p);
+                                    state_clone.file_access_profiles.insert(key, p);
+                                }
+                            }
                             state_clone.prefetch_telemetry.record_read_event(
                                 desc.volume_id,
                                 desc.file_object,
@@ -4464,8 +4991,117 @@ impl ServiceOrchestrator {
                                 is_unaligned_subblock,
                                 is_l2_hit,
                                 io_class_early,
-                                monotonic_ms(),
+                                now_read_ms,
                             );
+                            if is_l2_hit {
+                                state_clone
+                                    .learned_policy
+                                    .record_reuse(io_class_early as u8, false);
+                            }
+                            if desc.file_object != 0 {
+                                state_clone.launch_replay.record_read(
+                                    desc.volume_id,
+                                    desc.file_object,
+                                    aligned_offset,
+                                    block_id,
+                                    io_class_early,
+                                    now_read_ms,
+                                );
+                                if let Some(trace_blocks) = state_clone.launch_replay.match_trigger(
+                                    block_id,
+                                    desc.file_object,
+                                    aligned_offset,
+                                    now_read_ms,
+                                ) {
+                                    // Filter eligible L2-resident blocks and coalesce contiguous runs
+                                    // of the same (volume_id, file_object) into multi-block jobs.
+                                    let eligible: Vec<_> = trace_blocks
+                                        .into_iter()
+                                        .filter(|tb| {
+                                            if state_clone.paused_volume_usn.contains_key(&tb.volume_id)
+                                                || state_clone
+                                                    .recent_write_files
+                                                    .contains_key(&(tb.volume_id, tb.file_object))
+                                            {
+                                                return false;
+                                            }
+                                            let t_bid = make_block_id(
+                                                tb.volume_id,
+                                                tb.offset,
+                                                tb.file_object,
+                                            );
+                                            state_clone.l2_index_map.contains_key(&t_bid)
+                                                && arc_cache.peek(&t_bid).is_none()
+                                        })
+                                        .collect();
+                                    let mut idx = 0usize;
+                                    while idx < eligible.len() {
+                                        let first = eligible[idx];
+                                        let first_bid = make_block_id(
+                                            first.volume_id,
+                                            first.offset,
+                                            first.file_object,
+                                        );
+                                        if state_clone.inflight_prefetch_blocks.len() >= 8192
+                                            || !state_clone.inflight_prefetch_blocks.insert(first_bid)
+                                        {
+                                            idx += 1;
+                                            continue;
+                                        }
+                                        let mut run_bids = vec![first_bid];
+                                        let mut expected_off = first.offset + block_size as u64;
+                                        let mut j = idx + 1;
+                                        while j < eligible.len()
+                                            && run_bids.len() < crate::prefetch::COALESCE_MAX_BLOCKS
+                                        {
+                                            let nxt = eligible[j];
+                                            if nxt.volume_id != first.volume_id
+                                                || nxt.file_object != first.file_object
+                                                || nxt.offset != expected_off
+                                            {
+                                                break;
+                                            }
+                                            let nxt_bid = make_block_id(
+                                                nxt.volume_id,
+                                                nxt.offset,
+                                                nxt.file_object,
+                                            );
+                                            if !state_clone.inflight_prefetch_blocks.insert(nxt_bid) {
+                                                break;
+                                            }
+                                            run_bids.push(nxt_bid);
+                                            expected_off += block_size as u64;
+                                            j += 1;
+                                        }
+                                        let job = crate::prefetch::PrefetchJob {
+                                            block_id: first_bid,
+                                            volume_id: first.volume_id,
+                                            offset: first.offset,
+                                            file_object: first.file_object,
+                                            count: run_bids.len() as u32,
+                                            stride_bytes: block_size as i64,
+                                            io_class: io_class_early,
+                                            admit_to_l2: false,
+                                            source: crate::prefetch::PrefetchSource::TraceReplay,
+                                            enqueued_ms: now_read_ms,
+                                        };
+                                        if state_clone.prefetch_sender.try_send(job).is_ok() {
+                                            for &bid in &run_bids {
+                                                state_clone.prefetch_telemetry.record_enqueued(
+                                                    bid,
+                                                    crate::prefetch::PrefetchSource::TraceReplay,
+                                                    now_read_ms,
+                                                );
+                                            }
+                                        } else {
+                                            for &bid in &run_bids {
+                                                state_clone.inflight_prefetch_blocks.remove(&bid);
+                                            }
+                                        }
+                                        idx = j;
+                                    }
+                                }
+                            }
                         }
 
                         {
@@ -4479,7 +5115,32 @@ impl ServiceOrchestrator {
                                 state_clone
                                     .last_foreground_miss_ms
                                     .store(monotonic_ms(), std::sync::atomic::Ordering::Relaxed);
-                                pt.record_hdd_read(desc.pre_op_tick, desc.post_op_tick);
+                                if !pt.is_driver_telemetry_active() {
+                                    let chunk_bytes = (desc.length as u64).max(4_096);
+                                    match pending_miss_irp {
+                                        Some((ref mut bytes, pre, post))
+                                            if pre == desc.pre_op_tick
+                                                && post == desc.post_op_tick =>
+                                        {
+                                            *bytes = bytes.saturating_add(chunk_bytes);
+                                        }
+                                        Some((bytes, pre, post)) => {
+                                            pt.record_hdd_read_irp(bytes, pre, post);
+                                            pending_miss_irp = Some((
+                                                chunk_bytes,
+                                                desc.pre_op_tick,
+                                                desc.post_op_tick,
+                                            ));
+                                        }
+                                        None => {
+                                            pending_miss_irp = Some((
+                                                chunk_bytes,
+                                                desc.pre_op_tick,
+                                                desc.post_op_tick,
+                                            ));
+                                        }
+                                    }
+                                }
                             }
                             if !is_write_flag && desc.file_object != 0 {
                                 let hk = (desc.volume_id, desc.file_object);
@@ -4592,7 +5253,7 @@ impl ServiceOrchestrator {
                         }
 
                         if markov_eligible && pf_enabled_now {
-                            let mut preds_buf = [0u64; 3];
+                            let mut preds_buf = [0u64; 4];
                             let preds_len = state_clone.predictor.predict_chain_into(block_id, &mut preds_buf);
                             if preds_len == 0 {
                                 state_clone
@@ -4603,9 +5264,9 @@ impl ServiceOrchestrator {
                                     if predicted_id == block_id {
                                         continue;
                                     }
-                                    // Skip predictions already resident in L1 RAM
+                                    // Skip predictions already resident in L1 RAM (side-effect-free peek)
                                     if arc_cache
-                                        .get(&predicted_id)
+                                        .peek(&predicted_id)
                                         .map(|c| matches!(c.slot, SlotLocation::Pool(_)))
                                         .unwrap_or(false)
                                     {
@@ -4619,6 +5280,11 @@ impl ServiceOrchestrator {
                                         state_clone
                                             .prefetch_telemetry
                                             .record_markov_hdd_busy_skipped();
+                                        continue;
+                                    }
+                                    if state_clone.inflight_prefetch_blocks.len() >= 8192
+                                        || !state_clone.inflight_prefetch_blocks.insert(predicted_id)
+                                    {
                                         continue;
                                     }
                                     if let Some(metadata) =
@@ -4649,8 +5315,13 @@ impl ServiceOrchestrator {
                                                 crate::prefetch::PrefetchSource::Markov,
                                                 now_ms_pf,
                                             );
+                                        } else {
+                                            state_clone
+                                                .inflight_prefetch_blocks
+                                                .remove(&predicted_id);
                                         }
                                     } else {
+                                        state_clone.inflight_prefetch_blocks.remove(&predicted_id);
                                         state_clone
                                             .prefetch_telemetry
                                             .record_markov_no_metadata();
@@ -4677,7 +5348,7 @@ impl ServiceOrchestrator {
                                 let off = next_off + k * block_size as u64;
                                 let bid = make_block_id(desc.volume_id, off, desc.file_object);
                                 let in_l1 = arc_cache
-                                    .get(&bid)
+                                    .peek(&bid)
                                     .map(|c| matches!(c.slot, SlotLocation::Pool(_)))
                                     .unwrap_or(false);
                                 if !in_l1 && state_clone.l2_index_map.contains_key(&bid) {
@@ -4756,14 +5427,7 @@ impl ServiceOrchestrator {
                                     } else {
                                         req.stride_bytes
                                     };
-                                    let start_idx = if stride == block_size as i64
-                                        && offsets.len() >= 3
-                                        && !state_clone.l2_index_map.contains_key(&make_block_id(
-                                            desc.volume_id,
-                                            offsets[0],
-                                            desc.file_object,
-                                        ))
-                                    {
+                                    let start_idx = if stride == block_size as i64 && offsets.len() >= 3 {
                                         1
                                     } else {
                                         0
@@ -4786,48 +5450,86 @@ impl ServiceOrchestrator {
                                             .last_foreground_miss_ms
                                             .load(std::sync::atomic::Ordering::Relaxed);
                                         let hdd_idle = last_miss == 0
-                                            || now_ms_pf.saturating_sub(last_miss) >= 25;
-                                        if !any_in_l2
-                                            && (stride != block_size as i64 || !hdd_idle)
-                                        {
-                                            continue;
-                                        }
-                                        let first_off = chunk[0];
-                                        let job = crate::prefetch::PrefetchJob {
-                                            block_id: make_block_id(
-                                                desc.volume_id,
-                                                first_off,
-                                                desc.file_object,
-                                            ),
-                                            volume_id: desc.volume_id,
-                                            offset: first_off,
-                                            file_object: desc.file_object,
-                                            count: chunk.len() as u32,
-                                            stride_bytes: stride,
-                                            io_class: io_class_early,
-                                            admit_to_l2: is_game,
-                                            source: crate::prefetch::PrefetchSource::Leap,
-                                            enqueued_ms: now_ms_pf,
-                                        };
-                                        let dropped =
-                                            state_clone.prefetch_sender.try_send(job).is_err();
-                                        state_clone.prefetch_telemetry.record_enqueued_job(
-                                            crate::prefetch::PrefetchSource::Leap,
-                                            chunk.len() as u64,
-                                            dropped,
-                                        );
-                                        if !dropped {
+                                            || now_ms_pf.saturating_sub(last_miss) >= 100;
+                                        let should_enqueue = any_in_l2
+                                            || (is_game
+                                                && stride == block_size as i64
+                                                && hdd_idle);
+                                        if should_enqueue {
+                                            let mut inserted_bids = Vec::with_capacity(chunk.len());
+                                            let mut any_missing_l1 = false;
                                             for &off in chunk {
                                                 let bid = make_block_id(
                                                     desc.volume_id,
                                                     off,
                                                     desc.file_object,
                                                 );
-                                                state_clone.prefetch_telemetry.record_enqueued(
-                                                    bid,
+                                                let in_l1 = arc_cache
+                                                    .peek(&bid)
+                                                    .map(|c| matches!(c.slot, SlotLocation::Pool(_)))
+                                                    .unwrap_or(false);
+                                                if !in_l1 {
+                                                    any_missing_l1 = true;
+                                                    if state_clone.inflight_prefetch_blocks.len()
+                                                        < 8192
+                                                        && state_clone
+                                                            .inflight_prefetch_blocks
+                                                            .insert(bid)
+                                                    {
+                                                        inserted_bids.push(bid);
+                                                    }
+                                                }
+                                            }
+                                            if any_missing_l1 && !inserted_bids.is_empty() {
+                                                let first_off = chunk[0];
+                                                let job = crate::prefetch::PrefetchJob {
+                                                    block_id: make_block_id(
+                                                        desc.volume_id,
+                                                        first_off,
+                                                        desc.file_object,
+                                                    ),
+                                                    volume_id: desc.volume_id,
+                                                    offset: first_off,
+                                                    file_object: desc.file_object,
+                                                    count: chunk.len() as u32,
+                                                    stride_bytes: stride,
+                                                    io_class: io_class_early,
+                                                    admit_to_l2: is_game,
+                                                    source: crate::prefetch::PrefetchSource::Leap,
+                                                    enqueued_ms: now_ms_pf,
+                                                };
+                                                let dropped = state_clone
+                                                    .prefetch_sender
+                                                    .try_send(job)
+                                                    .is_err();
+                                                state_clone.prefetch_telemetry.record_enqueued_job(
                                                     crate::prefetch::PrefetchSource::Leap,
-                                                    now_ms_pf,
+                                                    chunk.len() as u64,
+                                                    dropped,
                                                 );
+                                                if !dropped {
+                                                    for &bid in &inserted_bids {
+                                                        state_clone
+                                                            .prefetch_telemetry
+                                                            .record_enqueued(
+                                                                bid,
+                                                                crate::prefetch::PrefetchSource::Leap,
+                                                                now_ms_pf,
+                                                            );
+                                                    }
+                                                } else {
+                                                    for &bid in &inserted_bids {
+                                                        state_clone
+                                                            .inflight_prefetch_blocks
+                                                            .remove(&bid);
+                                                    }
+                                                }
+                                            } else {
+                                                for &bid in &inserted_bids {
+                                                    state_clone
+                                                        .inflight_prefetch_blocks
+                                                        .remove(&bid);
+                                                }
                                             }
                                         }
                                     }
@@ -4896,6 +5598,14 @@ impl ServiceOrchestrator {
                             continue;
                         }
                         if is_write {
+                            subblock_assembler.remove_block(block_id);
+                            state_clone.volume_stats.record_io(
+                                desc.volume_id,
+                                true,
+                                false,
+                                false,
+                                io_class_early,
+                            );
                             state_clone.mark_file_written(
                                 desc.volume_id,
                                 desc.file_object,
@@ -5008,6 +5718,13 @@ impl ServiceOrchestrator {
 
                         if is_sub_block {
                             if (desc.flags & 0x1 == 0) && (desc.flags & 0x2 == 0) {
+                                state_clone.volume_stats.record_io(
+                                    desc.volume_id,
+                                    false,
+                                    false,
+                                    is_sequential,
+                                    io_class_early,
+                                );
                                 if desc.offset == aligned_offset {
                                     // Aligned small file or EOF tail: cache directly into L1 RAM immediately.
                                     let _ = state_clone.shared_ring.read().insert_l1_cache(
@@ -5083,7 +5800,8 @@ impl ServiceOrchestrator {
                                                 .volume_intensity_profile(desc.volume_id);
                                             let cache_seq =
                                                 state_clone.config.read().cache.l2.cache_sequential;
-                                            let (should_admit, initial_score) = decide_l2_admission(
+                                            let l2_util_pct = current_l2_util_pct(&state_clone);
+                                            let (should_admit, initial_score) = decide_l2_admission_with_util(
                                                 io_class_early,
                                                 false,
                                                 cache_seq,
@@ -5092,6 +5810,7 @@ impl ServiceOrchestrator {
                                                 block_id,
                                                 vol_prof.l2_score_delta,
                                                 vol_prof.suppress_seq_normal,
+                                                l2_util_pct,
                                             );
                                             if should_admit {
                                                 let chunk_idx = desc.offset / block_size as u64;
@@ -5147,26 +5866,244 @@ impl ServiceOrchestrator {
                                                 desc.file_object as usize,
                                             );
                                     }
-                                    if subblock_repeat_seen.len() >= 16_384 {
-                                        subblock_repeat_seen.clear();
+                                    let mut assembled_full = false;
+                                    if !data.is_empty()
+                                        && !recently_written
+                                        && io_class_early
+                                            != nova_cache_driver_comm::shared_mem::IoClass::BypassL2
+                                        && desc.offset >= aligned_offset
+                                    {
+                                        let rel_off = (desc.offset - aligned_offset) as usize;
+                                        let (exp_bg, exp_fg) = state_clone.snapshot_gen(
+                                            block_id,
+                                            desc.volume_id,
+                                            desc.file_object,
+                                        );
+                                        if let Some(full_buf) = subblock_assembler.insert_slice(
+                                            block_id,
+                                            desc.volume_id,
+                                            desc.file_object,
+                                            aligned_offset,
+                                            rel_off,
+                                            &data,
+                                            exp_bg,
+                                            exp_fg,
+                                        ) {
+                                            let _cg = state_clone.coherency_lock(block_id);
+                                            if state_clone.snapshot_gen(
+                                                block_id,
+                                                desc.volume_id,
+                                                desc.file_object,
+                                            ) == (exp_bg, exp_fg)
+                                            {
+                                                assembled_full = true;
+                                                let (shared_slot_opt, _) = state_clone
+                                                    .shared_ring
+                                                    .read()
+                                                    .insert_l1_cache_returning_slot(
+                                                        desc.volume_id,
+                                                        aligned_offset,
+                                                        &full_buf,
+                                                        desc.file_object as usize,
+                                                    );
+                                                let mut l2_slot_opt = None;
+                                                if l2_pool.read().is_healthy()
+                                                    && !state_clone
+                                                        .pending_l2_writes
+                                                        .contains(&block_id)
+                                                {
+                                                    let existing_len = state_clone
+                                                        .l2_index_map
+                                                        .get(&block_id)
+                                                        .map(|e| e.slot.effective_len(block_size));
+                                                    let needs_l2 = match existing_len {
+                                                        Some(elen) if elen >= block_size => false,
+                                                        Some(_) => {
+                                                            if let Some(old_entry) = state_clone
+                                                                .remove_l2_resident(block_id)
+                                                            {
+                                                                // Golden invariant: invalidate kernel L2 dir + priority + WAL BEFORE freeing slot.
+                                                                state_clone
+                                                                    .shared_ring
+                                                                    .read()
+                                                                    .insert_l2_cache_entry(
+                                                                        old_entry.volume_id,
+                                                                        old_entry.offset,
+                                                                        old_entry.file_object
+                                                                            as usize,
+                                                                        old_entry.slot.backend
+                                                                            as u8,
+                                                                        old_entry.slot.slot,
+                                                                        0,
+                                                                        false,
+                                                                    );
+                                                                state_clone
+                                                                    .l2_priority
+                                                                    .clear_slot_on(
+                                                                        old_entry.slot.backend,
+                                                                        old_entry.slot.slot,
+                                                                    );
+                                                                state_clone
+                                                                    .l2_comp_len_map
+                                                                    .remove(&block_id);
+                                                                if let Some(wal) = state_clone
+                                                                    .l2_meta_wals
+                                                                    .get(
+                                                                        &(old_entry.slot.backend
+                                                                            as u8),
+                                                                    )
+                                                                    .map(|v| v.value().clone())
+                                                                {
+                                                                    let _ = wal.append_delete(
+                                                                        old_entry.slot.slot,
+                                                                        block_id,
+                                                                    );
+                                                                }
+                                                                l2_pool.read().free(&old_entry.slot);
+                                                                stats
+                                                                    .l2_block_count
+                                                                    .fetch_update(
+                                                                        std::sync::atomic::Ordering::Relaxed,
+                                                                        std::sync::atomic::Ordering::Relaxed,
+                                                                        |v| Some(v.saturating_sub(1)),
+                                                                    )
+                                                                    .ok();
+                                                            }
+                                                            true
+                                                        }
+                                                        None => true,
+                                                    };
+                                                    if needs_l2 {
+                                                        let vol_prof = state_clone
+                                                            .volume_stats
+                                                            .volume_intensity_profile(
+                                                                desc.volume_id,
+                                                            );
+                                                        let cache_seq = state_clone
+                                                            .config
+                                                            .read()
+                                                            .cache
+                                                            .l2
+                                                            .cache_sequential;
+                                                        let l2_util_pct =
+                                                            current_l2_util_pct(&state_clone);
+                                                        let (should_admit, initial_score) =
+                                                            decide_l2_admission_with_util(
+                                                                io_class_early,
+                                                                false,
+                                                                cache_seq,
+                                                                false,
+                                                                &tinylfu_clone,
+                                                                block_id,
+                                                                vol_prof.l2_score_delta,
+                                                                vol_prof.suppress_seq_normal,
+                                                                l2_util_pct,
+                                                            );
+                                                        if should_admit {
+                                                            let chunk_idx =
+                                                                aligned_offset / block_size as u64;
+                                                            if let Some(slot) = l2_pool
+                                                                .read()
+                                                                .allocate_placed(
+                                                                    desc.file_object,
+                                                                    chunk_idx,
+                                                                    PlacementClass::LatencyCritical,
+                                                                )
+                                                            {
+                                                                let arc_buf =
+                                                                    Arc::new(full_buf.clone());
+                                                                state_clone
+                                                                    .inflight_l2_blocks
+                                                                    .insert(
+                                                                        block_id,
+                                                                        arc_buf.clone(),
+                                                                    );
+                                                                state_clone
+                                                                    .pending_l2_writes
+                                                                    .insert(block_id);
+                                                                let _ =
+                                                                    state_clone.l2_writer_tx.send(
+                                                                        crate::l2_writer::L2WriteJob {
+                                                                            block_id,
+                                                                            volume_id: desc
+                                                                                .volume_id,
+                                                                            offset: aligned_offset,
+                                                                            file_object: desc
+                                                                                .file_object
+                                                                                as usize,
+                                                                            slot: slot.clone(),
+                                                                            data: arc_buf,
+                                                                            is_sequential: false,
+                                                                            initial_score,
+                                                                            retried: false,
+                                                                            expected_block_gen:
+                                                                                exp_bg,
+                                                                            expected_file_gen:
+                                                                                exp_fg,
+                                                                        },
+                                                                    );
+                                                                l2_slot_opt = Some(slot);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(shared_slot) = shared_slot_opt {
+                                                    let _ = insert_into_l1_cache(
+                                                        &state_clone,
+                                                        &arc_cache,
+                                                        block_id,
+                                                        shared_slot,
+                                                        full_buf.len(),
+                                                        l2_slot_opt,
+                                                        false,
+                                                    );
+                                                }
+                                            }
+                                        }
                                     }
-                                    let is_repeat_normal = io_class_early
+                                    let is_repeat_normal = if io_class_early
                                         == nova_cache_driver_comm::shared_mem::IoClass::Normal
                                         && !recently_written
-                                        && !subblock_repeat_seen.insert(block_id);
-                                    if (matches!(
-                                        io_class_early,
-                                        nova_cache_driver_comm::shared_mem::IoClass::GameAndShader
-                                            | nova_cache_driver_comm::shared_mem::IoClass::SmallRandomMeta
-                                    ) || (io_class_early
-                                        == nova_cache_driver_comm::shared_mem::IoClass::SystemCode
-                                        && (!is_sequential
-                                            || tinylfu_clone.seen_in_doorkeeper(block_id)))
-                                        || is_repeat_normal)
+                                    {
+                                        if subblock_repeat_seen.insert(block_id) {
+                                            subblock_repeat_order.push_back(block_id);
+                                            while subblock_repeat_seen.len() > 16_384 {
+                                                if let Some(old_id) =
+                                                    subblock_repeat_order.pop_front()
+                                                {
+                                                    subblock_repeat_seen.remove(&old_id);
+                                                } else {
+                                                    break;
+                                                }
+                                            }
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if !assembled_full
+                                        && (matches!(
+                                            io_class_early,
+                                            nova_cache_driver_comm::shared_mem::IoClass::GameAndShader
+                                                | nova_cache_driver_comm::shared_mem::IoClass::SmallRandomMeta
+                                        ) || (io_class_early
+                                            == nova_cache_driver_comm::shared_mem::IoClass::SystemCode
+                                            && (!is_sequential
+                                                || tinylfu_clone.seen_in_doorkeeper(block_id)))
+                                            || is_repeat_normal)
                                         && !state_clone
                                             .l2_index_map
                                             .get(&block_id)
                                             .map(|e| e.slot.effective_len(block_size) == block_size)
+                                            .unwrap_or(false)
+                                        && !arc_cache
+                                            .peek(&block_id)
+                                            .map(|c| {
+                                                matches!(c.slot, SlotLocation::Pool(_))
+                                                    && c.size >= block_size
+                                            })
                                             .unwrap_or(false)
                                         && !crate::prefetch::is_file_unopenable(
                                             &state_clone,
@@ -5190,7 +6127,7 @@ impl ServiceOrchestrator {
                                             source: crate::prefetch::PrefetchSource::SubblockFill,
                                             enqueued_ms: monotonic_ms(),
                                         };
-                                        let dropped = state_clone.prefetch_sender.try_send(job).is_err();
+                                        let dropped = state_clone.subblock_sender.try_send(job).is_err();
                                         state_clone.prefetch_telemetry.record_enqueued_job(
                                             crate::prefetch::PrefetchSource::SubblockFill,
                                             1,
@@ -5332,7 +6269,7 @@ impl ServiceOrchestrator {
                                 .l2_index_map
                                 .get(&block_id)
                                 .map(|e| e.slot.clone());
-                            let cached_in_l1 = arc_cache.get(&block_id);
+                            let cached_in_l1 = arc_cache.peek(&block_id);
                             if let Some(ref cached_block) = cached_in_l1 {
                                 epoch_cache_hits += 1;
                                 let l2_opt = l2_from_index
@@ -5410,13 +6347,15 @@ impl ServiceOrchestrator {
                                 >= 3;
                             let io_class = nova_cache_driver_comm::shared_mem::IoClass::from_flags(desc.flags);
                             let vol_profile = state_clone.volume_stats.volume_intensity_profile(desc.volume_id);
-                            state_clone.volume_stats.record_io(
-                                desc.volume_id,
-                                is_write,
-                                cached_in_l1.is_some(),
-                                is_sequential,
-                                io_class,
-                            );
+                            if !is_write {
+                                state_clone.volume_stats.record_io(
+                                    desc.volume_id,
+                                    false,
+                                    cached_in_l1.is_some(),
+                                    is_sequential,
+                                    io_class,
+                                );
+                            }
 
                             if is_write_back {
                                 // Mixed-mode safety: dirty write-back blocks may ONLY live on
@@ -5622,7 +6561,18 @@ impl ServiceOrchestrator {
                                 // For reads or write-through: class-aware admission + Reject-First for Normal
                                 let cache_sequential =
                                     state_clone.config.read().cache.l2.cache_sequential;
-                                let (should_admit_l2, initial_score) = decide_l2_admission(
+                                let miss_us = state_clone
+                                    .perf_tracker
+                                    .get_snapshot()
+                                    .hdd_read_latency_us
+                                    .max(100.0) as u64;
+                                state_clone.learned_policy.record_admission(
+                                    io_class as u8,
+                                    is_sequential,
+                                    miss_us,
+                                );
+                                let l2_util_pct = current_l2_util_pct(&state_clone);
+                                let (should_admit_l2, base_initial_score) = decide_l2_admission_with_util(
                                     io_class,
                                     is_sequential,
                                     cache_sequential,
@@ -5631,8 +6581,15 @@ impl ServiceOrchestrator {
                                     block_id,
                                     vol_profile.l2_score_delta,
                                     vol_profile.suppress_seq_normal,
+                                    l2_util_pct,
+                                );
+                                let initial_score = base_initial_score.saturating_add(
+                                    state_clone
+                                        .learned_policy
+                                        .l2_group_bonus(io_class as u8, is_sequential),
                                 );
                                 if should_admit_l2
+                                    && l2_persistent.is_none()
                                     && l2_pool.read().is_healthy()
                                     && !state_clone.pending_l2_writes.contains(&block_id)
                                 {
@@ -5651,7 +6608,20 @@ impl ServiceOrchestrator {
                                             } else if vol_profile.l2_score_delta > 0 {
                                                 PlacementClass::ParallelStripe
                                             } else {
-                                                PlacementClass::ColdOverflow
+                                                let pool_r = l2_pool.read();
+                                                let mut hot_used = 0usize;
+                                                let mut hot_total = 0usize;
+                                                for &hid in &pool_r.placement_plan().hot_order {
+                                                    if let Some((f, t)) = pool_r.backend_slot_counts(hid) {
+                                                        hot_used += t.saturating_sub(f);
+                                                        hot_total += t;
+                                                    }
+                                                }
+                                                if hot_total > 0 && (hot_used * 100) / hot_total < 75 {
+                                                    PlacementClass::ParallelStripe
+                                                } else {
+                                                    PlacementClass::ColdOverflow
+                                                }
                                             }
                                         }
                                         nova_cache_driver_comm::shared_mem::IoClass::BypassL2 => {
@@ -5761,7 +6731,12 @@ impl ServiceOrchestrator {
 
                             // Track L1 metadata backed directly by shared memory (zero duplicate RAM).
                             if let Some(shared_slot) = assigned_shared_slot {
-                                let _ = insert_into_l1_cache(
+                                let cost_hint = state_clone.learned_policy.l1_cost_hint(
+                                    io_class as u8,
+                                    is_sequential,
+                                    l2_persistent.is_some(),
+                                );
+                                let _ = insert_into_l1_cache_with_hint(
                                     &state_clone,
                                     &arc_cache,
                                     block_id,
@@ -5769,6 +6744,7 @@ impl ServiceOrchestrator {
                                     data.len(),
                                     l2_persistent,
                                     is_hot,
+                                    cost_hint,
                                 );
                             }
                         }
@@ -5830,24 +6806,19 @@ impl ServiceOrchestrator {
                         }
                     }
 
+                    if let Some((bytes, pre, post)) = pending_miss_irp.take() {
+                        state_clone
+                            .perf_tracker
+                            .record_hdd_read_irp(bytes, pre, post);
+                    }
+
                     // Advance ring tail ONLY after every item in this batch has been fully
                     // applied/invalidated so kernel write-bucket fences stay closed until now.
                     ring.commit_tail(new_tail);
                     } // end peek_batch loop
 
-                    // Sync driver-side counters and perf frequency
-                    {
-                        let l2_lat_us = state_clone.weighted_hot_l2_latency_us();
-                        let ring_ref = state_clone.shared_ring.read();
-                        let freq = ring_ref.get_perf_counter_freq();
-                        let (hits, reads, writes) = ring_ref.get_driver_counters();
-                        drop(ring_ref);
-                        if freq > 0 {
-                            state_clone.perf_tracker.set_perf_counter_freq(freq);
-                        }
-                        state_clone.perf_tracker.set_l2_read_latency_us(l2_lat_us);
-                        state_clone.perf_tracker.update_driver_counters(hits, reads, writes);
-                    }
+                    // Sync driver-side counters, telemetry tail, and perf frequency
+                    state_clone.sync_perf_tracker();
 
                     if batch_count > 0 && pop_count % 50 == 0 {
                         tracing::debug!(
@@ -5991,6 +6962,7 @@ impl ServiceOrchestrator {
                             100.0
                         };
                         tinylfu_clone.adjust_threshold_with_utilization(hit_rate, l2_util_pct);
+                        state_clone.perf_tracker.decay_hdd_latency_ewma();
                         let small_ratio_opt = arc_cache.hill_climb_step(hit_rate);
 
                         // Log TinyLFU + Hill Climbing admission stats
@@ -6071,6 +7043,7 @@ impl ServiceOrchestrator {
                     set_thread_background_priority();
                     let mut last_rebalance = std::time::Instant::now();
                     let mut last_plan_refresh = std::time::Instant::now();
+                    let mut last_balloon_poll = std::time::Instant::now();
                     while h_running.load(std::sync::atomic::Ordering::Relaxed) {
                         std::thread::sleep(std::time::Duration::from_secs(1));
                         if !h_running.load(std::sync::atomic::Ordering::Relaxed) {
@@ -6113,8 +7086,19 @@ impl ServiceOrchestrator {
                             }
                         }
 
-                        // 1b. Tick prefetch telemetry burst detector (1s cadence)
-                        h_state.prefetch_telemetry.tick_1s(monotonic_ms());
+                        // 1b. Tick prefetch telemetry & launch-burst replay detector (1s cadence)
+                        let tick_now_ms = monotonic_ms();
+                        h_state.prefetch_telemetry.tick_1s(tick_now_ms);
+                        h_state.launch_replay.tick_1s(tick_now_ms);
+
+                        // 1c. Dynamic L1 memory balloon check (5s cadence)
+                        if last_balloon_poll.elapsed() >= std::time::Duration::from_secs(5) {
+                            if let Some((new_cap, level)) = h_state.memory_balloon.poll(tick_now_ms)
+                            {
+                                h_state.apply_l1_balloon_target(new_cap, level, tick_now_ms);
+                            }
+                            last_balloon_poll = std::time::Instant::now();
+                        }
 
                         // 2. Dynamic live-latency placement plan refresh & periodic telemetry flush every 30s
                         if last_plan_refresh.elapsed() >= std::time::Duration::from_secs(30) {
@@ -6217,6 +7201,10 @@ impl ServiceOrchestrator {
 
             l2_rebalancer_thread: Some(l2_rebalancer_handle),
 
+            hdd_defrag_tx: Some(defrag_tx),
+
+            hdd_defrag_thread: Some(hdd_defrag_handle),
+
             l2_health_thread: l2_health_handle,
 
             checkpoint_thread: checkpoint_handle,
@@ -6261,6 +7249,11 @@ impl ServiceOrchestrator {
 
         drop(self.l2_rebalancer_tx.take());
         if let Some(handle) = self.l2_rebalancer_thread.take() {
+            let _ = handle.join();
+        }
+
+        drop(self.hdd_defrag_tx.take());
+        if let Some(handle) = self.hdd_defrag_thread.take() {
             let _ = handle.join();
         }
 
@@ -6449,6 +7442,44 @@ impl ServiceOrchestrator {
     }
 }
 
+/// Records a written file that currently has cached blocks into `written_files_session`.
+/// Prunes stale entries with no live `file_blocks` before checking the per-volume cap so
+/// evicted/invalidated temp files cannot pile up and one busy volume can never poison another.
+/// Returns `true` if `checkpoint_dirty_epoch` should be incremented.
+pub(crate) fn record_written_cached_file(
+    written_files_session: &dashmap::DashSet<(u32, u64)>,
+    written_files_overflowed: &[std::sync::atomic::AtomicBool; 26],
+    file_blocks: &dashmap::DashMap<(u32, u64), parking_lot::Mutex<std::collections::HashSet<u64>>>,
+    volume_id: u32,
+    file_object: u64,
+    cap_per_volume: usize,
+) -> bool {
+    if !file_blocks.contains_key(&(volume_id, file_object)) {
+        return false;
+    }
+    if written_files_session.contains(&(volume_id, file_object)) {
+        return false;
+    }
+    if written_files_session.len() < cap_per_volume {
+        return written_files_session.insert((volume_id, file_object));
+    }
+    // Slow path: prune evicted/invalidated entries first, then enforce cap per volume only.
+    written_files_session.retain(|&(v, f)| file_blocks.contains_key(&(v, f)));
+    let vol_count = written_files_session
+        .iter()
+        .filter(|e| e.key().0 == volume_id)
+        .count();
+    if vol_count < cap_per_volume {
+        written_files_session.insert((volume_id, file_object))
+    } else if (volume_id as usize) < 26 {
+        written_files_overflowed[volume_id as usize]
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod stage1_tests {
     use super::*;
@@ -6480,6 +7511,64 @@ mod stage1_tests {
 
         // Normal ETW hot admits immediately
         assert_eq!(decide_l2_admission(IoClass::Normal, false, false, true, &filter, 7, 0, false), (true, 10));
+    }
+
+    #[test]
+    fn test_adaptive_normal_admission_at_low_l2_utilization() {
+        let filter = TinyLFU::new(1024);
+        // Non-sequential Normal admits on 1st sight with low score 6 when L2 < 50% full
+        assert_eq!(
+            decide_l2_admission_with_util(IoClass::Normal, false, false, false, &filter, 801, 0, false, 10.0),
+            (true, 6)
+        );
+        // Sequential Normal still rejects on 1st sight even when L2 < 50% full
+        assert_eq!(
+            decide_l2_admission_with_util(IoClass::Normal, true, true, false, &filter, 802, 0, false, 10.0),
+            (false, 0)
+        );
+        // Above 50% utilization, non-sequential Normal stays Reject-First
+        assert_eq!(
+            decide_l2_admission_with_util(IoClass::Normal, false, false, false, &filter, 803, 0, false, 60.0),
+            (false, 0)
+        );
+    }
+
+    #[test]
+    fn test_subblock_assembler_coalescing_and_invalidation() {
+        let bs = 65_536usize;
+        let mut asm = SubblockAssembler::new(bs);
+        let q0 = vec![0x11u8; 16_384];
+        let q1 = vec![0x22u8; 16_384];
+        let q2 = vec![0x33u8; 16_384];
+        let q3 = vec![0x44u8; 16_384];
+
+        // Sequential 4x16KB reads assemble exact full 64KB block
+        assert!(asm.insert_slice(10, 3, 100, 0, 0, &q0, 1, 1).is_none());
+        assert!(asm.insert_slice(10, 3, 100, 0, 16_384, &q1, 1, 1).is_none());
+        assert!(asm.insert_slice(10, 3, 100, 0, 32_768, &q2, 1, 1).is_none());
+        let full = asm.insert_slice(10, 3, 100, 0, 49_152, &q3, 1, 1).expect("expected full block");
+        assert_eq!(full.len(), bs);
+        assert!(full[..16_384].iter().all(|&b| b == 0x11));
+        assert!(full[16_384..32_768].iter().all(|&b| b == 0x22));
+        assert!(full[32_768..49_152].iter().all(|&b| b == 0x33));
+        assert!(full[49_152..].iter().all(|&b| b == 0x44));
+
+        // Out-of-order + overlapping slices only emit once [0, 65536) is covered
+        let half_end = vec![0xAAu8; 40_000];
+        let half_start = vec![0xBBu8; 30_000];
+        assert!(asm.insert_slice(11, 3, 101, 0, 25_536, &half_end, 1, 1).is_none());
+        let full2 = asm.insert_slice(11, 3, 101, 0, 0, &half_start, 1, 1).expect("expected overlap merge");
+        assert!(full2[..30_000].iter().all(|&b| b == 0xBB));
+        assert!(full2[30_000..].iter().all(|&b| b == 0xAA));
+
+        // Generation mismatch & remove_block/remove_file discard stale slices
+        assert!(asm.insert_slice(12, 3, 102, 0, 0, &vec![0x01u8; 32_768], 1, 1).is_none());
+        // Generation bumped to 2 -> resets prior [0, 32768)
+        assert!(asm.insert_slice(12, 3, 102, 0, 32_768, &vec![0x02u8; 32_768], 2, 1).is_none());
+        asm.remove_block(12);
+        assert!(asm.insert_slice(12, 3, 102, 0, 0, &vec![0x03u8; 32_768], 2, 1).is_none());
+        asm.remove_file(3, 102);
+        assert!(asm.insert_slice(12, 3, 102, 0, 32_768, &vec![0x04u8; 32_768], 2, 1).is_none());
     }
 
     #[test]
@@ -6551,6 +7640,26 @@ mod stage1_tests {
         );
         assert!(admitted);
         assert!(score > 30);
+    }
+
+    #[test]
+    fn test_bypass_writes_do_not_brand_random_volume_as_media() {
+        let tracker = VolumeStatsTracker::new();
+        for _ in 0..100 {
+            tracker.record_io(3, false, false, false, IoClass::Normal);
+        }
+        // Simulate decayed recent window with only a few BypassL2 writes afterward
+        for _ in 0..12 {
+            let r = tracker.recent_reads[3].load(std::sync::atomic::Ordering::Relaxed);
+            tracker.recent_reads[3].store(r / 2, std::sync::atomic::Ordering::Relaxed);
+        }
+        for _ in 0..5 {
+            tracker.record_io(3, true, false, false, IoClass::BypassL2);
+        }
+        let prof = tracker.volume_intensity_profile(3);
+        assert_eq!(prof.writes, 5);
+        assert_eq!(prof.reads, 100);
+        assert_ne!(prof.profile_label, "Media / Sequential");
     }
 
     #[test]
@@ -6783,6 +7892,7 @@ mod stage1_tests {
             known_backends: vec![],
             written_files: vec![(3, 0x0003_0000_0025_84BE)],
             paused_volume_usn: vec![],
+            written_files_overflow_vols: vec![],
         };
         let mut usn_modified: std::collections::HashSet<(u32, u64)> =
             std::collections::HashSet::new();
@@ -6793,6 +7903,82 @@ mod stage1_tests {
         assert!(cp.clean_shutdown);
         assert!(usn_modified.contains(&(3, 0x0003_0000_0025_84BE)));
         assert!(usn_modified.contains(&(3, 0x0000_0000_0025_84BE)));
+    }
+
+    #[test]
+    fn test_written_files_prunes_evicted_and_isolates_volume_overflow() {
+        use std::sync::atomic::Ordering;
+
+        let written_files = dashmap::DashSet::new();
+        let overflowed: [std::sync::atomic::AtomicBool; 26] =
+            std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false));
+        let file_blocks = dashmap::DashMap::new();
+        let cap = 4usize;
+
+        // 1. Fill vol 3 (D:) with 4 cached written files.
+        for fid in 1..=4u64 {
+            file_blocks.insert((3, fid), parking_lot::Mutex::new([fid].into_iter().collect()));
+            assert!(record_written_cached_file(
+                &written_files,
+                &overflowed,
+                &file_blocks,
+                3,
+                fid,
+                cap
+            ));
+        }
+        assert!(!overflowed[3].load(Ordering::Relaxed));
+
+        // Simulate eviction / whole-file INVALIDATE of 3 files, then write a 5th live cached file.
+        for fid in 1..=3u64 {
+            file_blocks.remove(&(3, fid));
+        }
+        file_blocks.insert((3, 5), parking_lot::Mutex::new([5u64].into_iter().collect()));
+        assert!(record_written_cached_file(
+            &written_files,
+            &overflowed,
+            &file_blocks,
+            3,
+            5,
+            cap
+        ));
+        assert!(!overflowed[3].load(Ordering::Relaxed));
+        assert_eq!(written_files.len(), 2); // only fids 4 and 5 remain
+
+        // 2. Now fill vol 3 (D:) with 4 LIVE cached written files and overflow vol 3 ONLY.
+        for fid in 6..=7u64 {
+            file_blocks.insert((3, fid), parking_lot::Mutex::new([fid].into_iter().collect()));
+            assert!(record_written_cached_file(
+                &written_files,
+                &overflowed,
+                &file_blocks,
+                3,
+                fid,
+                cap
+            ));
+        }
+        file_blocks.insert((3, 8), parking_lot::Mutex::new([8u64].into_iter().collect()));
+        assert!(record_written_cached_file(
+            &written_files,
+            &overflowed,
+            &file_blocks,
+            3,
+            8,
+            cap
+        ));
+        assert!(overflowed[3].load(Ordering::Relaxed));
+
+        // Volume 4 (E:) must stay completely unpoisoned!
+        file_blocks.insert((4, 100), parking_lot::Mutex::new([100u64].into_iter().collect()));
+        assert!(record_written_cached_file(
+            &written_files,
+            &overflowed,
+            &file_blocks,
+            4,
+            100,
+            cap
+        ));
+        assert!(!overflowed[4].load(Ordering::Relaxed));
     }
 
     #[test]
