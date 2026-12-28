@@ -263,6 +263,7 @@ struct TelemetryInner {
     bundle_head_worker: SourceWorkerStats,
     subblock_worker: SourceWorkerStats,
     trace_replay_worker: SourceWorkerStats,
+    paging_warm_worker: SourceWorkerStats,
     markov_funnel: MarkovFunnelStats,
     leap_funnel: LeapFunnelStats,
     markov_time: SourceTimeliness,
@@ -290,6 +291,7 @@ impl Default for TelemetryInner {
             bundle_head_worker: Default::default(),
             subblock_worker: Default::default(),
             trace_replay_worker: Default::default(),
+            paging_warm_worker: Default::default(),
             markov_funnel: Default::default(),
             leap_funnel: Default::default(),
             markov_time: Default::default(),
@@ -315,6 +317,7 @@ impl TelemetryInner {
             PrefetchSource::BundleHead => &mut self.bundle_head_worker,
             PrefetchSource::SubblockFill => &mut self.subblock_worker,
             PrefetchSource::TraceReplay => &mut self.trace_replay_worker,
+            PrefetchSource::PagingWarm => &mut self.paging_warm_worker,
         }
     }
 
@@ -325,6 +328,7 @@ impl TelemetryInner {
             PrefetchSource::BundleHead => Some(&mut self.bundle_head_time),
             PrefetchSource::SubblockFill => None,
             PrefetchSource::TraceReplay => Some(&mut self.trace_replay_time),
+            PrefetchSource::PagingWarm => None,
         }
     }
 
@@ -744,7 +748,7 @@ impl PrefetchTelemetry {
     }
 
     pub fn record_enqueued(&self, block_id: u64, source: PrefetchSource, now_ms: u64) {
-        if matches!(source, PrefetchSource::SubblockFill) {
+        if matches!(source, PrefetchSource::SubblockFill | PrefetchSource::PagingWarm) {
             return;
         }
         if self.inflight.len() >= MAX_INFLIGHT_TRACKED {
@@ -821,7 +825,7 @@ impl PrefetchTelemetry {
         ready_ms: u64,
     ) {
         self.inner.lock().worker_stats_mut(source).l2_promoted_blocks += 1;
-        if !matches!(source, PrefetchSource::SubblockFill)
+        if !matches!(source, PrefetchSource::SubblockFill | PrefetchSource::PagingWarm)
             && self.inflight.len() < MAX_INFLIGHT_TRACKED
         {
             self.inflight.insert(
@@ -844,7 +848,7 @@ impl PrefetchTelemetry {
         ready_ms: u64,
     ) {
         self.inner.lock().worker_stats_mut(source).hdd_fetched_blocks += 1;
-        if !matches!(source, PrefetchSource::SubblockFill)
+        if !matches!(source, PrefetchSource::SubblockFill | PrefetchSource::PagingWarm)
             && self.inflight.len() < MAX_INFLIGHT_TRACKED
         {
             self.inflight.insert(
@@ -1040,6 +1044,9 @@ impl PrefetchTelemetry {
                 },
                 "trace_replay": {
                     "worker": inner.trace_replay_worker,
+                },
+                "paging_warm": {
+                    "worker": inner.paging_warm_worker,
                 },
             });
             let timeliness = json!({
@@ -1329,5 +1336,24 @@ mod tests {
         let tel = PrefetchTelemetry::with_disk_logging(path.clone(), false);
         tel.write_session_start(64, true, 1024, vec![]);
         assert!(!path.exists(), "disabled disk logging must not create JSONL file");
+    }
+
+    #[test]
+    fn test_paging_warm_worker_stats_and_snapshot() {
+        let path = temp_jsonl("paging_warm");
+        let _ = std::fs::remove_file(&path);
+        let tel = PrefetchTelemetry::with_disk_logging(path.clone(), false);
+        tel.record_enqueued_job(PrefetchSource::PagingWarm, 4, false);
+        tel.record_enqueued(42, PrefetchSource::PagingWarm, 1000);
+        tel.record_worker_hdd_fetched(PrefetchSource::PagingWarm, 42, 1000, 1010);
+        tel.record_worker_l2_promoted(PrefetchSource::PagingWarm, 43, 1000, 1005);
+
+        let snap = tel.snapshot_json();
+        assert_eq!(snap["funnel"]["paging_warm"]["worker"]["enqueued_jobs"], 1);
+        assert_eq!(snap["funnel"]["paging_warm"]["worker"]["enqueued_blocks"], 4);
+        assert_eq!(snap["funnel"]["paging_warm"]["worker"]["hdd_fetched_blocks"], 1);
+        assert_eq!(snap["funnel"]["paging_warm"]["worker"]["l2_promoted_blocks"], 1);
+        // PagingWarm must not pollute speculative inflight timeliness tracking.
+        assert_eq!(snap["timeliness"]["tracked_inflight"], 0);
     }
 }

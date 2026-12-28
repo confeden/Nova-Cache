@@ -259,19 +259,16 @@ typedef struct _NOVACACHE_PAGING_L2_WORK {
 typedef struct _NOVACACHE_PAGING_WARM_CHUNK {
     LIST_ENTRY ListEntry;
     PNOVACACHE_STREAM_CONTEXT StreamCtx;
-    PVOID DataBuf;
     ULONG64 PreOpTick;
     ULONG64 PostOpTick;
     ULONG64 FileId;
-    ULONG64 ExactOffset;
+    ULONG64 ChunkOffset;
     ULONG32 VolumeId;
-    ULONG32 CopyLen;
     ULONG32 TotalIrpLen;
     ULONG32 WriteBucket;
     ULONG32 ExpectedBlockEpoch;
     ULONG32 StreamEpochBefore;
     UCHAR IoClass;
-    BOOLEAN FromLookaside;
     BOOLEAN RecordMissTelemetry;
 } NOVACACHE_PAGING_WARM_CHUNK, *PNOVACACHE_PAGING_WARM_CHUNK;
 
@@ -3162,7 +3159,7 @@ NovacachePagingWarmWorkerThread(
                 }
             }
 
-            if (hdr != NULL && hdr->BlockSize > 0 && item->DataBuf != NULL && item->CopyLen > 0 &&
+            if (hdr != NULL && hdr->BlockSize > 0 &&
                 item->StreamCtx != NULL &&
                 ReadAcquire(&item->StreamCtx->StreamModified) == 0 &&
                 ReadAcquire(&item->StreamCtx->WholeFileActiveWrites) == 0 &&
@@ -3179,10 +3176,12 @@ NovacachePagingWarmWorkerThread(
                     BOOLEAN isCached = FALSE;
                     PCACHE_DIRECTORY_ENTRY dir = gCacheDirectory;
                     ULONG32 capacity = hdr->Capacity;
+                    LONGLONG cachedEof = (ReadAcquire(&item->StreamCtx->EofValid) != 0)
+                        ? ReadAcquire64(&item->StreamCtx->CachedEof) : 0;
                     if (dir != NULL && capacity > 0) {
                         ULONG32 numBuckets = capacity / 4;
                         if (numBuckets > 0) {
-                            ULONG64 chunkIdx = NovacacheBlockIdx(item->ExactOffset, hdr->BlockSize);
+                            ULONG64 chunkIdx = NovacacheBlockIdx(item->ChunkOffset, hdr->BlockSize);
                             ULONG32 bucket = NovacacheHashBucket(item->VolumeId, item->FileId, chunkIdx, numBuckets);
                             ULONG32 l1Base = bucket * 4;
                             for (ULONG w = 0; w < 4; w++) {
@@ -3190,8 +3189,9 @@ NovacachePagingWarmWorkerThread(
                                 if (s < capacity && CACHE_DIR_IS_VALID(dir[s].Valid) &&
                                     dir[s].VolumeId == item->VolumeId &&
                                     dir[s].FileObject == (PVOID)item->FileId &&
-                                    dir[s].Offset <= item->ExactOffset &&
-                                    (dir[s].Offset + dir[s].Length) >= (item->ExactOffset + item->CopyLen)) {
+                                    dir[s].Offset == item->ChunkOffset &&
+                                    (dir[s].Length == hdr->BlockSize ||
+                                     (cachedEof > 0 && (LONGLONG)(dir[s].Offset + dir[s].Length) >= cachedEof))) {
                                     isCached = TRUE;
                                     break;
                                 }
@@ -3200,17 +3200,18 @@ NovacachePagingWarmWorkerThread(
                     }
 
                     if (!isCached) {
-                        ULONG32 ringFlags = ((ULONG32)item->IoClass << SHARED_MEM_IO_CLASS_SHIFT) & SHARED_MEM_IO_CLASS_MASK;
+                        ULONG32 ringFlags = SHARED_MEM_FLAG_PAGING_WARM |
+                            (((ULONG32)item->IoClass << SHARED_MEM_IO_CLASS_SHIFT) & SHARED_MEM_IO_CLASS_MASK);
                         if (NovacacheWriteToSharedRingEx(
                                 item->VolumeId,
-                                item->ExactOffset,
-                                item->CopyLen,
+                                item->ChunkOffset,
+                                0,
                                 ringFlags,
                                 item->PreOpTick,
                                 item->PostOpTick,
                                 (PVOID)item->FileId,
                                 item->StreamEpochBefore,
-                                item->DataBuf,
+                                NULL,
                                 TRUE,
                                 item->WriteBucket,
                                 item->ExpectedBlockEpoch,
@@ -3236,14 +3237,6 @@ NovacachePagingWarmWorkerThread(
             ReleaseSharedMemReference();
         }
 
-        if (item->DataBuf != NULL) {
-            if (item->FromLookaside) {
-                ExFreeToNPagedLookasideList(&gL2ReadLookaside, item->DataBuf);
-            } else {
-                ExFreePoolWithTag(item->DataBuf, NOVACACHE_TAG);
-            }
-            item->DataBuf = NULL;
-        }
         if (item->StreamCtx != NULL) {
             FltReleaseContext(item->StreamCtx);
             item->StreamCtx = NULL;
@@ -3956,108 +3949,70 @@ NovacachePostOperationReadWrite(
                 }
                 ULONG length = (ULONG)maxLen;
                 if (length > 0) {
-                    PVOID buffer = MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
-                    if (buffer != NULL) {
-                        LARGE_INTEGER postOpTick = KeQueryPerformanceCounter(NULL);
-                        ULONG32 blockSize = readCtx->BlockSize;
-                        ULONG64 startChunk = NovacacheBlockIdx(offset, blockSize);
-                        ULONG64 endChunk = NovacacheBlockIdx(offset + length - 1, blockSize);
-                        ULONG numChunks = (ULONG)(endChunk - startChunk + 1);
+                    // NEVER map or read from an IRP_PAGING_IO MDL in PostRead: clustered IoPageRead
+                    // places the global write-only sink page MmDummyPage in skipped/resident PFN slots,
+                    // which disk DMA overwrites sequentially (and concurrently across cores).
+                    // Enqueue metadata-only chunk hints so user-mode warms safely via OpenFileById.
+                    LARGE_INTEGER postOpTick = KeQueryPerformanceCounter(NULL);
+                    ULONG32 blockSize = readCtx->BlockSize;
+                    ULONG64 startChunk = NovacacheBlockIdx(offset, blockSize);
+                    ULONG64 endChunk = NovacacheBlockIdx(offset + length - 1, blockSize);
+                    ULONG numChunks = (ULONG)(endChunk - startChunk + 1);
 
-                        if (ReadAcquire(&gPagingWarmQueuedChunks) + (LONG)numChunks <= NOVACACHE_PAGING_WARM_MAX_CHUNKS) {
-                            LIST_ENTRY batchList;
-                            InitializeListHead(&batchList);
-                            LONG batchCount = 0;
+                    if (ReadAcquire(&gPagingWarmQueuedChunks) + (LONG)numChunks <= NOVACACHE_PAGING_WARM_MAX_CHUNKS) {
+                        LIST_ENTRY batchList;
+                        InitializeListHead(&batchList);
+                        LONG batchCount = 0;
 
-                            for (ULONG i = 0; i < numChunks; i++) {
-                                ULONG64 chunkIdx = startChunk + i;
-                                if (chunkIdx < readCtx->StartChunk || (chunkIdx - readCtx->StartChunk) >= readCtx->NumChunks) {
-                                    continue;
-                                }
-                                ULONG32 epIdx = (ULONG32)(chunkIdx - readCtx->StartChunk);
-                                ULONG32 wb = NovacacheHashBucket(readCtx->VolumeId, readCtx->FileId, chunkIdx, NOVACACHE_WRITE_BUCKETS);
-                                if (ReadAcquire(&gInflightWriteCount[wb]) != 0 ||
-                                    (ULONG32)ReadAcquire(&gBlockWriteEpoch[wb]) != readCtx->ChunkEpochs[epIdx]) {
-                                    continue;
-                                }
-
-                                ULONG64 chunkOffset = chunkIdx * blockSize;
-                                ULONG64 chunkStartInRead = (chunkOffset > offset) ? (chunkOffset - offset) : 0;
-                                ULONG64 chunkDataOffset = (offset > chunkOffset) ? (offset - chunkOffset) : 0;
-                                ULONG64 copyLen = blockSize - chunkDataOffset;
-                                if (chunkStartInRead + copyLen > length) {
-                                    copyLen = length - chunkStartInRead;
-                                }
-                                if (copyLen == 0 || copyLen > blockSize) {
-                                    continue;
-                                }
-
-                                if (InterlockedIncrement(&gPagingWarmQueuedChunks) > NOVACACHE_PAGING_WARM_MAX_CHUNKS) {
-                                    InterlockedDecrement(&gPagingWarmQueuedChunks);
-                                    break;
-                                }
-
-                                PNOVACACHE_PAGING_WARM_CHUNK item = (PNOVACACHE_PAGING_WARM_CHUNK)ExAllocateFromNPagedLookasideList(&gPagingWarmLookaside);
-                                if (item == NULL) {
-                                    InterlockedDecrement(&gPagingWarmQueuedChunks);
-                                    break;
-                                }
-
-                                BOOLEAN fromLookaside = (blockSize == 65536 && gL2LookasideInitialized);
-                                PVOID dataBuf = fromLookaside
-                                    ? ExAllocateFromNPagedLookasideList(&gL2ReadLookaside)
-                                    : ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)copyLen, NOVACACHE_TAG);
-                                if (dataBuf == NULL) {
-                                    ExFreeToNPagedLookasideList(&gPagingWarmLookaside, item);
-                                    InterlockedDecrement(&gPagingWarmQueuedChunks);
-                                    break;
-                                }
-
-                                BOOLEAN copied = FALSE;
-                                __try {
-                                    RtlCopyMemory(dataBuf, (PUCHAR)buffer + chunkStartInRead, (SIZE_T)copyLen);
-                                    copied = TRUE;
-                                } __except (EXCEPTION_EXECUTE_HANDLER) {
-                                    copied = FALSE;
-                                }
-                                if (!copied) {
-                                    if (fromLookaside) ExFreeToNPagedLookasideList(&gL2ReadLookaside, dataBuf);
-                                    else ExFreePoolWithTag(dataBuf, NOVACACHE_TAG);
-                                    ExFreeToNPagedLookasideList(&gPagingWarmLookaside, item);
-                                    InterlockedDecrement(&gPagingWarmQueuedChunks);
-                                    continue;
-                                }
-
-                                FltReferenceContext(readCtx->StreamCtx);
-                                item->StreamCtx = readCtx->StreamCtx;
-                                item->DataBuf = dataBuf;
-                                item->PreOpTick = readCtx->PreOpTick;
-                                item->PostOpTick = (ULONG64)postOpTick.QuadPart;
-                                item->FileId = readCtx->FileId;
-                                item->ExactOffset = offset + chunkStartInRead;
-                                item->VolumeId = readCtx->VolumeId;
-                                item->CopyLen = (ULONG32)copyLen;
-                                item->TotalIrpLen = length;
-                                item->WriteBucket = wb;
-                                item->ExpectedBlockEpoch = readCtx->ChunkEpochs[epIdx];
-                                item->StreamEpochBefore = readCtx->StreamEpochBefore;
-                                item->IoClass = readCtx->IoClass;
-                                item->FromLookaside = fromLookaside;
-                                item->RecordMissTelemetry = (batchCount == 0);
-                                InsertTailList(&batchList, &item->ListEntry);
-                                batchCount++;
+                        for (ULONG i = 0; i < numChunks; i++) {
+                            ULONG64 chunkIdx = startChunk + i;
+                            if (chunkIdx < readCtx->StartChunk || (chunkIdx - readCtx->StartChunk) >= readCtx->NumChunks) {
+                                continue;
+                            }
+                            ULONG32 epIdx = (ULONG32)(chunkIdx - readCtx->StartChunk);
+                            ULONG32 wb = NovacacheHashBucket(readCtx->VolumeId, readCtx->FileId, chunkIdx, NOVACACHE_WRITE_BUCKETS);
+                            if (ReadAcquire(&gInflightWriteCount[wb]) != 0 ||
+                                (ULONG32)ReadAcquire(&gBlockWriteEpoch[wb]) != readCtx->ChunkEpochs[epIdx]) {
+                                continue;
                             }
 
-                            if (batchCount > 0) {
-                                KIRQL oldIrql;
-                                KeAcquireSpinLock(&gPagingWarmQueueLock, &oldIrql);
-                                while (!IsListEmpty(&batchList)) {
-                                    PLIST_ENTRY e = RemoveHeadList(&batchList);
-                                    InsertTailList(&gPagingWarmQueue, e);
-                                }
-                                KeReleaseSpinLock(&gPagingWarmQueueLock, oldIrql);
-                                KeReleaseSemaphore(&gPagingWarmSem, IO_NO_INCREMENT, batchCount, FALSE);
+                            if (InterlockedIncrement(&gPagingWarmQueuedChunks) > NOVACACHE_PAGING_WARM_MAX_CHUNKS) {
+                                InterlockedDecrement(&gPagingWarmQueuedChunks);
+                                break;
                             }
+
+                            PNOVACACHE_PAGING_WARM_CHUNK item = (PNOVACACHE_PAGING_WARM_CHUNK)ExAllocateFromNPagedLookasideList(&gPagingWarmLookaside);
+                            if (item == NULL) {
+                                InterlockedDecrement(&gPagingWarmQueuedChunks);
+                                break;
+                            }
+
+                            FltReferenceContext(readCtx->StreamCtx);
+                            item->StreamCtx = readCtx->StreamCtx;
+                            item->PreOpTick = readCtx->PreOpTick;
+                            item->PostOpTick = (ULONG64)postOpTick.QuadPart;
+                            item->FileId = readCtx->FileId;
+                            item->ChunkOffset = chunkIdx * blockSize;
+                            item->VolumeId = readCtx->VolumeId;
+                            item->TotalIrpLen = length;
+                            item->WriteBucket = wb;
+                            item->ExpectedBlockEpoch = readCtx->ChunkEpochs[epIdx];
+                            item->StreamEpochBefore = readCtx->StreamEpochBefore;
+                            item->IoClass = readCtx->IoClass;
+                            item->RecordMissTelemetry = (batchCount == 0);
+                            InsertTailList(&batchList, &item->ListEntry);
+                            batchCount++;
+                        }
+
+                        if (batchCount > 0) {
+                            KIRQL oldIrql;
+                            KeAcquireSpinLock(&gPagingWarmQueueLock, &oldIrql);
+                            while (!IsListEmpty(&batchList)) {
+                                PLIST_ENTRY e = RemoveHeadList(&batchList);
+                                InsertTailList(&gPagingWarmQueue, e);
+                            }
+                            KeReleaseSpinLock(&gPagingWarmQueueLock, oldIrql);
+                            KeReleaseSemaphore(&gPagingWarmSem, IO_NO_INCREMENT, batchCount, FALSE);
                         }
                     }
                 }
@@ -4118,6 +4073,12 @@ NovacacheSafePostOperationReadWrite(
 
     PNOVACACHE_READ_CTX readCtx = (PNOVACACHE_READ_CTX)CompletionContext;
     if (readCtx == NULL) {
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    // Defense-in-depth: never read from an IRP_PAGING_IO MDL (may contain MmDummyPage).
+    if (FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO)) {
+        NovacacheFreeReadCtx(readCtx);
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
@@ -5779,7 +5740,8 @@ NovacacheWriteToSharedRingEx(
         *OutWrittenHead = 0;
     }
 
-    if (!hdr || !descs || !ringData || (Length == 0 && !(Flags & SHARED_MEM_FLAG_INVALIDATE)) || Length > CACHE_BLOCK_SIZE || FileObject == NULL) {
+    BOOLEAN isMetadataOnly = (Flags & (SHARED_MEM_FLAG_INVALIDATE | SHARED_MEM_FLAG_PAGING_WARM)) != 0;
+    if (!hdr || !descs || !ringData || (Length == 0 && !isMetadataOnly) || Length > CACHE_BLOCK_SIZE || (Length > 0 && Data == NULL) || FileObject == NULL) {
         return FALSE;
     }
 

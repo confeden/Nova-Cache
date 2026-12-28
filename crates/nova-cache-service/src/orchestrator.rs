@@ -4730,10 +4730,58 @@ impl ServiceOrchestrator {
                         }
                     }
 
+                    struct PendingPagingWarm {
+                        volume_id: u32,
+                        file_object: u64,
+                        first_offset: u64,
+                        next_offset: u64,
+                        io_class: nova_cache_driver_comm::shared_mem::IoClass,
+                        block_ids: Vec<u64>,
+                        enqueued_ms: u64,
+                    }
+                    let flush_pending_paging_warm =
+                        |pending: &mut Option<PendingPagingWarm>| {
+                            if let Some(p) = pending.take() {
+                                let count = p.block_ids.len() as u64;
+                                if count == 0 {
+                                    return;
+                                }
+                                let job = crate::prefetch::PrefetchJob {
+                                    block_id: p.block_ids[0],
+                                    volume_id: p.volume_id,
+                                    offset: p.first_offset,
+                                    file_object: p.file_object,
+                                    count: count as u32,
+                                    stride_bytes: block_size as i64,
+                                    io_class: p.io_class,
+                                    admit_to_l2: true,
+                                    source: crate::prefetch::PrefetchSource::PagingWarm,
+                                    enqueued_ms: p.enqueued_ms,
+                                };
+                                let dropped = state_clone.subblock_sender.try_send(job).is_err();
+                                state_clone.prefetch_telemetry.record_enqueued_job(
+                                    crate::prefetch::PrefetchSource::PagingWarm,
+                                    count,
+                                    dropped,
+                                );
+                                if dropped {
+                                    for bid in p.block_ids {
+                                        state_clone.inflight_prefetch_blocks.remove(&bid);
+                                    }
+                                }
+                            }
+                        };
                     let mut pending_miss_irp: Option<(u64, u64, u64)> = None;
+                    let mut pending_paging_warm: Option<PendingPagingWarm> = None;
                     for (desc, mut data) in batch {
                         pop_count += 1;
                         batch_count += 1;
+                        let is_paging_warm = (desc.flags
+                            & nova_cache_driver_comm::shared_mem::SHARED_MEM_FLAG_PAGING_WARM)
+                            != 0;
+                        if !is_paging_warm && pending_paging_warm.is_some() {
+                            flush_pending_paging_warm(&mut pending_paging_warm);
+                        }
 
                         if desc.flags & 0x08 != 0 {
                             // Whole-file INVALIDATE: bump file generation and record written file
@@ -4906,12 +4954,17 @@ impl ServiceOrchestrator {
                         let is_write_early = (desc.flags & 0x1 != 0) || (desc.flags & 0x2 != 0);
 
                         // Dynamic sequential read detection (scoped per volume + file_object; reads only)
+                        let effective_read_len = if is_paging_warm {
+                            block_size as u64
+                        } else {
+                            desc.length as u64
+                        };
                         let is_sequential = if !is_write_early {
                             if last_read_offsets.len() > 8192 {
                                 last_read_offsets.clear();
                             }
                             let last_end = last_read_offsets
-                                .insert((desc.volume_id, desc.file_object), desc.offset + desc.length as u64);
+                                .insert((desc.volume_id, desc.file_object), desc.offset + effective_read_len);
                             if let Some(end) = last_end {
                                 desc.offset == end
                             } else {
@@ -4949,8 +5002,13 @@ impl ServiceOrchestrator {
                                 .store(now_io_ms, std::sync::atomic::Ordering::Relaxed);
                         }
                         if !is_write_early {
-                            let is_unaligned_subblock =
-                                desc.offset != aligned_offset || data.len() < block_size;
+                            let is_unaligned_subblock = !is_paging_warm
+                                && (desc.offset != aligned_offset || data.len() < block_size);
+                            let telemetry_bytes = if is_paging_warm {
+                                block_size
+                            } else {
+                                data.len()
+                            };
                             let now_read_ms = now_io_ms;
                             if desc.file_object >= 32 {
                                 let key = (desc.volume_id, desc.file_object);
@@ -4987,7 +5045,7 @@ impl ServiceOrchestrator {
                                 desc.file_object,
                                 aligned_offset,
                                 block_size as u64,
-                                data.len(),
+                                telemetry_bytes,
                                 is_unaligned_subblock,
                                 is_l2_hit,
                                 io_class_early,
@@ -5116,7 +5174,11 @@ impl ServiceOrchestrator {
                                     .last_foreground_miss_ms
                                     .store(monotonic_ms(), std::sync::atomic::Ordering::Relaxed);
                                 if !pt.is_driver_telemetry_active() {
-                                    let chunk_bytes = (desc.length as u64).max(4_096);
+                                    let chunk_bytes = if is_paging_warm {
+                                        block_size as u64
+                                    } else {
+                                        (desc.length as u64).max(4_096)
+                                    };
                                     match pending_miss_irp {
                                         Some((ref mut bytes, pre, post))
                                             if pre == desc.pre_op_tick
@@ -5540,6 +5602,81 @@ impl ServiceOrchestrator {
                                         .record_leap_rejected(reason);
                                 }
                             }
+                        }
+
+                        // Metadata-only cold IRP_PAGING_IO warm-up hint: never carries ring payload
+                        // (avoids MmDummyPage poisoning); coalesce contiguous chunks and warm safely
+                        // via OpenFileById + FILE_FLAG_NO_BUFFERING on prefetch workers.
+                        if is_paging_warm && !is_write {
+                            state_clone.volume_stats.record_io(
+                                desc.volume_id,
+                                false,
+                                false,
+                                is_sequential,
+                                io_class_early,
+                            );
+                            if ring.get_invalidation_epoch() != batch_global_epoch {
+                                if let Some(pending) =
+                                    ring.max_pending_invalidation_epoch_from(new_tail, desc.volume_id, desc.file_object)
+                                {
+                                    if desc.status < pending {
+                                        continue;
+                                    }
+                                }
+                            }
+                            let eligible = desc.file_object != 0
+                                && io_class_early
+                                    != nova_cache_driver_comm::shared_mem::IoClass::BypassL2
+                                && !state_clone.paused_volume_usn.contains_key(&desc.volume_id)
+                                && !state_clone.is_file_recently_written(
+                                    desc.volume_id,
+                                    desc.file_object,
+                                    now_io_ms,
+                                    5000,
+                                )
+                                && !arc_cache
+                                    .peek(&block_id)
+                                    .map(|c| matches!(c.slot, SlotLocation::Pool(_)))
+                                    .unwrap_or(false)
+                                && !crate::prefetch::is_file_unopenable(
+                                    &state_clone,
+                                    desc.volume_id,
+                                    desc.file_object,
+                                    now_io_ms,
+                                );
+                            if eligible
+                                && state_clone.inflight_prefetch_blocks.len() < 8192
+                                && state_clone.inflight_prefetch_blocks.insert(block_id)
+                            {
+                                let can_extend = pending_paging_warm
+                                    .as_ref()
+                                    .map(|p| {
+                                        p.volume_id == desc.volume_id
+                                            && p.file_object == desc.file_object
+                                            && aligned_offset == p.next_offset
+                                            && p.block_ids.len()
+                                                < crate::prefetch::COALESCE_MAX_BLOCKS
+                                    })
+                                    .unwrap_or(false);
+                                if can_extend {
+                                    if let Some(p) = pending_paging_warm.as_mut() {
+                                        p.block_ids.push(block_id);
+                                        p.next_offset = aligned_offset + block_size as u64;
+                                    }
+                                } else {
+                                    flush_pending_paging_warm(&mut pending_paging_warm);
+                                    pending_paging_warm = Some(PendingPagingWarm {
+                                        volume_id: desc.volume_id,
+                                        file_object: desc.file_object,
+                                        first_offset: aligned_offset,
+                                        next_offset: aligned_offset + block_size as u64,
+                                        io_class: io_class_early,
+                                        block_ids: vec![block_id],
+                                        enqueued_ms: now_io_ms,
+                                    });
+                                }
+                            }
+                            continue;
                         }
 
                         // In-kernel L2 hit auto-promotion into L1 RAM (zero extra disk I/O, no L2 rewrite).
@@ -6805,6 +6942,8 @@ impl ServiceOrchestrator {
                             last_tuner_epoch = std::time::Instant::now();
                         }
                     }
+
+                    flush_pending_paging_warm(&mut pending_paging_warm);
 
                     if let Some((bytes, pre, post)) = pending_miss_irp.take() {
                         state_clone

@@ -35,12 +35,15 @@ pub enum PrefetchSource {
     BundleHead,
     SubblockFill,
     TraceReplay,
+    PagingWarm,
 }
 
 /// Maximum entries for the unopenable-file negative cache.
 const UNOPENABLE_MAX_ENTRIES: usize = 4096;
 /// Maximum queue age before a speculative HDD prefetch job is dropped as stale.
 const STALE_HDD_JOB_MS: u64 = 150;
+/// Maximum queue age before a cold paging warm-up hint is dropped as stale.
+const STALE_PAGING_WARM_MS: u64 = 2000;
 
 /// Exponential backoff TTL for persistently unopenable files (1m -> 5m -> 15m -> 30m).
 fn unopenable_ttl_ms(fail_count: u32) -> u64 {
@@ -450,9 +453,11 @@ fn record_prefetched_block(
     }
 
     let mut l2_slot_opt = l2_persistent;
-    if admit_to_l2 && data.len() == block_size {
+    let is_aligned_valid_chunk =
+        !data.is_empty() && data.len() <= block_size && offset % (block_size as u64) == 0;
+    if admit_to_l2 && is_aligned_valid_chunk {
         if let Some(ref existing) = l2_slot_opt {
-            if existing.effective_len(block_size) < block_size {
+            if existing.effective_len(block_size) < data.len() {
                 if let Some(old_entry) = state.remove_l2_resident(block_id) {
                     // Golden invariant: invalidate kernel L2 dir + priority + WAL BEFORE freeing slot.
                     state.shared_ring.read().insert_l2_cache_entry(
@@ -492,7 +497,7 @@ fn record_prefetched_block(
     }
     if admit_to_l2
         && l2_slot_opt.is_none()
-        && data.len() == block_size
+        && is_aligned_valid_chunk
         && !state.pending_l2_writes.contains(&block_id)
         && state.l2_pool.read().is_healthy()
     {
@@ -611,7 +616,7 @@ fn process_prefetch_job(
     let _guard = SubblockFillGuard {
         set: &state.inflight_subblock_fills,
         block_id: job.block_id,
-        active: job.admit_to_l2,
+        active: job.source == PrefetchSource::SubblockFill,
     };
 
     if job.file_object == 0 || block_size == 0 {
@@ -623,7 +628,10 @@ fn process_prefetch_job(
     } else {
         job.stride_bytes
     };
-    let is_speculative = !matches!(job.source, PrefetchSource::SubblockFill);
+    let is_speculative = !matches!(
+        job.source,
+        PrefetchSource::SubblockFill | PrefetchSource::PagingWarm
+    );
     let mut all_buf = [(0u64, 0u64); COALESCE_MAX_BLOCKS];
     let all_len = job_block_ids(&job, block_size, count, stride, &mut all_buf);
     if all_len == 0 {
@@ -742,13 +750,19 @@ fn process_prefetch_job(
 
     // Stale-job guard: drop queued speculative HDD fetches (and SubblockFill) older than 150 ms
     // so workers always stay focused on the game's current loading phase.
-    if (is_speculative || job.source == PrefetchSource::SubblockFill)
-        && job.enqueued_ms > 0
-        && crate::orchestrator::monotonic_ms().saturating_sub(job.enqueued_ms) > STALE_HDD_JOB_MS
-    {
-        state.prefetch_telemetry.record_worker_skip_stale(job.source);
-        cancel_inflight_all(state, &remaining);
-        return;
+    // Cold paging warm-up hints tolerate a longer window (2000 ms).
+    if job.enqueued_ms > 0 {
+        let age_ms = crate::orchestrator::monotonic_ms().saturating_sub(job.enqueued_ms);
+        let max_age_ms = if job.source == PrefetchSource::PagingWarm {
+            STALE_PAGING_WARM_MS
+        } else {
+            STALE_HDD_JOB_MS
+        };
+        if age_ms > max_age_ms {
+            state.prefetch_telemetry.record_worker_skip_stale(job.source);
+            cancel_inflight_all(state, &remaining);
+            return;
+        }
     }
 
     // Leap HDD fallback is allowed ONLY for sequential streams while HDD is idle;

@@ -70,6 +70,7 @@ pub struct SharedMemTelemetryTail {
 pub const SHARED_MEM_IO_CLASS_SHIFT: u32 = 4;
 pub const SHARED_MEM_IO_CLASS_MASK: u32 = 0x0000_00F0;
 pub const SHARED_MEM_FLAG_L2_HIT: u32 = 0x0000_0100;
+pub const SHARED_MEM_FLAG_PAGING_WARM: u32 = 0x0000_0200;
 
 /// File I/O class assigned once in kernel `PostCreate` and carried in bits 7:4 of
 /// `SharedMemBlockDesc::flags`. Must stay synchronized with `IO_CLASS_*` in `Novacache.h`.
@@ -2133,5 +2134,14 @@ mod tests {
         assert_eq!(got_v1.oversized_read_bytes, 0);
         assert_eq!(got_v1.paging_l1_hit_irps, 0);
         assert_eq!(got_v1.paging_bypass_irps, 0);
+    }
+
+    #[test]
+    fn test_paging_warm_flag_distinct() {
+        assert_eq!(SHARED_MEM_FLAG_PAGING_WARM, 0x0000_0200);
+        assert_eq!(SHARED_MEM_FLAG_PAGING_WARM & SHARED_MEM_FLAG_L2_HIT, 0);
+        assert_eq!(SHARED_MEM_FLAG_PAGING_WARM & SHARED_MEM_IO_CLASS_MASK, 0);
+        // Must not collide with WRITE_THROUGH (0x1), WRITE_BACK (0x2), DIRTY (0x4), INVALIDATE (0x8)
+        assert_eq!(SHARED_MEM_FLAG_PAGING_WARM & 0x0000_000F, 0);
     }
 }
