@@ -55,6 +55,7 @@ typedef struct _SHARED_MEM_BLOCK_DESC {
 
 #define SHARED_MEM_FLAG_L2_HIT         0x00000100  /* Kernel served L2 hit; promote block into L1 RAM */
 #define SHARED_MEM_FLAG_PAGING_WARM    0x00000200  /* Metadata-only cold IRP_PAGING_IO miss hint (Length=0, no ring payload; service warms via OpenFileById) */
+#define SHARED_MEM_FLAG_PAGING_DATA_SECTION 0x00000400  /* Set on PAGING_WARM when FileObject->SectionObjectPointer->DataSectionObject != NULL */
 
 #define IO_CLASS_NORMAL                0  /* Reject-First L2 admission */
 #define IO_CLASS_SYSTEM_CODE           1  /* .exe, .dll, .sys, .mui, \Windows\System32\ */

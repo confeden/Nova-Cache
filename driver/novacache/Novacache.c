@@ -115,8 +115,8 @@ volatile LONG gFileFenceOverflow = 0;
 
 EX_PUSH_LOCK gRingBufferLock;
 FAST_MUTEX gConnectionLock;
-#define NOVACACHE_PAGING_L2_WORKERS      4
-#define NOVACACHE_PAGING_L2_MAX_QUEUE    16
+#define NOVACACHE_PAGING_L2_WORKERS      8
+#define NOVACACHE_PAGING_L2_MAX_QUEUE    64
 #define NOVACACHE_PAGING_WARM_MAX_CHUNKS 64
 
 NPAGED_LOOKASIDE_LIST gL2ReadLookaside;
@@ -270,6 +270,7 @@ typedef struct _NOVACACHE_PAGING_WARM_CHUNK {
     ULONG32 StreamEpochBefore;
     UCHAR IoClass;
     BOOLEAN RecordMissTelemetry;
+    BOOLEAN HasDataSection;
 } NOVACACHE_PAGING_WARM_CHUNK, *PNOVACACHE_PAGING_WARM_CHUNK;
 
 typedef struct _NOVACACHE_WRITE_CTX {
@@ -3201,6 +3202,7 @@ NovacachePagingWarmWorkerThread(
 
                     if (!isCached) {
                         ULONG32 ringFlags = SHARED_MEM_FLAG_PAGING_WARM |
+                            (item->HasDataSection ? SHARED_MEM_FLAG_PAGING_DATA_SECTION : 0) |
                             (((ULONG32)item->IoClass << SHARED_MEM_IO_CLASS_SHIFT) & SHARED_MEM_IO_CLASS_MASK);
                         if (NovacacheWriteToSharedRingEx(
                                 item->VolumeId,
@@ -3954,6 +3956,9 @@ NovacachePostOperationReadWrite(
                     // which disk DMA overwrites sequentially (and concurrently across cores).
                     // Enqueue metadata-only chunk hints so user-mode warms safely via OpenFileById.
                     LARGE_INTEGER postOpTick = KeQueryPerformanceCounter(NULL);
+                    BOOLEAN hasDataSection = (FltObjects->FileObject != NULL &&
+                        FltObjects->FileObject->SectionObjectPointer != NULL &&
+                        FltObjects->FileObject->SectionObjectPointer->DataSectionObject != NULL);
                     ULONG32 blockSize = readCtx->BlockSize;
                     ULONG64 startChunk = NovacacheBlockIdx(offset, blockSize);
                     ULONG64 endChunk = NovacacheBlockIdx(offset + length - 1, blockSize);
@@ -4000,6 +4005,7 @@ NovacachePostOperationReadWrite(
                             item->StreamEpochBefore = readCtx->StreamEpochBefore;
                             item->IoClass = readCtx->IoClass;
                             item->RecordMissTelemetry = (batchCount == 0);
+                            item->HasDataSection = hasDataSection;
                             InsertTailList(&batchList, &item->ListEntry);
                             batchCount++;
                         }

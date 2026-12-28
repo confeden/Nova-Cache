@@ -3059,9 +3059,11 @@ impl ServiceStateShared {
     }
 
     /// Apply a dynamic L1 ballooning target capacity: evicts & invalidates cold L1 slots
-    /// and calls rate-limited `EmptyWorkingSet` outside `l1_insert_lock` on shrink transitions.
-    pub fn apply_l1_balloon_target(&self, new_cap: usize, pressure_level: u8, now_ms: u64) -> usize {
+    /// and discards physical pages strictly inside invalidated evicted slots via
+    /// `DiscardVirtualMemory` so active L1 slots, directories, and ring stay resident.
+    pub fn apply_l1_balloon_target(&self, new_cap: usize, pressure_level: u8, _now_ms: u64) -> usize {
         let mut evicted_count = 0usize;
+        let mut discarded_slots = 0usize;
         let old_len;
         {
             let _insert_guard = self.l1_insert_lock.lock();
@@ -3071,18 +3073,24 @@ impl ServiceStateShared {
                 let Some((ev_id, ev_data)) = arc.evict_one() else {
                     break;
                 };
+                let evicted_pool_slot = match ev_data.slot {
+                    SlotLocation::Pool(s) => Some(s),
+                    SlotLocation::Ssd(_) => None,
+                };
                 cleanup_evicted_l1_entry(self, ev_id, ev_data);
+                if let Some(slot) = evicted_pool_slot {
+                    if self.shared_ring.read().discard_l1_slot_if_invalid(slot) {
+                        discarded_slots += 1;
+                    }
+                }
                 evicted_count += 1;
             }
             arc.resize(new_cap);
         }
-        if evicted_count > 0 && pressure_level >= crate::memory_balloon::PRESSURE_HIGH {
-            let _ = self.memory_balloon.maybe_trim_working_set(now_ms);
-        }
         if evicted_count > 0 || old_len != new_cap {
             info!(
-                "L1 balloon adjusted: effective_cap={} blocks, evicted={} (pressure_level={})",
-                new_cap, evicted_count, pressure_level
+                "L1 balloon adjusted: effective_cap={} blocks, evicted={}, discarded={} (pressure_level={})",
+                new_cap, evicted_count, discarded_slots, pressure_level
             );
         }
         evicted_count
@@ -4736,6 +4744,7 @@ impl ServiceOrchestrator {
                         first_offset: u64,
                         next_offset: u64,
                         io_class: nova_cache_driver_comm::shared_mem::IoClass,
+                        has_data_section: bool,
                         block_ids: Vec<u64>,
                         enqueued_ms: u64,
                     }
@@ -4756,6 +4765,7 @@ impl ServiceOrchestrator {
                                     io_class: p.io_class,
                                     admit_to_l2: true,
                                     source: crate::prefetch::PrefetchSource::PagingWarm,
+                                    has_data_section: p.has_data_section,
                                     enqueued_ms: p.enqueued_ms,
                                 };
                                 let dropped = state_clone.subblock_sender.try_send(job).is_err();
@@ -5141,6 +5151,7 @@ impl ServiceOrchestrator {
                                             io_class: io_class_early,
                                             admit_to_l2: false,
                                             source: crate::prefetch::PrefetchSource::TraceReplay,
+                                            has_data_section: false,
                                             enqueued_ms: now_read_ms,
                                         };
                                         if state_clone.prefetch_sender.try_send(job).is_ok() {
@@ -5362,6 +5373,7 @@ impl ServiceOrchestrator {
                                             io_class: io_class_early,
                                             admit_to_l2: false,
                                             source: crate::prefetch::PrefetchSource::Markov,
+                                            has_data_section: false,
                                             enqueued_ms: now_ms_pf,
                                         };
                                         let dropped =
@@ -5437,6 +5449,7 @@ impl ServiceOrchestrator {
                                         io_class: io_class_early,
                                         admit_to_l2: false,
                                         source: crate::prefetch::PrefetchSource::BundleHead,
+                                        has_data_section: false,
                                         enqueued_ms: now_ms_pf,
                                     };
                                     let dropped =
@@ -5558,6 +5571,7 @@ impl ServiceOrchestrator {
                                                     io_class: io_class_early,
                                                     admit_to_l2: is_game,
                                                     source: crate::prefetch::PrefetchSource::Leap,
+                                                    has_data_section: false,
                                                     enqueued_ms: now_ms_pf,
                                                 };
                                                 let dropped = state_clone
@@ -5648,11 +5662,15 @@ impl ServiceOrchestrator {
                                 && state_clone.inflight_prefetch_blocks.len() < 8192
                                 && state_clone.inflight_prefetch_blocks.insert(block_id)
                             {
+                                let paging_has_data_section = (desc.flags
+                                    & nova_cache_driver_comm::shared_mem::SHARED_MEM_FLAG_PAGING_DATA_SECTION)
+                                    != 0;
                                 let can_extend = pending_paging_warm
                                     .as_ref()
                                     .map(|p| {
                                         p.volume_id == desc.volume_id
                                             && p.file_object == desc.file_object
+                                            && p.has_data_section == paging_has_data_section
                                             && aligned_offset == p.next_offset
                                             && p.block_ids.len()
                                                 < crate::prefetch::COALESCE_MAX_BLOCKS
@@ -5671,6 +5689,7 @@ impl ServiceOrchestrator {
                                         first_offset: aligned_offset,
                                         next_offset: aligned_offset + block_size as u64,
                                         io_class: io_class_early,
+                                        has_data_section: paging_has_data_section,
                                         block_ids: vec![block_id],
                                         enqueued_ms: now_io_ms,
                                     });
@@ -6262,6 +6281,7 @@ impl ServiceOrchestrator {
                                             io_class: io_class_early,
                                             admit_to_l2: true,
                                             source: crate::prefetch::PrefetchSource::SubblockFill,
+                                            has_data_section: false,
                                             enqueued_ms: monotonic_ms(),
                                         };
                                         let dropped = state_clone.subblock_sender.try_send(job).is_err();

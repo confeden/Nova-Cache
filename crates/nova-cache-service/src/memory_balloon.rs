@@ -13,8 +13,6 @@ pub const PRESSURE_HIGH: u8 = 2;
 
 /// Minimum effective L1 capacity floor (1024 × 64 KB = 64 MB).
 const MIN_FLOOR_BLOCKS: usize = 1024;
-/// Minimum interval between `EmptyWorkingSet` calls on shrink transitions.
-pub const TRIM_COOLDOWN_MS: u64 = 60_000;
 /// Minimum duration moderate pressure must persist before stepping L1 down.
 pub const SHRINK_DEBOUNCE_MS: u64 = 15_000;
 /// Minimum interval between consecutive moderate shrink steps.
@@ -49,7 +47,6 @@ pub struct MemoryPressureBalloon {
     pressure_level: AtomicU8,
     mod_pressure_since_ms: AtomicU64,
     last_shrink_ms: AtomicU64,
-    last_trim_ms: AtomicU64,
     last_grow_ms: AtomicU64,
     shrink_events: AtomicU64,
 }
@@ -73,7 +70,6 @@ impl MemoryPressureBalloon {
             pressure_level: AtomicU8::new(PRESSURE_NORMAL),
             mod_pressure_since_ms: AtomicU64::new(0),
             last_shrink_ms: AtomicU64::new(0),
-            last_trim_ms: AtomicU64::new(0),
             last_grow_ms: AtomicU64::new(0),
             shrink_events: AtomicU64::new(0),
         }
@@ -177,22 +173,6 @@ impl MemoryPressureBalloon {
             None
         }
     }
-
-    /// Rate-limited working set trim invoked only after a shrink transition released entries.
-    pub fn maybe_trim_working_set(&self, now_ms: u64) -> bool {
-        let last = self.last_trim_ms.load(Ordering::Relaxed);
-        if last != 0 && now_ms.saturating_sub(last) < TRIM_COOLDOWN_MS {
-            return false;
-        }
-        if self
-            .last_trim_ms
-            .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
-            return false;
-        }
-        trim_process_working_set()
-    }
 }
 
 /// Pure hysteresis policy mapping OS memory pressure to effective L1 block capacity.
@@ -254,19 +234,6 @@ pub fn compute_target_capacity_ex(
         PRESSURE_NORMAL
     };
     (current, level)
-}
-
-pub fn trim_process_working_set() -> bool {
-    #[cfg(windows)]
-    unsafe {
-        use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
-        use windows::Win32::System::Threading::GetCurrentProcess;
-        EmptyWorkingSet(GetCurrentProcess()).is_ok()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
 }
 
 #[cfg(test)]

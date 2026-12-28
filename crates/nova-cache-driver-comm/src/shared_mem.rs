@@ -71,6 +71,7 @@ pub const SHARED_MEM_IO_CLASS_SHIFT: u32 = 4;
 pub const SHARED_MEM_IO_CLASS_MASK: u32 = 0x0000_00F0;
 pub const SHARED_MEM_FLAG_L2_HIT: u32 = 0x0000_0100;
 pub const SHARED_MEM_FLAG_PAGING_WARM: u32 = 0x0000_0200;
+pub const SHARED_MEM_FLAG_PAGING_DATA_SECTION: u32 = 0x0000_0400;
 
 /// File I/O class assigned once in kernel `PostCreate` and carried in bits 7:4 of
 /// `SharedMemBlockDesc::flags`. Must stay synchronized with `IO_CLASS_*` in `Novacache.h`.
@@ -992,6 +993,41 @@ impl SharedMemoryRing {
                 ptr::write_volatile(&mut (*entry_ptr).valid, 0);
                 std::sync::atomic::fence(Ordering::Release);
             }
+        }
+    }
+
+    /// Discard physical pages strictly inside an invalidated L1 data slot via
+    /// `DiscardVirtualMemory`, leaving adjacent live slots and directories resident.
+    pub fn discard_l1_slot_if_invalid(&self, slot: usize) -> bool {
+        if slot >= self.cache_capacity || self.block_size < 4096 {
+            return false;
+        }
+        let bucket = slot / 4;
+        let _bucket_guard = lock_bucket(&self.l1_bucket_locks[bucket & 63]);
+        unsafe {
+            let entry_ptr = self.l1_dir_ptr.add(slot);
+            if (ptr::read_volatile(&(*entry_ptr).valid) & CACHE_DIR_VALID_BIT) != 0 {
+                return false;
+            }
+        }
+        // `l1_data_ptr` is not guaranteed 4 KB aligned (`SharedMemHeader` is 80 B),
+        // so round inward to avoid discarding bytes belonging to neighboring slots.
+        let start = (self.l1_data_ptr as usize) + slot * self.block_size;
+        let end = start + self.block_size;
+        let page_start = (start + 4095) & !4095;
+        let page_end = end & !4095;
+        if page_end <= page_start {
+            return false;
+        }
+        #[cfg(windows)]
+        unsafe {
+            let slice =
+                std::slice::from_raw_parts_mut(page_start as *mut u8, page_end - page_start);
+            windows::Win32::System::Memory::DiscardVirtualMemory(slice) == 0
+        }
+        #[cfg(not(windows))]
+        {
+            false
         }
     }
 
@@ -2139,9 +2175,51 @@ mod tests {
     #[test]
     fn test_paging_warm_flag_distinct() {
         assert_eq!(SHARED_MEM_FLAG_PAGING_WARM, 0x0000_0200);
+        assert_eq!(SHARED_MEM_FLAG_PAGING_DATA_SECTION, 0x0000_0400);
         assert_eq!(SHARED_MEM_FLAG_PAGING_WARM & SHARED_MEM_FLAG_L2_HIT, 0);
         assert_eq!(SHARED_MEM_FLAG_PAGING_WARM & SHARED_MEM_IO_CLASS_MASK, 0);
-        // Must not collide with WRITE_THROUGH (0x1), WRITE_BACK (0x2), DIRTY (0x4), INVALIDATE (0x8)
         assert_eq!(SHARED_MEM_FLAG_PAGING_WARM & 0x0000_000F, 0);
+        assert_eq!(SHARED_MEM_FLAG_PAGING_DATA_SECTION & SHARED_MEM_FLAG_PAGING_WARM, 0);
+        assert_eq!(SHARED_MEM_FLAG_PAGING_DATA_SECTION & SHARED_MEM_FLAG_L2_HIT, 0);
+        assert_eq!(SHARED_MEM_FLAG_PAGING_DATA_SECTION & SHARED_MEM_IO_CLASS_MASK, 0);
+        assert_eq!(SHARED_MEM_FLAG_PAGING_DATA_SECTION & 0x0000_000F, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_discard_l1_slot_if_invalid_preserves_neighbors() {
+        let name = format!("Local\\NovaCacheDiscardTest_{}", std::process::id());
+        let ring = SharedMemoryRing::create(&name, 8, 8, 4, 65536).expect("create ring");
+
+        // Non-uniform payloads bypass same-byte dedup so `l1_data_ptr` is actually written.
+        let d0: Vec<u8> = (0usize..65536).map(|i| (i.wrapping_mul(31) ^ 0xAA) as u8).collect();
+        let d1: Vec<u8> = (0usize..65536).map(|i| (i.wrapping_mul(37) ^ 0xBB) as u8).collect();
+        let d2: Vec<u8> = (0usize..65536).map(|i| (i.wrapping_mul(41) ^ 0xCC) as u8).collect();
+        let s0 = ring
+            .insert_l1_cache_returning_slot(3, 0, &d0, 100)
+            .0
+            .expect("slot 0");
+        let s1 = ring
+            .insert_l1_cache_returning_slot(3, 65536, &d1, 100)
+            .0
+            .expect("slot 1");
+        let s2 = ring
+            .insert_l1_cache_returning_slot(3, 131072, &d2, 100)
+            .0
+            .expect("slot 2");
+
+        // Must refuse to discard a still-valid slot.
+        assert!(!ring.discard_l1_slot_if_invalid(s1));
+
+        // After invalidation, interior pages of s1 discard cleanly and neighbors stay intact.
+        ring.invalidate_l1_slot(s1);
+        assert!(ring.discard_l1_slot_if_invalid(s1));
+
+        unsafe {
+            let b0 = std::slice::from_raw_parts(ring.l1_data_ptr.add(s0 * 65536), 65536);
+            let b2 = std::slice::from_raw_parts(ring.l1_data_ptr.add(s2 * 65536), 65536);
+            assert_eq!(b0, d0.as_slice(), "neighbor slot 0 corrupted");
+            assert_eq!(b2, d2.as_slice(), "neighbor slot 2 corrupted");
+        }
     }
 }

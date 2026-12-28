@@ -158,6 +158,9 @@ pub struct PrefetchJob {
     pub admit_to_l2: bool,
     /// Originating prefetch subsystem (used for read-only telemetry).
     pub source: PrefetchSource,
+    /// True when kernel confirmed `FileObject->SectionObjectPointer->DataSectionObject != NULL`
+    /// on a `PagingWarm` hint (safe to copy from RAM via `FILE_FLAG_RANDOM_ACCESS`).
+    pub has_data_section: bool,
     /// Monotonic ms timestamp when the job was enqueued (used for lead-time telemetry).
     pub enqueued_ms: u64,
 }
@@ -791,10 +794,10 @@ fn process_prefetch_job(
     if job.enqueued_ms > 0 {
         let age_ms = crate::orchestrator::monotonic_ms().saturating_sub(job.enqueued_ms);
         let max_age_ms = if job.source == PrefetchSource::PagingWarm {
-            if job.io_class == IoClass::SystemCode {
-                STALE_PAGING_WARM_HDD_MS
-            } else {
+            if job.has_data_section {
                 STALE_PAGING_WARM_RAM_MS
+            } else {
+                STALE_PAGING_WARM_HDD_MS
             }
         } else {
             STALE_HDD_JOB_MS
@@ -829,7 +832,7 @@ fn process_prefetch_job(
         let now_ms = crate::orchestrator::monotonic_ms();
         let in_disk_cooldown = now_ms
             < PAGING_WARM_DISK_COOLDOWN_UNTIL[vol_idx].load(std::sync::atomic::Ordering::Relaxed);
-        if job.io_class == IoClass::SystemCode || in_disk_cooldown {
+        if !job.has_data_section || in_disk_cooldown {
             let last_miss = state
                 .last_foreground_miss_ms
                 .load(std::sync::atomic::Ordering::Relaxed);
@@ -907,8 +910,10 @@ fn fetch_from_hdd(
         }
         // Data-mapped PagingWarm reads straight out of Windows DataSectionObject RAM via
         // FILE_FLAG_RANDOM_ACCESS (no HDD I/O, no read-ahead, no HDD mutex contention).
+        // Uses exact kernel `SectionObjectPointer->DataSectionObject != NULL` so SEC_IMAGE
+        // game executables/DLLs inside SteamLibrary never mis-route here.
         let use_cached_ram_read =
-            job.source == PrefetchSource::PagingWarm && job.io_class != IoClass::SystemCode;
+            job.source == PrefetchSource::PagingWarm && job.has_data_section;
         // At most 1 active HDD prefetch per spinning volume to prevent queue thrashing
         let vol_idx = (job.volume_id as usize).min(25);
         let _hdd_guard = if !use_cached_ram_read {
