@@ -12,9 +12,9 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FileIdType, GetFileSizeEx, GetFinalPathNameByHandleW, OpenFileById, ReadFile,
     SetFilePointerEx, FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING,
-    FILE_GENERIC_READ, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GETFINALPATHNAMEBYHANDLE_FLAGS,
-    OPEN_EXISTING,
+    FILE_FLAG_RANDOM_ACCESS, FILE_GENERIC_READ, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GETFINALPATHNAMEBYHANDLE_FLAGS, OPEN_EXISTING,
 };
 
 use crate::orchestrator::SlotLocation;
@@ -42,8 +42,13 @@ pub enum PrefetchSource {
 const UNOPENABLE_MAX_ENTRIES: usize = 4096;
 /// Maximum queue age before a speculative HDD prefetch job is dropped as stale.
 const STALE_HDD_JOB_MS: u64 = 150;
-/// Maximum queue age before a cold paging warm-up hint is dropped as stale.
-const STALE_PAGING_WARM_MS: u64 = 2000;
+/// Maximum queue age before a data-mapped PagingWarm hint is dropped (keeps reads inside DataSectionObject RAM).
+const STALE_PAGING_WARM_RAM_MS: u64 = 350;
+/// Maximum queue age before a SystemCode (SEC_IMAGE) PagingWarm hint is dropped.
+const STALE_PAGING_WARM_HDD_MS: u64 = 1000;
+/// Per-volume cooldown deadline (monotonic ms) triggered when a cached PagingWarm read unexpectedly hits disk (>= 5 ms).
+static PAGING_WARM_DISK_COOLDOWN_UNTIL: [std::sync::atomic::AtomicU64; 26] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 26];
 
 /// Exponential backoff TTL for persistently unopenable files (1m -> 5m -> 15m -> 30m).
 fn unopenable_ttl_ms(fail_count: u32) -> u64 {
@@ -291,6 +296,37 @@ fn open_handle_by_id(volume_id: u32, file_id: u64) -> Option<OwnedHandle> {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             FILE_FLAG_NO_BUFFERING,
+        )
+    }
+    .ok()?;
+
+    if handle.is_invalid() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    Some(OwnedHandle(handle))
+}
+
+#[cfg(windows)]
+fn open_handle_by_id_cached(volume_id: u32, file_id: u64) -> Option<OwnedHandle> {
+    if file_id == 0 {
+        return None;
+    }
+    let vol_handle = get_volume_root_handle(volume_id)?;
+    let desc = FILE_ID_DESCRIPTOR {
+        dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
+        Type: FileIdType,
+        Anonymous: FILE_ID_DESCRIPTOR_0 {
+            FileId: file_id as i64,
+        },
+    };
+    let handle = unsafe {
+        OpenFileById(
+            vol_handle,
+            &desc,
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            FILE_FLAG_RANDOM_ACCESS,
         )
     }
     .ok()?;
@@ -750,11 +786,16 @@ fn process_prefetch_job(
 
     // Stale-job guard: drop queued speculative HDD fetches (and SubblockFill) older than 150 ms
     // so workers always stay focused on the game's current loading phase.
-    // Cold paging warm-up hints tolerate a longer window (2000 ms).
+    // Data-mapped PagingWarm hints use a short 350 ms window so pages are still hot in DataSectionObject RAM;
+    // SystemCode (SEC_IMAGE) PagingWarm hints allow 1000 ms for idle-only NO_BUFFERING warm-up.
     if job.enqueued_ms > 0 {
         let age_ms = crate::orchestrator::monotonic_ms().saturating_sub(job.enqueued_ms);
         let max_age_ms = if job.source == PrefetchSource::PagingWarm {
-            STALE_PAGING_WARM_MS
+            if job.io_class == IoClass::SystemCode {
+                STALE_PAGING_WARM_HDD_MS
+            } else {
+                STALE_PAGING_WARM_RAM_MS
+            }
         } else {
             STALE_HDD_JOB_MS
         };
@@ -767,6 +808,8 @@ fn process_prefetch_job(
 
     // Leap HDD fallback is allowed ONLY for sequential streams while HDD is idle;
     // SubblockFill yields during active foreground HDD loading bursts;
+    // SystemCode (NO_BUFFERING) PagingWarm — and data-mapped PagingWarm during a disk-miss cooldown —
+    // yield to active foreground HDD misses;
     // non-game speculative prefetch also yields to active foreground misses (< 25 ms).
     if job.source == PrefetchSource::SubblockFill {
         let last_miss = state
@@ -780,6 +823,25 @@ fn process_prefetch_job(
                 .record_worker_skip_hdd_busy(job.source, false, false);
             cancel_inflight_all(state, &remaining);
             return;
+        }
+    } else if job.source == PrefetchSource::PagingWarm {
+        let vol_idx = (job.volume_id as usize).min(25);
+        let now_ms = crate::orchestrator::monotonic_ms();
+        let in_disk_cooldown = now_ms
+            < PAGING_WARM_DISK_COOLDOWN_UNTIL[vol_idx].load(std::sync::atomic::Ordering::Relaxed);
+        if job.io_class == IoClass::SystemCode || in_disk_cooldown {
+            let last_miss = state
+                .last_foreground_miss_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if last_miss > job.enqueued_ms && now_ms.saturating_sub(last_miss) < 150 {
+                state.prefetch_telemetry.record_worker_skip_hdd_busy(
+                    job.source,
+                    remaining.len() > 1,
+                    false,
+                );
+                cancel_inflight_all(state, &remaining);
+                return;
+            }
         }
     } else if job.source == PrefetchSource::Leap {
         let last_miss = state
@@ -843,17 +905,30 @@ fn fetch_from_hdd(
             cancel_inflight_all(state, remaining);
             return;
         }
+        // Data-mapped PagingWarm reads straight out of Windows DataSectionObject RAM via
+        // FILE_FLAG_RANDOM_ACCESS (no HDD I/O, no read-ahead, no HDD mutex contention).
+        let use_cached_ram_read =
+            job.source == PrefetchSource::PagingWarm && job.io_class != IoClass::SystemCode;
         // At most 1 active HDD prefetch per spinning volume to prevent queue thrashing
         let vol_idx = (job.volume_id as usize).min(25);
-        let Some(_hdd_guard) = state.hdd_prefetch_locks[vol_idx].try_lock() else {
-            state
-                .prefetch_telemetry
-                .record_worker_skip_hdd_lock_busy(job.source);
-            cancel_inflight_all(state, remaining);
-            return;
+        let _hdd_guard = if !use_cached_ram_read {
+            let Some(g) = state.hdd_prefetch_locks[vol_idx].try_lock() else {
+                state
+                    .prefetch_telemetry
+                    .record_worker_skip_hdd_lock_busy(job.source);
+                cancel_inflight_all(state, remaining);
+                return;
+            };
+            Some(g)
+        } else {
+            None
         };
 
-        let file = match open_handle_by_id(job.volume_id, job.file_object) {
+        let file = match if use_cached_ram_read {
+            open_handle_by_id_cached(job.volume_id, job.file_object)
+        } else {
+            open_handle_by_id(job.volume_id, job.file_object)
+        } {
             Some(h) => h,
             None => {
                 mark_file_unopenable(
@@ -986,15 +1061,37 @@ fn fetch_from_hdd(
                 gens[i] = state.snapshot_gen(target[start_idx + i].1, job.volume_id, job.file_object);
             }
 
-            let bytes_read =
-                match read_unbuffered_at(file.0, batch_offset, &mut buf.as_mut_slice()[..total_bytes], total_bytes) {
-                    Some(n) if n > 0 => n,
-                    _ => {
-                        state.prefetch_telemetry.record_worker_hdd_error(job.source);
-                        cancel_inflight_all(state, &target[start_idx..start_idx + run_blocks]);
-                        return;
-                    }
-                };
+            let read_len = if use_cached_ram_read {
+                total_bytes.min((file_size - batch_offset) as usize)
+            } else {
+                total_bytes
+            };
+            let t0 = if use_cached_ram_read {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            let bytes_read = match read_unbuffered_at(
+                file.0,
+                batch_offset,
+                &mut buf.as_mut_slice()[..total_bytes],
+                read_len,
+            ) {
+                Some(n) if n > 0 => n,
+                _ => {
+                    state.prefetch_telemetry.record_worker_hdd_error(job.source);
+                    cancel_inflight_all(state, &target[start_idx..start_idx + run_blocks]);
+                    return;
+                }
+            };
+            if let Some(started) = t0 {
+                if started.elapsed().as_millis() >= 5 {
+                    PAGING_WARM_DISK_COOLDOWN_UNTIL[vol_idx].store(
+                        crate::orchestrator::monotonic_ms().saturating_add(500),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+            }
 
             let slice = buf.as_slice();
             let ready_ms = crate::orchestrator::monotonic_ms();
@@ -1119,14 +1216,33 @@ fn fetch_from_hdd(
                 }
 
                 let (exp_bg, exp_fg) = state.snapshot_gen(bid, job.volume_id, job.file_object);
-                let bytes_read = match read_unbuffered_at(file.0, blk_off, buf.as_mut_slice(), block_size) {
-                    Some(n) if n > 0 => n,
-                    _ => {
-                        state.prefetch_telemetry.record_worker_hdd_error(job.source);
-                        state.prefetch_telemetry.cancel_inflight(bid);
-                        continue;
-                    }
+                let read_len = if use_cached_ram_read {
+                    block_size.min((file_size - blk_off) as usize)
+                } else {
+                    block_size
                 };
+                let t0 = if use_cached_ram_read {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
+                let bytes_read =
+                    match read_unbuffered_at(file.0, blk_off, buf.as_mut_slice(), read_len) {
+                        Some(n) if n > 0 => n,
+                        _ => {
+                            state.prefetch_telemetry.record_worker_hdd_error(job.source);
+                            state.prefetch_telemetry.cancel_inflight(bid);
+                            continue;
+                        }
+                    };
+                if let Some(started) = t0 {
+                    if started.elapsed().as_millis() >= 5 {
+                        PAGING_WARM_DISK_COOLDOWN_UNTIL[vol_idx].store(
+                            crate::orchestrator::monotonic_ms().saturating_add(500),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
+                }
                 let copy_len = bytes_read.min(block_size).min((file_size - blk_off) as usize);
                 if copy_len == 0 {
                     state.prefetch_telemetry.cancel_inflight(bid);
@@ -1307,5 +1423,52 @@ mod tests {
         assert_eq!(unopenable_ttl_ms(3), 900_000);
         assert_eq!(unopenable_ttl_ms(4), 1_800_000);
         assert_eq!(unopenable_ttl_ms(10), 1_800_000);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_open_handle_by_id_cached_reads_exact_bytes() {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+
+        let dir = std::env::temp_dir().join("novacache_open_by_id_cached_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let path_str = dir.to_string_lossy();
+        let drive_byte = path_str.as_bytes()[0].to_ascii_uppercase();
+        let volume_id = (drive_byte - b'A') as u32;
+
+        // 70 KB + 137 B tests both an aligned 64 KB block and an unaligned EOF tail
+        let file_path = dir.join("cached_tail.bin");
+        let expected: Vec<u8> = (0usize..(70 * 1024 + 137))
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 7)) & 0xFF) as u8)
+            .collect();
+        std::fs::write(&file_path, &expected).unwrap();
+
+        let f = std::fs::File::open(&file_path).unwrap();
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info).unwrap() };
+        let file_id = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+        drop(f);
+
+        let h = open_handle_by_id_cached(volume_id, file_id)
+            .expect("open_handle_by_id_cached failed");
+        let mut buf = AlignedBuffer::new(65536).unwrap();
+
+        let n0 = read_unbuffered_at(h.0, 0, buf.as_mut_slice(), 65536)
+            .expect("cached block 0 read failed");
+        assert_eq!(n0, 65536);
+        assert_eq!(&buf.as_slice()[..n0], &expected[..65536]);
+
+        let tail_len = expected.len() - 65536;
+        let n1 = read_unbuffered_at(h.0, 65536, buf.as_mut_slice(), tail_len)
+            .expect("cached EOF tail read failed");
+        assert_eq!(n1, tail_len);
+        assert_eq!(&buf.as_slice()[..n1], &expected[65536..]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
