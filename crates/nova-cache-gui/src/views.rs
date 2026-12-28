@@ -6,7 +6,7 @@ use eframe::egui::{
 use crate::drives::{format_gb, DriveInfo};
 use crate::ipc_client::{AppConfig, AppFlushStatus, AppStats, IpcCommand, VolumeInfo};
 use crate::theme::{self, MetricIcon, NavIconKind, Palette};
-use crate::{NavTab, NovaCacheApp, TestMode, TestModeAction};
+use crate::{NavTab, NovaCacheApp, TestModeAction};
 
 #[derive(Clone)]
 pub struct UiSnapshot {
@@ -131,7 +131,7 @@ pub fn render_app(app: &mut NovaCacheApp, ctx: &egui::Context, p: &Palette, snap
                     NavTab::Overview => render_overview(app, ui, p, snapshot),
                     NavTab::Storage => render_storage(app, ui, p, snapshot),
                     NavTab::Volumes => render_volumes(app, ui, p, snapshot),
-                    NavTab::Diagnostics => render_diagnostics(app, ui, p, snapshot),
+                    NavTab::Statistics => render_statistics(app, ui, p, snapshot),
                     NavTab::Settings => render_settings(app, ui, p, snapshot),
                 });
             render_footer(ui, p);
@@ -158,9 +158,9 @@ fn render_navigation(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, sna
             (NavTab::Storage, "Storage & Cache", NavIconKind::Storage, needs_l2),
             (NavTab::Volumes, "Volumes", NavIconKind::Volumes, needs_volumes),
             (
-                NavTab::Diagnostics,
-                "Diagnostics",
-                NavIconKind::Diagnostics,
+                NavTab::Statistics,
+                "Statistics",
+                NavIconKind::Statistics,
                 false,
             ),
             (NavTab::Settings, "Settings", NavIconKind::Settings, false),
@@ -223,7 +223,7 @@ fn render_page_header(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, sn
         NavTab::Overview => "Overview",
         NavTab::Storage => "Storage & Cache",
         NavTab::Volumes => "Volumes",
-        NavTab::Diagnostics => "Diagnostics & Benchmarks",
+        NavTab::Statistics => "Statistics",
         NavTab::Settings => "Settings",
     };
     ui.add_space(3.0);
@@ -1637,204 +1637,612 @@ fn render_volumes(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: 
     });
 }
 
-fn render_diagnostics(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: &UiSnapshot) {
-    let running = app.bench_rx.is_some();
-    let diag_h = 98.0;
+fn format_bytes_compact(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
 
-    ui.columns(2, |cols| {
-        theme::card_frame(p).show(&mut cols[0], |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.set_min_height(diag_h);
-            ui.label(theme::heading_text("Drive Integrity Check", 16.0, p.text_primary));
-            ui.add_space(6.0);
-            ui.label(theme::body_text(
-                "Check reads and writes on all mounted drives with memtest.exe.",
-                13.0,
-                p.text_secondary,
-            ));
-            ui.add_space(6.0);
-            let btn_label = if running && app.test_mode == TestMode::Performance {
-                "Checking Drives..."
-            } else {
-                "Check All Drives"
-            };
-            if ui
-                .horizontal(|ui| ui.add_enabled(!running, theme::primary_button(p, btn_label)))
-                .inner
-                .clicked()
-            {
-                app.launch_memtest(ui.ctx());
-            }
-        });
+fn format_mb_compact(mb: u64) -> String {
+    if mb >= 1024 {
+        format!("{:.2} GB", mb as f64 / 1024.0)
+    } else {
+        format!("{mb} MB")
+    }
+}
 
-        theme::card_frame(p).show(&mut cols[1], |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.set_min_height(diag_h);
-            ui.label(theme::heading_text("L2 Speed Benchmark", 16.0, p.text_primary));
-            ui.add_space(6.0);
-            ui.label(theme::body_text(
-                "Measure throughput on the active L2 drive with nova-bench.exe.",
-                13.0,
-                p.text_secondary,
-            ));
-            ui.add_space(6.0);
-            let btn_label = if running && app.test_mode == TestMode::Benchmark {
-                "Benchmark Running..."
-            } else {
-                "Benchmark L2 Speed"
-            };
-            if ui
-                .horizontal(|ui| ui.add_enabled(!running, theme::secondary_button(p, btn_label)))
-                .inner
-                .clicked()
-            {
-                app.launch_bench(ui.ctx(), &snap.config);
-            }
-        });
+fn defrag_phase_badge(enabled: bool, phase: &str, p: &Palette) -> (&'static str, Color32, Color32) {
+    if !enabled {
+        ("Disabled", p.text_secondary, p.tint_slate)
+    } else {
+        match phase {
+            "defragmenting" => ("Active (Micro-Chunks)", p.emerald, p.tint_emerald),
+            "scanning" => ("Scanning", p.accent_cyan, p.tint_cyan),
+            "yielded_busy" => ("Yielded — HDD Busy", p.amber, p.tint_amber),
+            "vss_grace_window" => ("VSS Grace Window", p.amber, p.tint_amber),
+            "thermal_pause" => ("Thermal Pause", p.coral, p.tint_coral),
+            "quiet_hours" => ("Quiet Hours", p.text_secondary, p.tint_slate),
+            "budget_reached" => ("Daily Budget Reached", p.text_secondary, p.tint_slate),
+            _ => ("Idle", p.accent_cyan, p.tint_cyan),
+        }
+    }
+}
+
+fn render_statistics(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette, snap: &UiSnapshot) {
+    let stats = &snap.stats;
+    let df_cfg = snap.defrag_config.clone().unwrap_or_default();
+    let df_st = snap.defrag_status.clone().unwrap_or_default();
+    let compact = ui.ctx().screen_rect().height() <= 640.0;
+    ui.spacing_mut().item_spacing = Vec2::new(12.0, if compact { 8.0 } else { 10.0 });
+    let panel = theme::card_frame(p).inner_margin(Margin::symmetric(16, if compact { 9 } else { 11 }));
+
+    let total_reads = stats.driver_cache_hits.saturating_add(stats.driver_total_reads);
+    let hit_rate = if total_reads > 0 {
+        (stats.driver_cache_hits as f64 / total_reads as f64) * 100.0
+    } else {
+        0.0
+    };
+    let paging_hits = stats
+        .paging_l1_hit_irps
+        .saturating_add(stats.paging_l2_hit_irps);
+    let paging_hit_str = if stats.paging_read_irps > 0 {
+        format!(
+            "{:.1}%",
+            (paging_hits as f64 / stats.paging_read_irps as f64) * 100.0
+        )
+    } else {
+        "—".to_string()
+    };
+    let boost_col = if stats.perf_multiplier > 1.01 {
+        p.emerald
+    } else if stats.perf_multiplier < 0.99 {
+        p.coral
+    } else {
+        p.text_primary
+    };
+    let boost_sub = if stats.effective_read_mbps > 0.0 && stats.baseline_read_mbps > 0.0 {
+        format!(
+            "{} vs {}",
+            format_throughput(stats.effective_read_mbps),
+            format_throughput(stats.baseline_read_mbps)
+        )
+    } else {
+        format!(
+            "L1 {}  ·  HDD {}",
+            latency(stats.l1_read_latency_us),
+            latency(stats.hdd_read_latency_us)
+        )
+    };
+
+    // Top 4-column KPI strip
+    let metrics = [
+        (
+            "SPEED BOOST",
+            format_speed_boost(stats.perf_multiplier),
+            boost_col,
+            boost_sub,
+            MetricIcon::Boost,
+        ),
+        (
+            "CACHE HIT RATE",
+            format!("{hit_rate:.1}%"),
+            p.violet,
+            format!(
+                "Hits: {}  ·  HDD: {}",
+                theme::format_count(stats.driver_cache_hits),
+                theme::format_count(stats.driver_total_reads)
+            ),
+            MetricIcon::HitRate(hit_rate as f32 / 100.0),
+        ),
+        (
+            "PAGING HIT RATE",
+            paging_hit_str,
+            p.accent_cyan,
+            format!(
+                "L1 {}  ·  L2 {}",
+                format_bytes_compact(stats.paging_l1_hit_bytes),
+                format_bytes_compact(stats.paging_l2_hit_bytes)
+            ),
+            MetricIcon::Requests,
+        ),
+        (
+            "DEFRAG MOVED (TODAY)",
+            format_mb_compact(df_st.daily_moved_mb),
+            p.emerald,
+            format!(
+                "{} files  ·  -{} frags",
+                theme::format_count(df_st.total_files_optimized),
+                theme::format_count(df_st.total_fragments_reduced)
+            ),
+            MetricIcon::Compression,
+        ),
+    ];
+    ui.columns(4, |cols| {
+        for (col, (label, value, color, subtitle, icon)) in cols.iter_mut().zip(metrics) {
+            panel.show(col, |ui| {
+                ui.set_min_width(ui.available_width());
+                theme::kpi_cell(ui, p, label, &value, color, &subtitle);
+                theme::metric_icon(ui, p, icon, color);
+            });
+        }
     });
 
-    ui.add_space(8.0);
-
-    theme::card_frame(p).show(ui, |ui| {
+    // Card 1: Caching Acceleration
+    panel.show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
-            let title = match app.test_mode {
-                TestMode::Performance => "Drive Check Output",
-                TestMode::Benchmark => "L2 Benchmark Output",
-                TestMode::None => "Console Output",
+            ui.label(theme::heading_text(
+                "Caching Acceleration",
+                16.0,
+                p.text_primary,
+            ));
+            let (badge_txt, badge_fg, badge_bg) = if !snap.connected {
+                ("Offline", p.text_secondary, p.tint_slate)
+            } else if stats.l2_state.eq_ignore_ascii_case("online") {
+                ("L2 Online", p.emerald, p.tint_emerald)
+            } else if !stats.l2_state.is_empty() {
+                ("L2 Degraded", p.amber, p.tint_amber)
+            } else {
+                ("Active", p.accent_cyan, p.tint_cyan)
             };
-            ui.label(theme::heading_text(title, 16.0, p.text_primary));
-            if running {
-                theme::pill_badge(ui, "Running", p.accent_cyan, p.tint_cyan);
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !app.bench_output.is_empty() && !running {
-                    if ui.add(theme::secondary_button(p, "Clear")).clicked() {
-                        app.bench_output.clear();
-                    }
-                    if ui.add(theme::secondary_button(p, "Copy Results")).clicked() {
-                        let text = app.bench_output.iter().cloned().collect::<Vec<_>>().join("\n");
-                        ui.ctx().copy_text(text);
-                        app.show_toast("Results copied to clipboard.", false);
-                    }
-                }
-            });
+            theme::pill_badge(ui, badge_txt, badge_fg, badge_bg);
         });
-        ui.add_space(5.0);
+        ui.add_space(6.0);
 
-        theme::terminal_frame(p).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.set_min_height(210.0);
-            if app.bench_output.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(62.0);
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 19.0, p.tint_violet);
-                    theme::paint_nav_icon(ui.painter(), r, NavIconKind::Diagnostics, p.violet);
-                    ui.label(theme::heading_text("Ready to run", 16.0, p.text_primary));
+        ui.columns(2, |cols| {
+            // Left: Paging & I/O Acceleration
+            let ui_l = &mut cols[0];
+            ui_l.label(theme::semibold_text(
+                "Paging & I/O Acceleration",
+                13.0,
+                p.text_primary,
+            ));
+            ui_l.add_space(3.0);
+            let throughput_str = if stats.effective_read_mbps > 0.0 || stats.baseline_read_mbps > 0.0 {
+                format!(
+                    "{} vs {}",
+                    format_throughput(stats.effective_read_mbps),
+                    format_throughput(stats.baseline_read_mbps)
+                )
+            } else {
+                "—".to_string()
+            };
+            counter_row(ui_l, p, "Read Throughput", &throughput_str);
+            counter_row(
+                ui_l,
+                p,
+                "Latency (L1 / HDD R / W)",
+                &format!(
+                    "{} / {} / {}",
+                    latency(stats.l1_read_latency_us),
+                    latency(stats.hdd_read_latency_us),
+                    latency(stats.hdd_write_latency_us)
+                ),
+            );
+            counter_row(
+                ui_l,
+                p,
+                "Paging Reads",
+                &format!(
+                    "{} ({})",
+                    theme::format_count(stats.paging_read_irps),
+                    format_bytes_compact(stats.paging_read_bytes)
+                ),
+            );
+            counter_row(
+                ui_l,
+                p,
+                "Paging L1 Hits",
+                &format!(
+                    "{} ({})",
+                    theme::format_count(stats.paging_l1_hit_irps),
+                    format_bytes_compact(stats.paging_l1_hit_bytes)
+                ),
+            );
+            counter_row(
+                ui_l,
+                p,
+                "Paging L2 Hits",
+                &format!(
+                    "{} ({})",
+                    theme::format_count(stats.paging_l2_hit_irps),
+                    format_bytes_compact(stats.paging_l2_hit_bytes)
+                ),
+            );
+            counter_row(
+                ui_l,
+                p,
+                "Paging Warmed Chunks",
+                &theme::format_count(stats.paging_warm_chunks),
+            );
+            let bypass_pct = if stats.paging_read_irps > 0 {
+                format!(
+                    " ({:.1}%)",
+                    (stats.paging_bypass_irps as f64 / stats.paging_read_irps as f64) * 100.0
+                )
+            } else {
+                String::new()
+            };
+            counter_row(
+                ui_l,
+                p,
+                "Paging Bypassed IRPs",
+                &format!("{}{}", theme::format_count(stats.paging_bypass_irps), bypass_pct),
+            );
+            counter_row(
+                ui_l,
+                p,
+                "Oversized Reads",
+                &format!(
+                    "{} ({})",
+                    theme::format_count(stats.oversized_read_irps),
+                    format_bytes_compact(stats.oversized_read_bytes)
+                ),
+            );
+
+            // Right: Cache Tiers, Prefetch & Compression
+            let ui_r = &mut cols[1];
+            ui_r.label(theme::semibold_text(
+                "Cache Tiers, Prefetch & Compression",
+                13.0,
+                p.text_primary,
+            ));
+            ui_r.add_space(3.0);
+
+            let l1_ratio = if stats.l1_total_blocks > 0 {
+                (stats.l1_block_count as f32 / stats.l1_total_blocks as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let l1_used_mb = (stats.l1_block_count.saturating_mul(64)) / 1024;
+            let l1_tot_mb = (stats.l1_total_blocks.saturating_mul(64)) / 1024;
+            counter_row(
+                ui_r,
+                p,
+                "L1 RAM Usage",
+                &format!(
+                    "{} / {} ({:.0}%)",
+                    format_mb_compact(l1_used_mb),
+                    format_mb_compact(l1_tot_mb),
+                    l1_ratio * 100.0
+                ),
+            );
+            theme::progress_bar(ui_r, p, l1_ratio, p.violet, 5.0);
+            ui_r.add_space(4.0);
+
+            let l2_ratio = if stats.l2_total_blocks > 0 {
+                (stats.l2_block_count as f32 / stats.l2_total_blocks as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let l2_used_mb = (stats.l2_block_count.saturating_mul(64)) / 1024;
+            let l2_tot_mb = (stats.l2_total_blocks.saturating_mul(64)) / 1024;
+            counter_row(
+                ui_r,
+                p,
+                "L2 SSD Usage",
+                &format!(
+                    "{} / {} ({:.1}%)",
+                    format_mb_compact(l2_used_mb),
+                    format_mb_compact(l2_tot_mb),
+                    l2_ratio * 100.0
+                ),
+            );
+            theme::progress_bar(ui_r, p, l2_ratio, p.accent_cyan, 5.0);
+            ui_r.add_space(4.0);
+
+            let pf_total = stats.prefetch_useful.saturating_add(stats.prefetch_wasted);
+            let pf_acc = if pf_total > 0 {
+                format!("{:.1}%", (stats.prefetch_useful as f64 / pf_total as f64) * 100.0)
+            } else {
+                "—".to_string()
+            };
+            counter_row(
+                ui_r,
+                p,
+                "Prefetch Ops / Useful / Wasted",
+                &format!(
+                    "{} / {} / {}",
+                    theme::format_count(stats.prefetch_ops),
+                    theme::format_count(stats.prefetch_useful),
+                    theme::format_count(stats.prefetch_wasted)
+                ),
+            );
+            counter_row(ui_r, p, "Prefetch Accuracy", &pf_acc);
+            counter_row(
+                ui_r,
+                p,
+                "LZ4 Compressed / Saved",
+                &format!(
+                    "{} ({})",
+                    theme::format_count(stats.l2_compressed_blocks),
+                    saved_space(stats.l2_bytes_saved)
+                ),
+            );
+            counter_row(
+                ui_r,
+                p,
+                "Ghost Hits (B1 / B2)",
+                &format!(
+                    "{} / {}",
+                    theme::format_count(stats.ghost_hits_b1),
+                    theme::format_count(stats.ghost_hits_b2)
+                ),
+            );
+            counter_row(
+                ui_r,
+                p,
+                "Evictions",
+                &theme::format_count(stats.evictions),
+            );
+        });
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(theme::semibold_text(
+            "Per-Volume Acceleration",
+            13.0,
+            p.text_primary,
+        ));
+        ui.add_space(3.0);
+        if snap.volumes.is_empty() {
+            ui.label(theme::body_text(
+                "No cached volumes configured yet.",
+                12.0,
+                p.text_muted,
+            ));
+        } else {
+            for vol in &snap.volumes {
+                let vol_total = vol.hits.saturating_add(vol.reads);
+                let l2_mb = (vol.l2_blocks.saturating_mul(64)) / 1024;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let letter = volume_letter(&vol.volume)
+                        .map(|c| format!("{c}:"))
+                        .unwrap_or_else(|| vol.volume.clone());
+                    ui.label(theme::bold_text(letter, 13.0, p.text_primary));
+                    if vol.enabled {
+                        theme::pill_badge(ui, "Active", p.emerald, p.tint_emerald);
+                    } else {
+                        theme::pill_badge(ui, "Paused", p.amber, p.tint_amber);
+                    }
+                    if !vol.workload_profile.is_empty() {
+                        ui.label(theme::body_text(&vol.workload_profile, 12.0, p.text_muted));
+                    }
+                    ui.label(theme::bold_text(
+                        format!("Hit {:.1}%", vol.hit_rate_pct),
+                        12.0,
+                        p.violet,
+                    ));
                     ui.label(theme::body_text(
-                        "Results will appear here when you start a test.", 13.0,
-                        p.text_muted,
+                        format!(
+                            "{} / {}",
+                            theme::format_count(vol.hits),
+                            theme::format_count(vol_total)
+                        ),
+                        12.0,
+                        p.text_secondary,
+                    ));
+                    ui.label(theme::body_text(
+                        format!("Seq {:.1}%", vol.seq_ratio_pct),
+                        12.0,
+                        p.text_secondary,
+                    ));
+                    ui.label(theme::body_text(
+                        format!("L2 {}", format_mb_compact(l2_mb)),
+                        12.0,
+                        p.accent_cyan,
                     ));
                 });
-            } else {
-                let line_count = app.bench_output.len();
-                egui::ScrollArea::vertical()
-                    .max_height(340.0)
-                    .stick_to_bottom(true)
-                    .show_rows(ui, 17.0, line_count, |ui, row_range| {
-                        for idx in row_range {
-                            let Some(line) = app.bench_output.get(idx) else {
-                                continue;
-                            };
-                            let color = if line.contains("DATA CORRUPTED") || line.contains("FAIL")
-                            {
-                                p.coral
-                            } else if line.contains("DATA OK")
-                                || line.contains("PASS")
-                                || line.contains("complete")
-                            {
-                                p.emerald
-                            } else if line.contains("MB/s")
-                                || line.contains("GB/s")
-                                || line.contains("IOPS")
-                            {
-                                p.accent_cyan
-                            } else if line.contains("===") || line.contains("NovaCache") {
-                                p.text_primary
-                            } else {
-                                p.text_secondary
-                            };
-                            ui.label(
-                                egui::RichText::new(line)
-                                    .color(color)
-                                    .monospace()
-                                    .size(13.0),
-                            );
-                        }
-                    });
             }
-        });
+        }
     });
 
-    if !app.corrupted_drives.is_empty() {
-        ui.add_space(8.0);
-        theme::warning_card_frame(p, p.coral).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            let list = app
-                .corrupted_drives
-                .iter()
-                .map(|c| format!("{}:\\", c))
-                .collect::<Vec<_>>()
-                .join(", ");
-            ui.label(theme::bold_text(
-                format!("Data corruption detected on: {}", list),
-                15.0,
-                p.coral,
+    // Card 2: HDD Defragmentation Statistics
+    panel.show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        let (phase_label, phase_fg, phase_bg) =
+            defrag_phase_badge(df_cfg.enabled, &df_st.phase, p);
+        ui.horizontal(|ui| {
+            ui.label(theme::heading_text(
+                "HDD Defragmentation Statistics",
+                16.0,
+                p.text_primary,
             ));
-            ui.label(theme::body_text(
-                "Run chkdsk to repair filesystem errors.",
-                13.0,
-                p.text_secondary,
-            ));
-            ui.add_space(8.0);
-            let mut repair_drive = None;
-            let mut reboot_now = false;
-            ui.horizontal_wrapped(|ui| {
-                for &drive in &app.corrupted_drives {
-                    if ui
-                        .add(theme::danger_button(
-                            p,
-                            &format!("Repair {}:\\ (chkdsk)", drive),
-                        ))
-                        .clicked()
-                    {
-                        repair_drive = Some(drive);
-                    }
-                }
-                if app.needs_reboot
-                    && ui
-                        .add(theme::danger_button(p, "Reboot for Repair"))
-                        .clicked()
+            theme::pill_badge(ui, phase_label, phase_fg, phase_bg);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_scan = snap.connected && df_cfg.enabled;
+                if ui
+                    .add_enabled(
+                        can_scan,
+                        theme::secondary_button_enabled(p, "Scan Now (Idle)", can_scan),
+                    )
+                    .clicked()
                 {
-                    reboot_now = true;
+                    let _ = app.command_tx.send(IpcCommand::TriggerDefragScan);
                 }
             });
-            if let Some(drive) = repair_drive {
-                if launch_elevated_chkdsk(drive) {
-                    app.show_toast(format!("Elevated chkdsk {}:\\ /f /r launched.", drive), false);
-                } else {
-                    app.show_toast(format!("Failed to launch elevated chkdsk for {}:\\.", drive), true);
-                }
-            }
-            if reboot_now {
-                match crate::system_mode::reboot_system_now("NovaCache: Rebooting to repair disk errors") {
-                    Ok(()) => app.show_toast("System will reboot in 10 seconds...", false),
-                    Err(e) => app.show_toast(e, true),
-                }
-            }
         });
-    }
+        ui.add_space(6.0);
+
+        let budget_mb = df_st
+            .daily_budget_mb
+            .max((df_cfg.daily_move_budget_gb as u64) * 1024);
+        let budget_ratio = if budget_mb > 0 {
+            (df_st.daily_moved_mb as f32 / budget_mb as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        counter_row(
+            ui,
+            p,
+            "Daily Move Budget",
+            &format!(
+                "{} / {} ({:.1}%)",
+                format_mb_compact(df_st.daily_moved_mb),
+                format_mb_compact(budget_mb),
+                budget_ratio * 100.0
+            ),
+        );
+        theme::progress_bar(ui, p, budget_ratio, p.emerald, 5.0);
+        ui.add_space(6.0);
+
+        ui.columns(2, |cols| {
+            let ui_l = &mut cols[0];
+            counter_row(
+                ui_l,
+                p,
+                "Files Optimized",
+                &theme::format_count(df_st.total_files_optimized),
+            );
+            counter_row(
+                ui_l,
+                p,
+                "Fragments Reduced",
+                &theme::format_count(df_st.total_fragments_reduced),
+            );
+            counter_row(
+                ui_l,
+                p,
+                "Co-location Groups Packed",
+                &theme::format_count(df_st.colocation_groups_packed),
+            );
+            counter_row(
+                ui_l,
+                p,
+                "Active Volume",
+                df_st.active_volume.as_deref().unwrap_or("None"),
+            );
+
+            let ui_r = &mut cols[1];
+            let vss_str = if df_st.vss_paused {
+                format!(
+                    "Paused ({}m / {}h max)",
+                    df_st.vss_paused_secs / 60,
+                    df_st.vss_max_pause_secs / 3600
+                )
+            } else if df_st.vss_grace_remaining_secs > 0 {
+                format!("Grace ({}m left)", df_st.vss_grace_remaining_secs / 60)
+            } else {
+                "Normal".to_string()
+            };
+            counter_row(ui_r, p, "VSS Guard", &vss_str);
+            counter_row(
+                ui_r,
+                p,
+                "Windows ScheduledDefrag",
+                if df_st.windows_defrag_disabled {
+                    "Managed by Nova"
+                } else {
+                    "Default (Windows)"
+                },
+            );
+            counter_row(
+                ui_r,
+                p,
+                "Policy",
+                &format!(
+                    "{}s idle · {} MB chunk · ≤{}°C",
+                    df_cfg.idle_cooldown_secs, df_cfg.chunk_size_mb, df_cfg.max_hdd_temp_c
+                ),
+            );
+            counter_row(
+                ui_r,
+                p,
+                "Features",
+                &format!(
+                    "ZBR {} · Co-loc {}",
+                    if df_cfg.enable_zbr_zoning { "On" } else { "Off" },
+                    if df_cfg.enable_colocation { "On" } else { "Off" }
+                ),
+            );
+        });
+
+        if let Some(reason) = &df_st.last_yield_reason {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(theme::semibold_text("Last Pause / Yield:", 12.0, p.amber));
+                ui.label(theme::body_text(reason, 12.0, p.text_secondary));
+            });
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(theme::semibold_text(
+            "Per-Volume HDD Defrag Status",
+            13.0,
+            p.text_primary,
+        ));
+        ui.add_space(3.0);
+        if df_st.volumes.is_empty() {
+            ui.label(theme::body_text(
+                "No HDD defrag volume status reported yet.",
+                12.0,
+                p.text_muted,
+            ));
+        } else {
+            for v in &df_st.volumes {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(theme::bold_text(&v.volume, 13.0, p.text_primary));
+                    if v.eligible {
+                        theme::pill_badge(ui, "Eligible CMR HDD", p.emerald, p.tint_emerald);
+                    } else {
+                        theme::pill_badge(ui, "Blocked", p.coral, p.tint_coral);
+                    }
+                    let fs_media = format!(
+                        "{} · {}",
+                        if v.is_ntfs { "NTFS" } else { "Non-NTFS" },
+                        if v.is_hdd { "HDD" } else { "SSD/Other" }
+                    );
+                    ui.label(theme::body_text(fs_media, 12.0, p.text_secondary));
+                    if v.is_smr_suspected {
+                        theme::pill_badge(ui, "SMR?", p.amber, p.tint_amber);
+                    }
+                    if let Some(temp) = v.temperature_c {
+                        ui.label(theme::body_text(format!("{temp}°C"), 12.0, p.text_secondary));
+                    }
+                    if v.free_pct > 0.0 {
+                        ui.label(theme::body_text(
+                            format!("{:.1}% free", v.free_pct),
+                            12.0,
+                            p.text_secondary,
+                        ));
+                    }
+                    ui.label(theme::body_text(
+                        format!("VSS: {}", v.existing_vss_snapshots),
+                        12.0,
+                        p.text_secondary,
+                    ));
+                    ui.label(theme::body_text(
+                        format!(
+                            "Moved: {} ({} files, -{} frags)",
+                            format_bytes_compact(v.bytes_moved),
+                            theme::format_count(v.files_optimized),
+                            theme::format_count(v.fragments_reduced)
+                        ),
+                        12.0,
+                        p.text_primary,
+                    ));
+                    if let Some(reason) = &v.block_reason {
+                        ui.label(theme::body_text(reason, 11.5, p.coral));
+                    }
+                });
+            }
+        }
+    });
 }
 
 fn render_startup_setup_screen(app: &mut NovaCacheApp, ui: &mut egui::Ui, p: &Palette) {
@@ -2962,34 +3370,4 @@ fn volume_letter(s: &str) -> Option<char> {
 
 fn path_matches_drive(path: &str, letter: char) -> bool {
     volume_letter(path) == Some(letter.to_ascii_uppercase())
-}
-
-fn launch_elevated_chkdsk(drive: char) -> bool {
-    #[cfg(windows)]
-    {
-        use windows::core::PCWSTR;
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-        let op: Vec<u16> = "runas\0".encode_utf16().collect();
-        let file: Vec<u16> = "cmd.exe\0".encode_utf16().collect();
-        let args_str = format!("/k chkdsk {}: /f /r\0", drive.to_ascii_uppercase());
-        let args: Vec<u16> = args_str.encode_utf16().collect();
-        let res = unsafe {
-            ShellExecuteW(
-                None,
-                PCWSTR(op.as_ptr()),
-                PCWSTR(file.as_ptr()),
-                PCWSTR(args.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        res.0 as isize > 32
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = drive;
-        false
-    }
 }

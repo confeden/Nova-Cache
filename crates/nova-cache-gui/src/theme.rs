@@ -354,14 +354,6 @@ pub fn subtle_card_frame(p: &Palette) -> egui::Frame {
         .inner_margin(Margin::symmetric(14, 11))
 }
 
-pub fn terminal_frame(p: &Palette) -> egui::Frame {
-    egui::Frame::NONE
-        .fill(p.bg_input)
-        .stroke(Stroke::new(1.0, p.border_subtle))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(10))
-}
-
 pub fn warning_card_frame(p: &Palette, accent: Color32) -> egui::Frame {
     let alpha = if p.is_dark { 22 } else { 14 };
     let tint = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), alpha);
@@ -793,7 +785,7 @@ pub enum NavIconKind {
     Overview,
     Storage,
     Volumes,
-    Diagnostics,
+    Statistics,
     Settings,
 }
 
@@ -832,16 +824,17 @@ pub fn paint_nav_icon(painter: &egui::Painter, rect: Rect, kind: NavIconKind, co
             );
             painter.circle_filled(Pos2::new(body.right() - 3.0, body.bottom() - 3.2), 1.3, color);
         }
-        NavIconKind::Diagnostics => {
-            let pts = vec![
-                Pos2::new(c.x - 7.0, c.y + 0.5),
-                Pos2::new(c.x - 3.2, c.y + 0.5),
-                Pos2::new(c.x - 1.3, c.y - 5.5),
-                Pos2::new(c.x + 1.5, c.y + 5.5),
-                Pos2::new(c.x + 3.4, c.y + 0.5),
-                Pos2::new(c.x + 7.0, c.y + 0.5),
-            ];
-            painter.add(egui::Shape::line(pts, Stroke::new(1.9, color)));
+        NavIconKind::Statistics => {
+            let bottom = c.y + 6.0;
+            let bar_w = 3.2;
+            let bars = [(-5.0, 5.5), (0.0, 9.0), (5.0, 12.5)];
+            for (dx, h) in bars {
+                let r = Rect::from_min_size(
+                    Pos2::new(c.x + dx - bar_w * 0.5, bottom - h),
+                    Vec2::new(bar_w, h),
+                );
+                painter.rect_filled(r, CornerRadius::same(1), color);
+            }
         }
         NavIconKind::Settings => {
             let r_outer = 6.8f32;

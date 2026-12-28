@@ -37,6 +37,7 @@ use crate::orchestrator::ServiceStateShared;
 
 const VSS_GUARD_PATH: &str = r"C:\ProgramData\NovaCache\vss_guard.json";
 const WINDEFRAG_GUARD_PATH: &str = r"C:\ProgramData\NovaCache\windefrag_guard.json";
+const DEFRAG_STATS_PATH: &str = r"C:\ProgramData\NovaCache\defrag_stats.json";
 const RECENT_WRITE_SUPPRESS_SECS: u64 = 600; // skip files written in the last 10 minutes
 const BITMAP_WINDOW_BYTES: usize = 16 * 1024 * 1024; // 16 MB window = 512 GB per IOCTL @ 4 KB
 const MAX_BITMAP_WINDOWS: usize = 256; // safety cap (128 TB @ 4 KB clusters)
@@ -536,13 +537,6 @@ struct DailyBudget {
 }
 
 impl DailyBudget {
-    fn new() -> Self {
-        Self {
-            window_start_secs: unix_secs_now(),
-            moved_bytes: 0,
-        }
-    }
-
     fn maybe_roll(&mut self) {
         let now = unix_secs_now();
         if now.saturating_sub(self.window_start_secs) >= 24 * 3600 {
@@ -564,6 +558,117 @@ impl DailyBudget {
     fn moved_mb(&mut self) -> u64 {
         self.maybe_roll();
         self.moved_bytes / (1024 * 1024)
+    }
+
+    fn from_persisted(window_start_secs: u64, moved_bytes: u64) -> Self {
+        let mut b = Self {
+            window_start_secs: if window_start_secs == 0 {
+                unix_secs_now()
+            } else {
+                window_start_secs
+            },
+            moved_bytes,
+        };
+        b.maybe_roll();
+        b
+    }
+
+    fn window_start_secs(&self) -> u64 {
+        self.window_start_secs
+    }
+
+    fn moved_bytes(&self) -> u64 {
+        self.moved_bytes
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+struct PersistedVolumeDefragStats {
+    #[serde(default)]
+    files_optimized: u64,
+    #[serde(default)]
+    fragments_reduced: u64,
+    #[serde(default)]
+    bytes_moved: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+struct PersistedDefragStats {
+    #[serde(default)]
+    budget_window_start_secs: u64,
+    #[serde(default)]
+    budget_moved_bytes: u64,
+    #[serde(default)]
+    total_files_optimized: u64,
+    #[serde(default)]
+    total_fragments_reduced: u64,
+    #[serde(default)]
+    colocation_groups_packed: u64,
+    #[serde(default)]
+    volumes: HashMap<String, PersistedVolumeDefragStats>,
+}
+
+fn count_completed_colocation_files(
+    planned_chunks: &[MoveChunk],
+    moved_counts: &HashMap<u64, usize>,
+) -> u64 {
+    let mut planned_counts: HashMap<u64, usize> = HashMap::new();
+    for chunk in planned_chunks {
+        *planned_counts.entry(chunk.file_id).or_insert(0) += 1;
+    }
+    planned_counts
+        .into_iter()
+        .filter(|&(fid, total)| total > 0 && moved_counts.get(&fid).copied().unwrap_or(0) == total)
+        .count() as u64
+}
+
+fn count_completed_single_file(yielded: bool, chunk_failed: bool) -> u64 {
+    if !yielded && !chunk_failed {
+        1
+    } else {
+        0
+    }
+}
+
+fn load_defrag_stats_from(path: &str) -> PersistedDefragStats {
+    let Ok(raw) = std::fs::read(path) else {
+        return PersistedDefragStats::default();
+    };
+    serde_json::from_slice(&raw).unwrap_or_default()
+}
+
+fn save_defrag_stats_to(
+    path: &str,
+    budget: &mut DailyBudget,
+    vol_stats: &HashMap<char, (u64, u64, u64)>,
+    total_files: u64,
+    total_frags: u64,
+    coloc: u64,
+) {
+    budget.maybe_roll();
+    let volumes = vol_stats
+        .iter()
+        .map(|(&ch, &(fo, fr, bm))| {
+            (
+                format!("{}:", ch),
+                PersistedVolumeDefragStats {
+                    files_optimized: fo,
+                    fragments_reduced: fr,
+                    bytes_moved: bm,
+                },
+            )
+        })
+        .collect();
+    let payload = PersistedDefragStats {
+        budget_window_start_secs: budget.window_start_secs(),
+        budget_moved_bytes: budget.moved_bytes(),
+        total_files_optimized: total_files,
+        total_fragments_reduced: total_frags,
+        colocation_groups_packed: coloc,
+        volumes,
+    };
+    if let Err(e) = atomic_write_json(path, &payload) {
+        warn!("Failed to persist defrag stats to {}: {}", path, e);
     }
 }
 
@@ -1171,6 +1276,69 @@ impl HddIdleDetector {
         }
         Ok(())
     }
+
+    /// Checks only *external* (non-defrag) I/O while defrag is issuing its own
+    /// synchronous metadata IOCTLs (`FSCTL_GET_VOLUME_BITMAP`, `FSCTL_ENUM_USN_DATA`,
+    /// `OpenFileById`, `FSCTL_GET_RETRIEVAL_POINTERS`).
+    fn is_external_io_quiet(
+        &mut self,
+        state: &ServiceStateShared,
+        cooldown_secs: u64,
+    ) -> Result<(), &'static str> {
+        let now = Instant::now();
+        let cooldown_ms = cooldown_secs.saturating_mul(1_000);
+        let vid = self.volume_id as usize;
+
+        if vid < 26 {
+            let vol_ts = state.last_volume_io_ms[vid].load(std::sync::atomic::Ordering::Relaxed);
+            if vol_ts > 0 {
+                let now_mono = crate::orchestrator::monotonic_ms();
+                if now_mono.saturating_sub(vol_ts) < cooldown_ms {
+                    self.last_activity = now;
+                    return Err("Volume I/O cooldown active");
+                }
+            }
+            if state.hdd_prefetch_locks[vid].try_lock().is_none() {
+                self.last_activity = now;
+                return Err("Nova Cache prefetch active on HDD");
+            }
+        }
+
+        if let Some((qdepth, _ops)) = self.query_phys_perf() {
+            if qdepth > 0 {
+                self.last_activity = now;
+                return Err("Physical HDD queue busy");
+            }
+        } else {
+            let ring = state.shared_ring.read();
+            let tel = ring.get_driver_telemetry();
+            drop(ring);
+
+            if let Some(t) = tel {
+                if t.external_disk_io_seq != self.last_ext_seq {
+                    self.last_ext_seq = t.external_disk_io_seq;
+                    self.last_activity = now;
+                    return Err("External HDD I/O detected by minifilter");
+                }
+                if self.perf_freq > 0 && t.last_external_io_tick > 0 {
+                    let mut cur_qpc = 0i64;
+                    extern "system" {
+                        fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
+                    }
+                    let _ = unsafe { QueryPerformanceCounter(&mut cur_qpc) };
+                    if cur_qpc > 0 && (cur_qpc as u64) > t.last_external_io_tick {
+                        let age_secs =
+                            (cur_qpc as u64 - t.last_external_io_tick) as f64 / self.perf_freq as f64;
+                        if age_secs < cooldown_secs as f64 {
+                            return Err("Minifilter cooldown active");
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// Pure helper returning `true` iff continuous silence has lasted >= `cooldown_secs`.
@@ -1632,6 +1800,7 @@ struct VolumeScanState {
     next_mft_frn: u64,
     mft_eof_at: Option<Instant>,
     clean_cache: HashMap<u64, (u64, u64)>, // file_id -> (last_write_ft, checked_unix_secs)
+    pending_candidates: std::collections::VecDeque<u64>,
     chunk_ctrl: AdaptiveChunkController,
 }
 
@@ -1641,8 +1810,25 @@ impl VolumeScanState {
             next_mft_frn: 0,
             mft_eof_at: None,
             clean_cache: HashMap::new(),
+            pending_candidates: std::collections::VecDeque::new(),
             chunk_ctrl: AdaptiveChunkController::new(base_chunk_mb),
         }
+    }
+
+    fn drain_pending(&mut self, max: usize) -> Vec<u64> {
+        let take = self.pending_candidates.len().min(max);
+        self.pending_candidates.drain(..take).collect()
+    }
+
+    fn save_remaining(&mut self, remaining: impl IntoIterator<Item = u64>) {
+        let mut next = std::collections::VecDeque::new();
+        for fid in remaining {
+            if next.len() >= MAX_CANDIDATES_PER_PASS {
+                break;
+            }
+            next.push_back(fid);
+        }
+        self.pending_candidates = next;
     }
 
     fn is_clean_cached(&self, file_id: u64, now_unix: u64) -> bool {
@@ -1743,8 +1929,29 @@ pub fn start_hdd_defrag_worker(
             let mut vss_guard = VssServiceGuard::new();
             let mut vss_sm = VssPauseStateMachine::new();
             let mut windefrag_guard = WinDefragTaskGuard::load();
-            let mut budget = DailyBudget::new();
-            let mut vol_stats: HashMap<char, (u64, u64, u64)> = HashMap::new(); // (files, frags, bytes)
+            let persisted = load_defrag_stats_from(DEFRAG_STATS_PATH);
+            let mut budget = DailyBudget::from_persisted(
+                persisted.budget_window_start_secs,
+                persisted.budget_moved_bytes,
+            );
+            let mut vol_stats: HashMap<char, (u64, u64, u64)> = persisted
+                .volumes
+                .iter()
+                .filter_map(|(k, v)| {
+                    parse_drive_letter(k).map(|ch| {
+                        (ch, (v.files_optimized, v.fragments_reduced, v.bytes_moved))
+                    })
+                })
+                .collect();
+            {
+                let moved_mb = budget.moved_mb();
+                update_status(&state, |s| {
+                    s.total_files_optimized = persisted.total_files_optimized;
+                    s.total_fragments_reduced = persisted.total_fragments_reduced;
+                    s.colocation_groups_packed = persisted.colocation_groups_packed;
+                    s.daily_moved_mb = moved_mb;
+                });
+            }
             let mut idle_detectors: HashMap<char, HddIdleDetector> = HashMap::new();
             let mut scan_states: HashMap<char, VolumeScanState> = HashMap::new();
             let mut last_scan = Instant::now() - Duration::from_secs(SCAN_INTERVAL_IDLE_SECS);
@@ -1839,6 +2046,17 @@ pub fn start_hdd_defrag_worker(
             }
 
             // Explicit VSS restore before exiting worker thread (Drop also guarantees this).
+            if budget.moved_bytes() > 0 || !vol_stats.is_empty() {
+                let (tf, tfr, cp) = {
+                    let s = state.defrag_status.read();
+                    (
+                        s.total_files_optimized,
+                        s.total_fragments_reduced,
+                        s.colocation_groups_packed,
+                    )
+                };
+                save_defrag_stats_to(DEFRAG_STATS_PATH, &mut budget, &vol_stats, tf, tfr, cp);
+            }
             if vss_sm.on_defrag_idle() {
                 vss_guard.resume();
             }
@@ -1934,6 +2152,9 @@ fn run_defrag_pass(
                     continue;
                 }
             };
+            if let Some(det) = idle_detectors.get_mut(&ch) {
+                det.acknowledge_own_io(state);
+            }
 
             let media_elig = classify_hdd_media(probe.incurs_seek_penalty, probe.trim_enabled);
             let free_pct = if probe.total_clusters > 0 {
@@ -2072,6 +2293,7 @@ fn run_defrag_pass(
             else {
                 continue;
             };
+            idle_det.acknowledge_own_io(state);
 
             let now_ms = crate::orchestrator::monotonic_ms();
             let now_unix = unix_secs_now();
@@ -2188,7 +2410,7 @@ fn run_defrag_pass(
                     }
 
                     let mut open_handles: HashMap<u64, OwnedHandle> = HashMap::new();
-                    let mut completed_file_ids: HashSet<u64> = HashSet::new();
+                    let mut moved_chunks_per_file: HashMap<u64, usize> = HashMap::new();
                     let mut batch_bytes = 0u64;
                     let mut yielded = false;
                     let mut chunk_failed = false;
@@ -2240,7 +2462,7 @@ fn run_defrag_pass(
                                     .saturating_mul(probe.bytes_per_cluster as u64);
                                 batch_bytes += bytes;
                                 budget.record_moved(bytes);
-                                completed_file_ids.insert(chunk.file_id);
+                                *moved_chunks_per_file.entry(chunk.file_id).or_insert(0) += 1;
                                 moved_any = true;
                                 idle_det.acknowledge_own_io(state);
                             }
@@ -2264,7 +2486,8 @@ fn run_defrag_pass(
 
                     if batch_bytes > 0 {
                         let entry = vol_stats.entry(ch).or_insert((0, 0, 0));
-                        let f_count = completed_file_ids.len() as u64;
+                        let f_count =
+                            count_completed_colocation_files(&planned.chunks, &moved_chunks_per_file);
                         let frags = if !yielded && !chunk_failed {
                             planned.est_fragments_reduced
                         } else {
@@ -2304,8 +2527,17 @@ fn run_defrag_pass(
                 continue;
             }
 
-            // Phase 2: Candidate discovery (hot HDD misses -> session writes -> cached -> incremental MFT)
-            let mut candidate_ids = collect_candidate_file_ids(state, vol_id, vol_scan, now_unix);
+            // Phase 2: Candidate discovery (pending yield -> hot HDD misses -> session writes -> cached -> incremental MFT)
+            let mut candidate_ids = vol_scan.drain_pending(MAX_CANDIDATES_PER_PASS);
+            let mut seen: HashSet<u64> = candidate_ids.iter().copied().collect();
+            for fid in collect_candidate_file_ids(state, vol_id, vol_scan, now_unix) {
+                if candidate_ids.len() >= MAX_CANDIDATES_PER_PASS {
+                    break;
+                }
+                if seen.insert(fid) {
+                    candidate_ids.push(fid);
+                }
+            }
             let mut mft_eof_just_hit = false;
             if candidate_ids.len() < MAX_CANDIDATES_PER_PASS {
                 let mft_ready = match vol_scan.mft_eof_at {
@@ -2321,13 +2553,13 @@ fn run_defrag_pass(
                     let rem = MAX_CANDIDATES_PER_PASS - candidate_ids.len();
                     let (batch, eof) =
                         enum_mft_candidate_batch(vol_handle.0, &mut vol_scan.next_mft_frn, rem);
+                    idle_det.acknowledge_own_io(state);
                     if eof {
                         vol_scan.mft_eof_at = Some(Instant::now());
                         mft_eof_just_hit = true;
                     } else {
                         wants_fast_rescan = true;
                     }
-                    let mut seen: HashSet<u64> = candidate_ids.iter().copied().collect();
                     for fid in batch {
                         let recently_written =
                             state.recent_write_files.contains_key(&(vol_id, fid));
@@ -2342,18 +2574,21 @@ fn run_defrag_pass(
 
             let mut scored = Vec::new();
             let mut probe_count = 0usize;
-            for fid in candidate_ids {
+            let mut cand_iter = candidate_ids.into_iter();
+            while let Some(fid) = cand_iter.next() {
                 if !shutdown_rx.is_empty() || !cmd_rx.is_empty() {
+                    vol_scan.save_remaining(std::iter::once(fid).chain(cand_iter));
                     vol_yielded = true;
                     break;
                 }
                 if probe_count > 0 && (probe_count % 64) == 0 {
-                    if let Err(reason) = idle_det.is_hdd_quiet(state, cfg.idle_cooldown_secs) {
+                    if let Err(reason) = idle_det.is_external_io_quiet(state, cfg.idle_cooldown_secs) {
                         any_yielded_busy = true;
                         update_status(state, |s| {
                             s.phase = DefragPhase::YieldedBusy;
                             s.last_yield_reason = Some(reason.to_string());
                         });
+                        vol_scan.save_remaining(std::iter::once(fid).chain(cand_iter));
                         vol_yielded = true;
                         break;
                     }
@@ -2424,6 +2659,7 @@ fn run_defrag_pass(
             if vol_yielded {
                 continue;
             }
+            idle_det.acknowledge_own_io(state);
 
             scored.sort_by(|a, b| {
                 b.0.priority
@@ -2537,7 +2773,7 @@ fn run_defrag_pass(
 
                 if batch_bytes > 0 {
                     let entry = vol_stats.entry(ch).or_insert((0, 0, 0));
-                    let f_count = 1u64;
+                    let f_count = count_completed_single_file(yielded, chunk_failed);
                     let frags = if !yielded && !chunk_failed {
                         planned.est_fragments_reduced
                     } else {
@@ -2614,12 +2850,19 @@ fn run_defrag_pass(
             });
         } else {
             let vss_st = vss_sm.status(start_instant.elapsed().as_millis() as u64);
-            update_status(state, |s| {
+            let (tf, tfr, cp) = {
+                let mut s = state.defrag_status.write();
                 s.vss_paused = vss_guard.is_paused();
                 s.vss_paused_secs = vss_st.paused_ms / 1_000;
                 s.vss_max_pause_secs = (cfg.max_vss_pause_hours as u64) * 3600;
                 s.vss_grace_remaining_secs = vss_st.grace_remaining_ms / 1_000;
-            });
+                (
+                    s.total_files_optimized,
+                    s.total_fragments_reduced,
+                    s.colocation_groups_packed,
+                )
+            };
+            save_defrag_stats_to(DEFRAG_STATS_PATH, budget, vol_stats, tf, tfr, cp);
         }
 
         wants_fast_rescan
@@ -2758,5 +3001,103 @@ mod tests {
         assert!(check_quiet_window(60_000, 12));
         // Activity resets elapsed back to 0
         assert!(!check_quiet_window(500, 12));
+    }
+
+    #[test]
+    fn test_defrag_stats_persistence_roundtrip_and_budget_roll() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "nova_defrag_stats_test_{}_{}",
+            std::process::id(),
+            unix_secs_now()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let path = tmp_dir.join("defrag_stats.json");
+        let path_str = path.to_string_lossy().to_string();
+
+        let now = unix_secs_now();
+        let mut budget = DailyBudget::from_persisted(now, 128 * 1024 * 1024);
+        let mut vol_stats = HashMap::new();
+        vol_stats.insert('E', (3u64, 11u64, 128 * 1024 * 1024));
+        save_defrag_stats_to(&path_str, &mut budget, &vol_stats, 3, 11, 1);
+
+        let loaded = load_defrag_stats_from(&path_str);
+        assert_eq!(loaded.total_files_optimized, 3);
+        assert_eq!(loaded.total_fragments_reduced, 11);
+        assert_eq!(loaded.colocation_groups_packed, 1);
+        assert_eq!(loaded.budget_moved_bytes, 128 * 1024 * 1024);
+        let e = loaded.volumes.get("E:").expect("missing E: stats");
+        assert_eq!(e.files_optimized, 3);
+        assert_eq!(e.fragments_reduced, 11);
+        assert_eq!(e.bytes_moved, 128 * 1024 * 1024);
+
+        // Stale window (>24h old) rolls budget back to 0
+        let mut rolled =
+            DailyBudget::from_persisted(now.saturating_sub(25 * 3600), 128 * 1024 * 1024);
+        assert_eq!(rolled.moved_bytes(), 0);
+        assert!(rolled.can_move(1));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_volume_scan_state_preserves_pending_candidates_on_yield() {
+        let mut st = VolumeScanState::new(2);
+        st.save_remaining((0..(MAX_CANDIDATES_PER_PASS + 25) as u64).map(|i| i + 100));
+        let first = st.drain_pending(10);
+        assert_eq!(first, (100u64..110u64).collect::<Vec<_>>());
+        let rest = st.drain_pending(MAX_CANDIDATES_PER_PASS * 2);
+        assert_eq!(rest.len(), MAX_CANDIDATES_PER_PASS - 10);
+        assert_eq!(rest.first(), Some(&110));
+        assert_eq!(rest.last(), Some(&(100 + MAX_CANDIDATES_PER_PASS as u64 - 1)));
+    }
+
+    #[test]
+    fn test_completed_file_accounting_excludes_interrupted_files() {
+        let chunks = vec![
+            MoveChunk {
+                file_id: 1,
+                start_vcn: 0,
+                target_lcn: 10,
+                cluster_count: 4,
+            },
+            MoveChunk {
+                file_id: 1,
+                start_vcn: 4,
+                target_lcn: 14,
+                cluster_count: 4,
+            },
+            MoveChunk {
+                file_id: 2,
+                start_vcn: 0,
+                target_lcn: 20,
+                cluster_count: 4,
+            },
+            MoveChunk {
+                file_id: 2,
+                start_vcn: 4,
+                target_lcn: 24,
+                cluster_count: 4,
+            },
+        ];
+
+        // Full colocation completion counts both files
+        let mut moved = HashMap::new();
+        moved.insert(1, 2);
+        moved.insert(2, 2);
+        assert_eq!(count_completed_colocation_files(&chunks, &moved), 2);
+
+        // Mid-file yield/failure counts file 1 only, not interrupted file 2
+        moved.insert(2, 1);
+        assert_eq!(count_completed_colocation_files(&chunks, &moved), 1);
+
+        // Nothing completed counts 0
+        assert_eq!(count_completed_colocation_files(&chunks, &HashMap::new()), 0);
+        assert_eq!(count_completed_colocation_files(&[], &moved), 0);
+
+        // Single-file pass counts 1 only when neither yielded nor failed
+        assert_eq!(count_completed_single_file(false, false), 1);
+        assert_eq!(count_completed_single_file(true, false), 0);
+        assert_eq!(count_completed_single_file(false, true), 0);
+        assert_eq!(count_completed_single_file(true, true), 0);
     }
 }

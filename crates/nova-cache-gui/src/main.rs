@@ -9,7 +9,6 @@ mod views;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{
@@ -34,9 +33,7 @@ use ipc_client::{
 use theme::{Palette, ThemeMode};
 use views::UiSnapshot;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_HISTORY_SAMPLES: usize = 60;
-const MAX_BENCH_LINES: usize = 2_000;
 const FIXED_WINDOW_WIDTH: f32 = 960.0;
 const FIXED_WINDOW_HEIGHT: f32 = 672.0;
 
@@ -45,15 +42,8 @@ pub enum NavTab {
     Overview,
     Storage,
     Volumes,
-    Diagnostics,
+    Statistics,
     Settings,
-}
-
-#[derive(PartialEq)]
-pub enum TestMode {
-    None,
-    Performance,
-    Benchmark,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,11 +76,6 @@ pub struct NovaCacheApp {
     pub window_pos: (f32, f32),
     pub minimized: Arc<AtomicBool>,
     pub focused: Arc<AtomicBool>,
-    pub bench_rx: Option<Receiver<String>>,
-    pub bench_output: VecDeque<String>,
-    pub test_mode: TestMode,
-    pub corrupted_drives: Vec<char>,
-    pub needs_reboot: bool,
     pub confirm_format_drive: Option<char>,
     pub hit_rate_history: VecDeque<f32>,
     pub hdd_lat_history: VecDeque<f32>,
@@ -176,11 +161,6 @@ impl NovaCacheApp {
             window_pos,
             minimized,
             focused,
-            bench_rx: None,
-            bench_output: VecDeque::new(),
-            test_mode: TestMode::None,
-            corrupted_drives: Vec::new(),
-            needs_reboot: false,
             confirm_format_drive: None,
             hit_rate_history: VecDeque::with_capacity(MAX_HISTORY_SAMPLES),
             hdd_lat_history: VecDeque::with_capacity(MAX_HISTORY_SAMPLES),
@@ -191,105 +171,6 @@ impl NovaCacheApp {
 
     pub fn show_toast(&mut self, msg: impl Into<String>, is_error: bool) {
         self.toast = Some((msg.into(), is_error, Instant::now()));
-    }
-
-    pub fn launch_memtest(&mut self, ctx: &egui::Context) {
-        if let Some(path) = find_tool_exe("memtest.exe") {
-            match std::process::Command::new(path)
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                Ok(mut child) => {
-                    self.bench_output.clear();
-                    self.corrupted_drives.clear();
-                    self.needs_reboot = false;
-                    self.test_mode = TestMode::Performance;
-                    let (tx, rx) = mpsc::channel();
-                    self.bench_rx = Some(rx);
-                    let ctx_wake = ctx.clone();
-                    thread::spawn(move || {
-                        if let Some(stdout) = child.stdout.take() {
-                            use std::io::{BufRead, BufReader};
-                            let reader = BufReader::new(stdout);
-                            for line in reader.lines().map_while(Result::ok) {
-                                if tx.send(line).is_err() {
-                                    break;
-                                }
-                                ctx_wake.request_repaint();
-                            }
-                        }
-                        let _ = child.wait();
-                        ctx_wake.request_repaint();
-                    });
-                }
-                Err(e) => {
-                    self.show_toast(format!("Failed to launch memtest: {}", e), true);
-                }
-            }
-        } else {
-            self.show_toast(
-                "memtest.exe not found. Run 'cargo build --release' in project root.",
-                true,
-            );
-        }
-    }
-
-    pub fn launch_bench(&mut self, ctx: &egui::Context, config: &AppConfig) {
-        let drive_opt = config
-            .l2_backends
-            .first()
-            .and_then(|p| p.chars().next())
-            .or_else(|| (!config.l2_path.is_empty()).then(|| config.l2_path.chars().next()).flatten())
-            .filter(|c| c.is_ascii_alphabetic() && c.to_ascii_uppercase() != 'C');
-        let Some(drive) = drive_opt else {
-            self.show_toast("Configure a non-system L2 cache drive before benchmarking.", true);
-            return;
-        };
-        if let Some(path) = find_tool_exe("nova-bench.exe") {
-            let size = config.l2_size_gb.max(1);
-            match std::process::Command::new(path)
-                .creation_flags(CREATE_NO_WINDOW)
-                .arg("--drive")
-                .arg(drive.to_string())
-                .arg("--size")
-                .arg(size.to_string())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                Ok(mut child) => {
-                    self.bench_output.clear();
-                    self.test_mode = TestMode::Benchmark;
-                    let (tx, rx) = mpsc::channel();
-                    self.bench_rx = Some(rx);
-                    let ctx_wake = ctx.clone();
-                    thread::spawn(move || {
-                        if let Some(stdout) = child.stdout.take() {
-                            use std::io::{BufRead, BufReader};
-                            let reader = BufReader::new(stdout);
-                            for line in reader.lines().map_while(Result::ok) {
-                                if tx.send(line).is_err() {
-                                    break;
-                                }
-                                ctx_wake.request_repaint();
-                            }
-                        }
-                        let _ = child.wait();
-                        ctx_wake.request_repaint();
-                    });
-                }
-                Err(e) => {
-                    self.show_toast(format!("Failed to launch benchmark: {}", e), true);
-                }
-            }
-        } else {
-            self.show_toast(
-                "nova-bench.exe not found. Run 'cargo build --release' in project root.",
-                true,
-            );
-        }
     }
 }
 
@@ -380,50 +261,6 @@ impl eframe::App for NovaCacheApp {
             self.last_sample_at = Instant::now();
         }
 
-        if let Some(rx) = &self.bench_rx {
-            let mut done = false;
-            loop {
-                match rx.try_recv() {
-                    Ok(line) => {
-                        if self.test_mode == TestMode::Performance {
-                            if let Some(stripped) = line.strip_prefix("  ") {
-                                if let Some(drive_ch) = stripped.chars().next() {
-                                    if drive_ch.is_ascii_alphabetic()
-                                        && stripped.starts_with(&format!("{}:\\", drive_ch))
-                                    {
-                                        if line.contains("DATA CORRUPTED") {
-                                            if !self.corrupted_drives.contains(&drive_ch) {
-                                                self.corrupted_drives.push(drive_ch);
-                                            }
-                                        } else if line.contains("DATA OK") || line.contains("PASS")
-                                        {
-                                            self.corrupted_drives.retain(|&c| c != drive_ch);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if self.bench_output.len() >= MAX_BENCH_LINES {
-                            self.bench_output.pop_front();
-                        }
-                        self.bench_output.push_back(line);
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        done = true;
-                        break;
-                    }
-                }
-            }
-            if done {
-                self.bench_rx = None;
-                self.needs_reboot = self
-                    .corrupted_drives
-                    .iter()
-                    .any(|&c| c.to_ascii_uppercase() == 'C');
-            }
-        }
-
         views::render_app(self, ctx, &palette, &snapshot);
 
         // Animate spinner only while actively connecting in Test Mode; otherwise event-driven via ctx.request_repaint().
@@ -459,31 +296,6 @@ pub fn open_url(url: &str) {
             SW_SHOWNORMAL,
         );
     }
-}
-
-fn find_tool_exe(name: &str) -> Option<PathBuf> {
-    let exe_path = std::env::current_exe().ok()?;
-    let exe_dir = exe_path.parent()?;
-    let candidates = [
-        exe_dir.join(name),
-        exe_dir.join(r"..\..\target\release").join(name),
-        exe_dir.join(r"..\..\target\debug").join(name),
-        exe_dir.join(r"..\..\..\target\release").join(name),
-        exe_dir.join(r"..\..\..\target\debug").join(name),
-    ];
-    for c in candidates {
-        if c.exists() {
-            if let Ok(canon) = c.canonicalize() {
-                let s = canon.to_string_lossy();
-                return Some(if let Some(stripped) = s.strip_prefix(r"\\?\") {
-                    PathBuf::from(stripped)
-                } else {
-                    canon
-                });
-            }
-        }
-    }
-    None
 }
 
 fn gui_state_path() -> PathBuf {
@@ -640,11 +452,6 @@ mod gui_layout_tests {
             window_pos: (0.0, 0.0),
             minimized: Arc::new(AtomicBool::new(false)),
             focused: Arc::new(AtomicBool::new(true)),
-            bench_rx: None,
-            bench_output: VecDeque::new(),
-            test_mode: TestMode::None,
-            corrupted_drives: Vec::new(),
-            needs_reboot: false,
             confirm_format_drive: None,
             hit_rate_history: [2.0, 3.5, 3.1].into_iter().collect(),
             hdd_lat_history: [52000.0, 53000.0, 52684.0].into_iter().collect(),
@@ -666,16 +473,69 @@ mod gui_layout_tests {
                 l2_total_blocks: 5521408, l2_block_count: 185800,
                 l2_state: "online".into(), l2_media_kind: "sata_ssd".into(),
                 l2_compressed_blocks: 1856, l2_bytes_saved: 63858278,
+                prefetch_ops: 11200, prefetch_useful: 2950, prefetch_wasted: 7400,
+                paging_read_irps: 175000, paging_read_bytes: 14_500_000_000,
+                paging_l1_hit_irps: 7450, paging_l1_hit_bytes: 392_000_000,
+                paging_l2_hit_irps: 6750, paging_l2_hit_bytes: 533_000_000,
+                paging_warm_chunks: 34500, paging_bypass_irps: 141000,
+                oversized_read_irps: 52, oversized_read_bytes: 578_800_000,
                 ..Default::default()
             },
             config: AppConfig { l1_size_mb: 2048, l2_size_gb: 337, ..Default::default() },
-            volumes: vec![ipc_client::VolumeInfo { volume: "D:".into(), enabled: true, ..Default::default() }],
+            volumes: vec![ipc_client::VolumeInfo {
+                volume: "D:".into(),
+                enabled: true,
+                reads: 290_000,
+                hits: 113_000,
+                hit_rate_pct: 28.0,
+                seq_ratio_pct: 61.3,
+                l2_blocks: 137_000,
+                workload_profile: "Apps / Mixed".into(),
+            }],
             flush_status: AppFlushStatus { write_back_enabled: true, ..Default::default() },
             l2_topology: Vec::new(),
             estimated_makespan_us: 0.0,
             rebalance: ipc_client::RebalanceStatus::default(),
-            defrag_status: None,
-            defrag_config: None,
+            defrag_status: Some(ipc_client::DefragStatusUi {
+                enabled: true,
+                phase: "yielded_busy".into(),
+                active_volume: Some("D:".into()),
+                vss_paused: false,
+                vss_max_pause_secs: 86400,
+                daily_moved_mb: 512,
+                daily_budget_mb: 32768,
+                total_files_optimized: 12,
+                total_fragments_reduced: 47,
+                colocation_groups_packed: 3,
+                last_yield_reason: Some("Volume I/O cooldown active".into()),
+                volumes: vec![ipc_client::DefragVolumeUi {
+                    volume: "D:".into(),
+                    eligible: true,
+                    is_ntfs: true,
+                    is_hdd: true,
+                    temperature_c: Some(44),
+                    cluster_size_bytes: 4096,
+                    free_pct: 36.8,
+                    files_optimized: 12,
+                    fragments_reduced: 47,
+                    bytes_moved: 536_870_912,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            defrag_config: Some(ipc_client::DefragConfigUi {
+                enabled: true,
+                idle_cooldown_secs: 12,
+                chunk_size_mb: 2,
+                daily_move_budget_gb: 32,
+                max_hdd_temp_c: 48,
+                enable_colocation: true,
+                enable_zbr_zoning: true,
+                pause_vss_during_defrag: true,
+                max_vss_pause_hours: 24,
+                vss_resume_window_mins: 30,
+                ..Default::default()
+            }),
             error_msg: None,
         }
     }
@@ -757,7 +617,7 @@ mod gui_layout_tests {
             for (label, tab, required) in [
                 ("Storage & Cache", NavTab::Storage, "Safe Eject"),
                 ("Volumes", NavTab::Volumes, "Active Cached Volumes"),
-                ("Diagnostics", NavTab::Diagnostics, "Benchmark L2 Speed"),
+                ("Statistics", NavTab::Statistics, "Caching Acceleration"),
                 ("Settings", NavTab::Settings, "System & Driver Mode"),
                 ("Overview", NavTab::Overview, "Journal Uncommitted"),
             ] {
@@ -952,7 +812,7 @@ mod gui_layout_tests {
         let p = Palette::light();
         theme::apply_visuals(&ctx, &p);
         let mut snap = sample();
-        for tab in [NavTab::Storage, NavTab::Volumes, NavTab::Diagnostics, NavTab::Overview] {
+        for tab in [NavTab::Storage, NavTab::Volumes, NavTab::Statistics, NavTab::Overview] {
             app.active_tab = tab;
             if tab == NavTab::Overview { snap.connected = false; }
             let out = ctx.run(egui::RawInput {
@@ -1003,11 +863,6 @@ mod gui_layout_tests {
             window_pos: (0.0, 0.0),
             minimized: Arc::new(AtomicBool::new(false)),
             focused: Arc::new(AtomicBool::new(true)),
-            bench_rx: None,
-            bench_output: VecDeque::new(),
-            test_mode: TestMode::None,
-            corrupted_drives: Vec::new(),
-            needs_reboot: false,
             confirm_format_drive: None,
             hit_rate_history: VecDeque::new(),
             hdd_lat_history: VecDeque::new(),
@@ -1211,6 +1066,51 @@ mod gui_layout_tests {
                 _ => false,
             });
             assert!(found, "missing or clipped '{expected_btn}' confirmation button");
+        }
+    }
+
+    #[test]
+    fn statistics_page_shows_caching_and_defrag_metrics() {
+        let ctx = egui::Context::default();
+        let mut app = fixture(&ctx, ThemeMode::Dark);
+        app.active_tab = NavTab::Statistics;
+        let p = Palette::dark();
+        theme::apply_visuals(&ctx, &p);
+        let snap = sample();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0, 1400.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input(), |ctx| views::render_app(&mut app, ctx, &p, &snap));
+        let output = ctx.run(input(), |ctx| views::render_app(&mut app, ctx, &p, &snap));
+        let texts: Vec<&str> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        for expected in [
+            "Statistics",
+            "Caching Acceleration",
+            "HDD Defragmentation Statistics",
+            "SPEED BOOST",
+            "CACHE HIT RATE",
+            "PAGING HIT RATE",
+            "DEFRAG MOVED (TODAY)",
+            "Volume I/O cooldown active",
+            "Eligible CMR HDD",
+            "Scan Now (Idle)",
+        ] {
+            assert!(
+                texts.iter().any(|t| t.contains(expected)),
+                "missing '{expected}' on Statistics page; sample texts: {:?}",
+                &texts[..texts.len().min(40)]
+            );
         }
     }
 }

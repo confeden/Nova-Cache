@@ -470,6 +470,7 @@ pub fn set_startup_shortcut_at(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn reboot_system_now(reason: &str) -> Result<(), String> {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};

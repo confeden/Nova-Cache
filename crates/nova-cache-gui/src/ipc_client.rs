@@ -152,6 +152,32 @@ struct RawStats {
     l2_compressed_blocks: u64,
     #[serde(default)]
     l2_bytes_saved: u64,
+    #[serde(default)]
+    prefetch_ops: u64,
+    #[serde(default)]
+    prefetch_useful: u64,
+    #[serde(default)]
+    prefetch_wasted: u64,
+    #[serde(default)]
+    paging_read_irps: u64,
+    #[serde(default)]
+    paging_read_bytes: u64,
+    #[serde(default)]
+    paging_l1_hit_irps: u64,
+    #[serde(default)]
+    paging_l1_hit_bytes: u64,
+    #[serde(default)]
+    paging_l2_hit_irps: u64,
+    #[serde(default)]
+    paging_l2_hit_bytes: u64,
+    #[serde(default)]
+    paging_warm_chunks: u64,
+    #[serde(default)]
+    paging_bypass_irps: u64,
+    #[serde(default)]
+    oversized_read_irps: u64,
+    #[serde(default)]
+    oversized_read_bytes: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -284,6 +310,19 @@ pub struct AppStats {
     pub l2_media_kind: String,
     pub l2_compressed_blocks: u64,
     pub l2_bytes_saved: u64,
+    pub prefetch_ops: u64,
+    pub prefetch_useful: u64,
+    pub prefetch_wasted: u64,
+    pub paging_read_irps: u64,
+    pub paging_read_bytes: u64,
+    pub paging_l1_hit_irps: u64,
+    pub paging_l1_hit_bytes: u64,
+    pub paging_l2_hit_irps: u64,
+    pub paging_l2_hit_bytes: u64,
+    pub paging_warm_chunks: u64,
+    pub paging_bypass_irps: u64,
+    pub oversized_read_irps: u64,
+    pub oversized_read_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -344,6 +383,10 @@ pub struct DefragVolumeUi {
     pub existing_vss_snapshots: u32,
     #[serde(default)]
     pub temperature_c: Option<i32>,
+    #[serde(default)]
+    pub cluster_size_bytes: u32,
+    #[serde(default)]
+    pub free_pct: f32,
     #[serde(default)]
     pub files_optimized: u64,
     #[serde(default)]
@@ -926,6 +969,19 @@ pub fn run_ipc_worker(
                             l2_media_kind: d.l2_media_kind,
                             l2_compressed_blocks: d.l2_compressed_blocks,
                             l2_bytes_saved: d.l2_bytes_saved,
+                            prefetch_ops: d.prefetch_ops,
+                            prefetch_useful: d.prefetch_useful,
+                            prefetch_wasted: d.prefetch_wasted,
+                            paging_read_irps: d.paging_read_irps,
+                            paging_read_bytes: d.paging_read_bytes,
+                            paging_l1_hit_irps: d.paging_l1_hit_irps,
+                            paging_l1_hit_bytes: d.paging_l1_hit_bytes,
+                            paging_l2_hit_irps: d.paging_l2_hit_irps,
+                            paging_l2_hit_bytes: d.paging_l2_hit_bytes,
+                            paging_warm_chunks: d.paging_warm_chunks,
+                            paging_bypass_irps: d.paging_bypass_irps,
+                            oversized_read_irps: d.oversized_read_irps,
+                            oversized_read_bytes: d.oversized_read_bytes,
                         });
                     let new_topo = match fetch_l2_topology(&mut pipe, &mut reader, &mut response_line) {
                         Ok(t) => t,
