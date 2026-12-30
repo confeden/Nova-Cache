@@ -239,7 +239,8 @@ typedef struct _NOVACACHE_READ_CTX {
 
 typedef struct _NOVACACHE_PAGING_L2_WORK {
     LIST_ENTRY ListEntry;
-    PFLT_CALLBACK_DATA Data;
+    KEVENT DoneEvent;
+    PVOID UserBuffer;
     PNOVACACHE_STREAM_CONTEXT StreamCtx;
     ULONG64 PreOpTick;
     ULONG64 FileId;
@@ -251,6 +252,7 @@ typedef struct _NOVACACHE_PAGING_L2_WORK {
     ULONG32 BlockSize;
     ULONG32 StreamEpochBefore;
     UCHAR IoClass;
+    BOOLEAN Served;
     ULONG32 ChunkSlots[NOVACACHE_MAX_TRACKED_CHUNKS];
     ULONG32 ChunkWbs[NOVACACHE_MAX_TRACKED_CHUNKS];
     ULONG32 ChunkEpochs[NOVACACHE_MAX_TRACKED_CHUNKS];
@@ -2948,7 +2950,6 @@ NovacachePagingL2WorkerThread(
         }
 
         PNOVACACHE_PAGING_L2_WORK work = CONTAINING_RECORD(entry, NOVACACHE_PAGING_L2_WORK, ListEntry);
-        PFLT_CALLBACK_DATA data = work->Data;
         BOOLEAN served = FALSE;
 
         if (work->StreamCtx != NULL &&
@@ -2961,96 +2962,90 @@ NovacachePagingL2WorkerThread(
             PSHARED_MEM_HEADER hdr = gSharedMemHeader;
             PCACHE_DIRECTORY_ENTRY dir = gCacheDirectory;
             PCACHE_DIRECTORY_ENTRY l2Dir = gL2CacheDirectory;
-            PMDL mdl = data->Iopb->Parameters.Read.MdlAddress;
 
             if (hdr != NULL && dir != NULL && hdr->BlockSize == work->BlockSize &&
-                mdl != NULL && mdl->Next == NULL && MmGetMdlByteCount(mdl) >= work->Length) {
-                PVOID userBuffer = MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
-                if (userBuffer != NULL) {
-                    ULONG32 bytesCopied = 0;
-                    BOOLEAN didL2Io = FALSE;
-                    BOOLEAN ok = NovacacheServeHitChunks(
-                        work->VolumeId,
-                        work->FileId,
-                        work->Offset,
-                        work->Length,
-                        work->StartChunk,
-                        work->NumChunks,
-                        work->BlockSize,
-                        work->ChunkSlots,
-                        userBuffer,
-                        TRUE,
-                        work->StreamEpochBefore,
-                        work->IoClass,
-                        &bytesCopied,
-                        &didL2Io
-                    );
+                work->UserBuffer != NULL) {
+                ULONG32 bytesCopied = 0;
+                BOOLEAN didL2Io = FALSE;
+                BOOLEAN ok = NovacacheServeHitChunks(
+                    work->VolumeId,
+                    work->FileId,
+                    work->Offset,
+                    work->Length,
+                    work->StartChunk,
+                    work->NumChunks,
+                    work->BlockSize,
+                    work->ChunkSlots,
+                    work->UserBuffer,
+                    TRUE,
+                    work->StreamEpochBefore,
+                    work->IoClass,
+                    &bytesCopied,
+                    &didL2Io
+                );
 
-                    if (ok && bytesCopied == work->Length) {
-                        if (ReadAcquire(&gActiveFileFences) > 0 &&
-                            NovacacheIsFileFenced(work->VolumeId, work->FileId)) {
-                            ok = FALSE;
-                        }
-                        if (ok && (ReadAcquire(&work->StreamCtx->StreamModified) != 0 ||
-                                   ReadAcquire(&work->StreamCtx->WholeFileActiveWrites) != 0 ||
-                                   work->StreamCtx->DeleteOnClose ||
-                                   (ULONG32)ReadAcquire(&work->StreamCtx->StreamEpoch) != work->StreamEpochBefore)) {
-                            ok = FALSE;
-                        }
-                        if (ok) {
-                            for (ULONG32 i = 0; i < work->NumChunks; i++) {
-                                ULONG32 wb = work->ChunkWbs[i];
-                                if (ReadAcquire(&gInflightWriteCount[wb]) != 0 ||
-                                    (ULONG32)ReadAcquire(&gBlockWriteEpoch[wb]) != work->ChunkEpochs[i]) {
-                                    ok = FALSE;
-                                    break;
-                                }
-                            }
-                        }
+                if (ok && bytesCopied == work->Length) {
+                    if (ReadAcquire(&gActiveFileFences) > 0 &&
+                        NovacacheIsFileFenced(work->VolumeId, work->FileId)) {
+                        ok = FALSE;
                     }
-
-                    if (ok && bytesCopied == work->Length) {
+                    if (ok && (ReadAcquire(&work->StreamCtx->StreamModified) != 0 ||
+                               ReadAcquire(&work->StreamCtx->WholeFileActiveWrites) != 0 ||
+                               work->StreamCtx->DeleteOnClose ||
+                               (ULONG32)ReadAcquire(&work->StreamCtx->StreamEpoch) != work->StreamEpochBefore)) {
+                        ok = FALSE;
+                    }
+                    if (ok) {
                         for (ULONG32 i = 0; i < work->NumChunks; i++) {
-                            ULONG32 sid = work->ChunkSlots[i];
-                            BOOLEAN isL2 = (sid & 0x80000000) != 0;
-                            ULONG32 s = sid & ~0x80000000;
-                            if (isL2) {
-                                if (l2Dir != NULL) NovacacheTouchDirEntry(&l2Dir[s]);
-                            } else {
-                                NovacacheTouchDirEntry(&dir[s]);
+                            ULONG32 wb = work->ChunkWbs[i];
+                            if (ReadAcquire(&gInflightWriteCount[wb]) != 0 ||
+                                (ULONG32)ReadAcquire(&gBlockWriteEpoch[wb]) != work->ChunkEpochs[i]) {
+                                ok = FALSE;
+                                break;
                             }
                         }
-                        PSHARED_MEM_TELEMETRY_TAIL tel = gTelemetryTail;
-                        if (tel != NULL) {
-                            LARGE_INTEGER hitPostTick = KeQueryPerformanceCounter(NULL);
-                            ULONG64 elapsed = ((LONGLONG)hitPostTick.QuadPart > (LONGLONG)work->PreOpTick)
-                                ? (ULONG64)((LONGLONG)hitPostTick.QuadPart - (LONGLONG)work->PreOpTick)
-                                : 0ULL;
-                            if (didL2Io) {
-                                if (gPerfMaxIrpTicks > 0 && elapsed > gPerfMaxIrpTicks) {
-                                    elapsed = gPerfMaxIrpTicks;
-                                }
-                                InterlockedIncrement64((volatile LONG64 *)&tel->L2HitIrps);
-                                InterlockedAdd64((volatile LONG64 *)&tel->L2HitBytes, (LONG64)bytesCopied);
-                                InterlockedAdd64((volatile LONG64 *)&tel->L2HitTicks, (LONG64)elapsed);
-                                InterlockedIncrement64((volatile LONG64 *)&tel->PagingL2HitIrps);
-                                InterlockedAdd64((volatile LONG64 *)&tel->PagingL2HitBytes, (LONG64)bytesCopied);
-                            } else {
-                                if (gPerfMaxL1Ticks > 0 && elapsed > gPerfMaxL1Ticks) {
-                                    elapsed = gPerfMaxL1Ticks;
-                                }
-                                InterlockedIncrement64((volatile LONG64 *)&tel->L1HitIrps);
-                                InterlockedAdd64((volatile LONG64 *)&tel->L1HitBytes, (LONG64)bytesCopied);
-                                InterlockedAdd64((volatile LONG64 *)&tel->L1HitTicks, (LONG64)elapsed);
-                                InterlockedIncrement64((volatile LONG64 *)&tel->PagingL1HitIrps);
-                                InterlockedAdd64((volatile LONG64 *)&tel->PagingL1HitBytes, (LONG64)bytesCopied);
-                            }
-                        }
-                        InterlockedAdd64(&hdr->CachedHits, work->NumChunks);
-                        data->IoStatus.Status = STATUS_SUCCESS;
-                        data->IoStatus.Information = work->Length;
-                        served = TRUE;
                     }
+                }
+
+                if (ok && bytesCopied == work->Length) {
+                    for (ULONG32 i = 0; i < work->NumChunks; i++) {
+                        ULONG32 sid = work->ChunkSlots[i];
+                        BOOLEAN isL2 = (sid & 0x80000000) != 0;
+                        ULONG32 s = sid & ~0x80000000;
+                        if (isL2) {
+                            if (l2Dir != NULL) NovacacheTouchDirEntry(&l2Dir[s]);
+                        } else {
+                            NovacacheTouchDirEntry(&dir[s]);
+                        }
+                    }
+                    PSHARED_MEM_TELEMETRY_TAIL tel = gTelemetryTail;
+                    if (tel != NULL) {
+                        LARGE_INTEGER hitPostTick = KeQueryPerformanceCounter(NULL);
+                        ULONG64 elapsed = ((LONGLONG)hitPostTick.QuadPart > (LONGLONG)work->PreOpTick)
+                            ? (ULONG64)((LONGLONG)hitPostTick.QuadPart - (LONGLONG)work->PreOpTick)
+                            : 0ULL;
+                        if (didL2Io) {
+                            if (gPerfMaxIrpTicks > 0 && elapsed > gPerfMaxIrpTicks) {
+                                elapsed = gPerfMaxIrpTicks;
+                            }
+                            InterlockedIncrement64((volatile LONG64 *)&tel->L2HitIrps);
+                            InterlockedAdd64((volatile LONG64 *)&tel->L2HitBytes, (LONG64)bytesCopied);
+                            InterlockedAdd64((volatile LONG64 *)&tel->L2HitTicks, (LONG64)elapsed);
+                            InterlockedIncrement64((volatile LONG64 *)&tel->PagingL2HitIrps);
+                            InterlockedAdd64((volatile LONG64 *)&tel->PagingL2HitBytes, (LONG64)bytesCopied);
+                        } else {
+                            if (gPerfMaxL1Ticks > 0 && elapsed > gPerfMaxL1Ticks) {
+                                elapsed = gPerfMaxL1Ticks;
+                            }
+                            InterlockedIncrement64((volatile LONG64 *)&tel->L1HitIrps);
+                            InterlockedAdd64((volatile LONG64 *)&tel->L1HitBytes, (LONG64)bytesCopied);
+                            InterlockedAdd64((volatile LONG64 *)&tel->L1HitTicks, (LONG64)elapsed);
+                            InterlockedIncrement64((volatile LONG64 *)&tel->PagingL1HitIrps);
+                            InterlockedAdd64((volatile LONG64 *)&tel->PagingL1HitBytes, (LONG64)bytesCopied);
+                        }
+                    }
+                    InterlockedAdd64(&hdr->CachedHits, work->NumChunks);
+                    served = TRUE;
                 }
             }
 
@@ -3073,22 +3068,10 @@ NovacachePagingL2WorkerThread(
             }
         }
 
-        if (work->StreamCtx != NULL) {
-            FltReleaseContext(work->StreamCtx);
-            work->StreamCtx = NULL;
-        }
-        if (gPagingL2WorkLookasideInitialized) {
-            ExFreeToNPagedLookasideList(&gPagingL2WorkLookaside, work);
-        } else {
-            ExFreePoolWithTag(work, NOVACACHE_TAG);
-        }
-        InterlockedDecrement(&gPagingL2Queued);
-
-        FltCompletePendedPreOperation(
-            data,
-            served ? FLT_PREOP_COMPLETE : FLT_PREOP_SUCCESS_NO_CALLBACK,
-            NULL
-        );
+        // Caller owns work/StreamCtx/gPagingL2Queued and completes or passes through
+        // on the ORIGINAL thread (never pass IRP_PAGING_IO down to NTFS from this worker).
+        work->Served = served;
+        KeSetEvent(&work->DoneEvent, IO_NO_INCREMENT, FALSE);
     }
 
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -3532,7 +3515,7 @@ NovacachePreOperationReadWrite(
                                     if ((st & 0x80000000) == 0) {
                                         continue;
                                     }
-                                    if (isPagingIo && gL2Backends[bi].VolumeId == volId) {
+                                    if (gL2Backends[bi].VolumeId == volId) {
                                         continue;
                                     }
                                     ULONG32 inflight = (ULONG32)(st & 0x7FFFFFFF);
@@ -3676,14 +3659,23 @@ NovacachePreOperationReadWrite(
                             }
 
                             if (allChunksInL1OrL2 && isPagingIo && needsL2DiskIo) {
-                                if (gPagingL2ThreadCount > 0 && gPagingL2WorkLookasideInitialized && cachedSc != NULL) {
+                                PMDL pMdl = Data->Iopb->Parameters.Read.MdlAddress;
+                                PVOID mappedBuf = (pMdl != NULL && pMdl->Next == NULL && MmGetMdlByteCount(pMdl) >= length)
+                                    ? MmGetSystemAddressForMdlSafe(pMdl, NormalPagePriority | MdlMappingNoExecute)
+                                    : NULL;
+                                if (mappedBuf != NULL &&
+                                    KeGetCurrentIrql() <= APC_LEVEL &&
+                                    gPagingL2ThreadCount > 0 &&
+                                    gPagingL2WorkLookasideInitialized &&
+                                    ReadAcquire(&gPagingWorkersStop) == 0 &&
+                                    cachedSc != NULL) {
                                     LONG q = InterlockedIncrement(&gPagingL2Queued);
                                     if (q <= NOVACACHE_PAGING_L2_MAX_QUEUE) {
                                         PNOVACACHE_PAGING_L2_WORK work = (PNOVACACHE_PAGING_L2_WORK)ExAllocateFromNPagedLookasideList(&gPagingL2WorkLookaside);
                                         if (work != NULL) {
-                                            work->Data = Data;
-                                            work->StreamCtx = cachedSc;
-                                            cachedSc = NULL; // ownership transferred to worker
+                                            KeInitializeEvent(&work->DoneEvent, NotificationEvent, FALSE);
+                                            work->UserBuffer = mappedBuf;
+                                            work->StreamCtx = cachedSc; // borrowed; PreRead retains ref
                                             work->PreOpTick = (ULONG64)preOpTick.QuadPart;
                                             work->FileId = fileId;
                                             work->Offset = offset;
@@ -3694,25 +3686,47 @@ NovacachePreOperationReadWrite(
                                             work->BlockSize = blockSizeHdr;
                                             work->StreamEpochBefore = missStreamEpoch;
                                             work->IoClass = missIoClass;
+                                            work->Served = FALSE;
                                             RtlCopyMemory(work->ChunkSlots, chunkSlots, numChunks * sizeof(ULONG32));
                                             RtlCopyMemory(work->ChunkWbs, chunkWbs, numChunks * sizeof(ULONG32));
                                             RtlCopyMemory(work->ChunkEpochs, chunkEpochs, numChunks * sizeof(ULONG32));
 
-                                            // CRITICAL: release shared-mem & instance refs BEFORE enqueueing so worker can complete immediately.
+                                            // CRITICAL: release shared-mem ref BEFORE enqueueing/waiting so disconnect drain never blocks.
                                             ReleaseSharedMemReference();
-                                            FltReleaseContext(ctx);
 
                                             KIRQL oldIrql;
                                             KeAcquireSpinLock(&gPagingL2QueueLock, &oldIrql);
                                             InsertTailList(&gPagingL2Queue, &work->ListEntry);
                                             KeReleaseSpinLock(&gPagingL2QueueLock, oldIrql);
                                             KeReleaseSemaphore(&gPagingL2Sem, IO_NO_INCREMENT, 1, FALSE);
-                                            return FLT_PREOP_PENDING;
+
+                                            // Wait synchronously on the ORIGINAL thread so NTFS pass-through preserves FCB ownership & TopLevelIrp.
+                                            KeWaitForSingleObject(&work->DoneEvent, Executive, KernelMode, FALSE, NULL);
+                                            BOOLEAN served = work->Served;
+
+                                            if (gPagingL2WorkLookasideInitialized) {
+                                                ExFreeToNPagedLookasideList(&gPagingL2WorkLookaside, work);
+                                            } else {
+                                                ExFreePoolWithTag(work, NOVACACHE_TAG);
+                                            }
+                                            InterlockedDecrement(&gPagingL2Queued);
+
+                                            if (served) {
+                                                Data->IoStatus.Status = STATUS_SUCCESS;
+                                                Data->IoStatus.Information = length;
+                                                FltReleaseContext(cachedSc);
+                                                FltReleaseContext(ctx);
+                                                return FLT_PREOP_COMPLETE;
+                                            }
+                                            InterlockedIncrement64(&ctx->ReadOps);
+                                            FltReleaseContext(cachedSc);
+                                            FltReleaseContext(ctx);
+                                            return FLT_PREOP_SUCCESS_NO_CALLBACK;
                                         }
                                     }
                                     InterlockedDecrement(&gPagingL2Queued);
                                 }
-                                // Queue full / OOM fallback: pass through to NTFS without blocking.
+                                // Queue full / OOM / unmapped fallback: pass through to NTFS without blocking.
                                 allChunksInL1OrL2 = FALSE;
                                 allowMissCallback = FALSE;
                             }
