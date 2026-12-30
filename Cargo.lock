@@ -1866,7 +1866,7 @@ dependencies = [
 
 [[package]]
 name = "memtest"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2001,7 +2001,7 @@ checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
 name = "nova-bench"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "nova-cache-core",
@@ -2011,7 +2011,7 @@ dependencies = [
 
 [[package]]
 name = "nova-cache-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -2030,7 +2030,7 @@ dependencies = [
 
 [[package]]
 name = "nova-cache-driver-comm"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2042,7 +2042,7 @@ dependencies = [
 
 [[package]]
 name = "nova-cache-gui"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "eframe",
@@ -2056,7 +2056,7 @@ dependencies = [
 
 [[package]]
 name = "nova-cache-monitor"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "rustc-hash 2.1.2",
  "tracing",
@@ -2064,7 +2064,7 @@ dependencies = [
 
 [[package]]
 name = "nova-cache-service"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2086,7 +2086,7 @@ dependencies = [
 
 [[package]]
 name = "nova-stress"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "rand 0.9.4",

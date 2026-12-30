@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release version tag (e.g. v1.2.0)'
+        description: 'Release version tag (e.g. v1.2.1)'
         required: false
-        default: 'v1.2.0-manual'
+        default: 'v1.2.1-manual'
 
 permissions:
   contents: write
@@ -229,7 +229,7 @@ jobs:
           NOVA_SIGN_PFX_PASSWORD: ${{ secrets.NOVA_SIGN_PFX_PASSWORD }}
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
-          $appVer = if ($tag -match '^v?(\d+\.\d+(\.\d+)?)') { $Matches[1] } else { "1.2.0" }
+          $appVer = if ($tag -match '^v?(\d+\.\d+(\.\d+)?)') { $Matches[1] } else { "1.2.1" }
           $signtool = "${{ steps.toolchain.outputs.signtool }}"
           $iscc = "${{ steps.inno.outputs.iscc }}"
           $certOutDir = Join-Path $env:RUNNER_TEMP "nova_signing"

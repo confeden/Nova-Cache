@@ -2,7 +2,7 @@
 ; 100% English, offline-friendly, no analytics or outbound phone-home.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.2.1"
 #endif
 #ifndef MySourceDir
   #define MySourceDir "..\temp\release_pkg"
@@ -11,7 +11,7 @@
   #define MyOutputDir "..\temp\release_out"
 #endif
 #ifndef MyOutputBaseFilename
-  #define MyOutputBaseFilename "NovaCache-v1.2.0-Setup"
+  #define MyOutputBaseFilename "NovaCache-v1.2.1-Setup"
 #endif
 
 [Setup]

@@ -77,7 +77,7 @@ Nova Cache работает прозрачно под файловой сист�
 
 ## Быстрый старт (готовый релиз)
 
-1. Скачайте **`NovaCache-v1.2.0-Setup.exe`** (рекомендуемый установщик без телеметрии) или портативный архив **`NovaCache-v1.2.0-win64.zip`** на странице **[Releases](https://github.com/confeden/Nova-Cache/releases)**.
+1. Скачайте **`NovaCache-v1.2.1-Setup.exe`** (рекомендуемый установщик без телеметрии) или портативный архив **`NovaCache-v1.2.1-win64.zip`** на странице **[Releases](https://github.com/confeden/Nova-Cache/releases)**.
 2. Запустите установщик (или распакуйте ZIP в постоянную папку, например `C:\Program Files\NovaCache`). Автозапуск можно включить прямо в установщике или позже в **Settings → Launch Nova Cache on Windows startup**.
 3. Запустите **`nova-cache-gui.exe`**. Nova Cache автоматически проверит режим загрузки:
    - Если включён **UEFI Secure Boot**, программа покажет пошаговую инструкцию для BIOS/UEFI и кнопку **Reboot into BIOS / UEFI Setup** (программно отключить Secure Boot невозможно).

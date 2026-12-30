@@ -354,7 +354,7 @@ fn main() -> Result<()> {
             .finish();
         let _ = tracing::subscriber::set_global_default(file_subscriber);
     }
-    tracing::info!("Nova Cache v1.2.0 GUI starting...");
+    tracing::info!("Nova Cache v1.2.1 GUI starting...");
 
     {
         let name: Vec<u16> = "Global\\NovaCacheGuiSingleInstance\0"
@@ -375,7 +375,7 @@ fn main() -> Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Nova Cache v1.2.0")
+            .with_title("Nova Cache v1.2.1")
             .with_icon(app_icon)
             .with_inner_size([FIXED_WINDOW_WIDTH, FIXED_WINDOW_HEIGHT])
             .with_min_inner_size([FIXED_WINDOW_WIDTH, FIXED_WINDOW_HEIGHT])
@@ -389,7 +389,7 @@ fn main() -> Result<()> {
 
     let pos = (pos_x, pos_y);
     eframe::run_native(
-        "Nova Cache v1.2.0",
+        "Nova Cache v1.2.1",
         native_options,
         Box::new(move |cc| {
             Ok(Box::new(NovaCacheApp::new(
@@ -572,7 +572,7 @@ mod gui_layout_tests {
                         clip.expand(1.5).contains_rect(*bounds)),
                         "missing or clipped {label} in {mode:?} {width}x{height}: {labels:?}");
                 }
-                assert!(!labels.iter().any(|(label,_,_)| *label == "v1.0" || *label == "v1.1" || *label == "v1.1.0" || *label == "v1.2" || *label == "v1.2.0"));
+                assert!(!labels.iter().any(|(label,_,_)| *label == "v1.0" || *label == "v1.1" || *label == "v1.1.0" || *label == "v1.2" || *label == "v1.2.0" || *label == "v1.2.1"));
                 assert!(!labels.iter().any(|(label,_,_)| *label == "ACTIVE CONFIG"));
                 let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
                 assert!(!meshes.is_empty());

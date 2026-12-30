@@ -77,7 +77,7 @@ Most disk caches treat a single SSD as a dumb block buffer. Nova Cache combines 
 
 ## Quick Start (Prebuilt Release)
 
-1. Download **`NovaCache-v1.2.0-Setup.exe`** (recommended zero-telemetry installer) or the portable **`NovaCache-v1.2.0-win64.zip`** from **[Releases](https://github.com/confeden/Nova-Cache/releases)**.
+1. Download **`NovaCache-v1.2.1-Setup.exe`** (recommended zero-telemetry installer) or the portable **`NovaCache-v1.2.1-win64.zip`** from **[Releases](https://github.com/confeden/Nova-Cache/releases)**.
 2. Run the installer (or extract the ZIP to a permanent folder such as `C:\Program Files\NovaCache`). You can optionally enable auto-start via the installer or later in **Settings → Launch Nova Cache on Windows startup**.
 3. Launch **`nova-cache-gui.exe`**. Nova Cache checks your boot configuration automatically:
    - If **UEFI Secure Boot** is enabled, it displays step-by-step BIOS/UEFI instructions and a **Reboot into BIOS / UEFI Setup** button (software cannot turn off Secure Boot automatically).
